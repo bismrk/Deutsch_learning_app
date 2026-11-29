@@ -345,10 +345,17 @@ def test_format_evaluation_omits_errors_section_when_correct_and_empty_errors() 
 
     rendered = format_evaluation_message(evaluation)
 
-    assert "✅" in rendered
-    assert "100/100" in rendered
-    assert "Бездоганне речення!" in rendered
-    assert "Ich komme heute &lt;pünktlich&gt; &amp; sicher." in rendered
+    assert "✅ <b>Правильно!</b>" in rendered
+    assert "📊 <b>Оцінка граматики:</b> 100/100" in rendered
+    assert (
+        "✅ <b>Правильний варіант:</b>\nIch komme heute &lt;pünktlich&gt; &amp; sicher."
+        in rendered
+    )
+    assert "✨" not in rendered
+    assert "💬" not in rendered
+    assert "Бездоганне речення!" not in rendered
+    assert "<s>" not in rendered
+    assert "</s>" not in rendered
     assert "Розбір помилок" not in rendered
     expected_url = build_youtube_search_url("Perfekt mit haben & sein <A2>")
     assert quote_plus("Perfekt mit haben & sein <A2>") in expected_url
@@ -358,11 +365,11 @@ def test_format_evaluation_omits_errors_section_when_correct_and_empty_errors() 
     _StrictHTMLValidator().assert_valid(rendered)
 
 
-def test_format_evaluation_renders_errors_with_html_escape_and_youtube_link() -> None:
+def test_format_evaluation_renders_errors_with_bold_highlights_and_youtube_link() -> None:
     evaluation = _make_evaluation(
         is_correct=False,
         grammar_score=55,
-        corrected_answer="Ich gehe in die Schule.",
+        corrected_answer="Ich gehe in <die> & Schule mit größerem Spaß.",
         errors=[
             ExerciseError(
                 wrong_part="in <der> & Schule",
@@ -376,16 +383,188 @@ def test_format_evaluation_renders_errors_with_html_escape_and_youtube_link() ->
 
     rendered = format_evaluation_message(evaluation, used_hint=True)
 
-    assert "❌" in rendered
-    assert "55/100" in rendered
-    assert "з підказкою" in rendered
-    assert "Розбір помилок" in rendered
-    assert "<s>in &lt;der&gt; &amp; Schule</s> → <b>in &lt;die&gt; &amp; Schule</b>" in rendered
-    assert "Wohin? -&gt; Akkusativ (&lt;die&gt; &amp; nicht &lt;der&gt;)." in rendered
-    assert "&lt;Akkusativ&gt; &amp;" in rendered
+    assert "❌ <b>Є помилки</b>" in rendered
+    assert "📊 <b>Оцінка граматики:</b> 55/100 (з підказкою)" in rendered
+    assert (
+        "✅ <b>Правильний варіант:</b>\n"
+        "Ich gehe <b>in &lt;die&gt; &amp; Schule</b> mit größerem Spaß."
+    ) in rendered
+    assert "✨" not in rendered
+    assert "💬" not in rendered
+    assert "Є помилка у відмінку" not in rendered
+    assert "🔎 <b>Розбір помилок:</b>" in rendered
+    assert (
+        "• <b>in &lt;der&gt; &amp; Schule</b> → <b>in &lt;die&gt; &amp; Schule</b>\n"
+        "  Wohin? -&gt; Akkusativ (&lt;die&gt; &amp; nicht &lt;der&gt;)."
+    ) in rendered
+    assert "<s>" not in rendered
+    assert "</s>" not in rendered
+    assert "<b><b>" not in rendered
+    assert "</b><b>" not in rendered
     assert "https://www.youtube.com/results?search_query=" in rendered
     assert len(rendered) <= TELEGRAM_MAX_MESSAGE_LENGTH
     _StrictHTMLValidator().assert_valid(rendered)
+
+
+def test_format_evaluation_highlights_multiple_spans_with_umlauts_and_quotes() -> None:
+    evaluation = _make_evaluation(
+        is_correct=False,
+        grammar_score=60,
+        corrected_answer='Ich möchte "größere" Straßen überqueren, weil \'es\' schön ist.',
+        errors=[
+            ExerciseError(
+                wrong_part="grosse",
+                correct_part='"größere" Straßen',
+                explanation_ua="Умляут ö та літера ß обов'язкові.",
+            ),
+            ExerciseError(
+                wrong_part="ist schön",
+                correct_part="schön ist",
+                explanation_ua="Після weil дієслово стоїть у кінці.",
+            ),
+        ],
+        summary_ua="Не повинно потрапляти у повідомлення.",
+    )
+
+    rendered = format_evaluation_message(evaluation)
+
+    assert (
+        "✅ <b>Правильний варіант:</b>\n"
+        'Ich möchte <b>"größere" Straßen</b> überqueren, weil \'es\' <b>schön ist</b>.'
+    ) in rendered
+    assert "💬" not in rendered
+    assert "Не повинно потрапляти у повідомлення." not in rendered
+    assert "<s>" not in rendered
+    assert "</s>" not in rendered
+    _StrictHTMLValidator().assert_valid(rendered)
+
+
+def test_format_evaluation_merges_overlapping_nested_duplicate_and_adjacent_spans() -> None:
+    overlapping_eval = _make_evaluation(
+        is_correct=False,
+        grammar_score=50,
+        corrected_answer="Ich gehe in die große Schule am Morgen.",
+        errors=[
+            ExerciseError(
+                wrong_part="in der grosse",
+                correct_part="in die große",
+                explanation_ua="Потрібен Akkusativ жіночого роду.",
+            ),
+            ExerciseError(
+                wrong_part="der",
+                correct_part="die",
+                explanation_ua="Артикль die у Akkusativ.",
+            ),
+            ExerciseError(
+                wrong_part="grosse schule",
+                correct_part="große Schule",
+                explanation_ua="Іменник пишеться з великої літери.",
+            ),
+            ExerciseError(
+                wrong_part="in der grosse",
+                correct_part="in die große",
+                explanation_ua="Дубль виправлення.",
+            ),
+        ],
+    )
+
+    rendered_overlap = format_evaluation_message(overlapping_eval)
+    assert (
+        "✅ <b>Правильний варіант:</b>\nIch gehe <b>in die große Schule</b> am Morgen."
+        in rendered_overlap
+    )
+    assert "<b><b>" not in rendered_overlap
+    assert "</b><b>" not in rendered_overlap
+    _StrictHTMLValidator().assert_valid(rendered_overlap)
+
+    adjacent_eval = _make_evaluation(
+        is_correct=False,
+        grammar_score=70,
+        corrected_answer="Ich bin losgefahren und auf dem Weg.",
+        errors=[
+            ExerciseError(
+                wrong_part="los",
+                correct_part="los",
+                explanation_ua="Відокремлюваний префікс у Partizip II.",
+            ),
+            ExerciseError(
+                wrong_part="gefahrt",
+                correct_part="gefahren",
+                explanation_ua="Сильне дієслово fahren утворює gefahren.",
+            ),
+            ExerciseError(
+                wrong_part="in ",
+                correct_part="auf ",
+                explanation_ua="Стале словосполучення auf dem Weg.",
+            ),
+            ExerciseError(
+                wrong_part="den",
+                correct_part="dem",
+                explanation_ua="Після auf у значенні Wo? потрібен Dativ.",
+            ),
+        ],
+    )
+
+    rendered_adjacent = format_evaluation_message(adjacent_eval)
+    assert (
+        "✅ <b>Правильний варіант:</b>\nIch bin <b>losgefahren</b> und <b>auf dem</b> Weg."
+        in rendered_adjacent
+    )
+    assert "<b><b>" not in rendered_adjacent
+    assert "</b><b>" not in rendered_adjacent
+    _StrictHTMLValidator().assert_valid(rendered_adjacent)
+
+
+def test_format_evaluation_handles_unmatched_and_whitespace_correct_part_gracefully() -> None:
+    unmatched_eval = _make_evaluation(
+        is_correct=False,
+        grammar_score=75,
+        corrected_answer="Ich habe das Buch <gelesen> & verstanden.",
+        errors=[
+            ExerciseError(
+                wrong_part="gelesst",
+                correct_part="   ",
+                explanation_ua="Неправильна форма дієприкметника.",
+            ),
+            ExerciseError(
+                wrong_part="versteht",
+                correct_part="nicht im Satz",
+                explanation_ua="Потрібен Partizip II.",
+            ),
+        ],
+    )
+
+    rendered_unmatched = format_evaluation_message(unmatched_eval)
+    assert (
+        "✅ <b>Правильний варіант:</b>\nIch habe das Buch &lt;gelesen&gt; &amp; verstanden."
+        in rendered_unmatched
+    )
+    assert "• <b>versteht</b> → <b>nicht im Satz</b>" in rendered_unmatched
+    assert "<s>" not in rendered_unmatched
+    assert "💬" not in rendered_unmatched
+    _StrictHTMLValidator().assert_valid(rendered_unmatched)
+
+    partial_eval = _make_evaluation(
+        is_correct=False,
+        grammar_score=70,
+        corrected_answer="Ich habe das Buch gelesen.",
+        errors=[
+            ExerciseError(
+                wrong_part="gelesst",
+                correct_part="gelesen",
+                explanation_ua="Partizip II від lesen — gelesen.",
+            ),
+            ExerciseError(
+                wrong_part="der Buch",
+                correct_part="nicht gefunden",
+                explanation_ua="Середній рід: das Buch.",
+            ),
+        ],
+    )
+
+    rendered_partial = format_evaluation_message(partial_eval)
+    assert "✅ <b>Правильний варіант:</b>\nIch habe das Buch <b>gelesen</b>." in rendered_partial
+    _StrictHTMLValidator().assert_valid(rendered_partial)
 
 
 def test_format_evaluation_truncates_safely_within_telegram_limit() -> None:
@@ -397,10 +576,18 @@ def test_format_evaluation_truncates_safely_within_telegram_limit() -> None:
         )
         for i in range(25)
     ]
+    huge_errors.insert(
+        0,
+        ExerciseError(
+            wrong_part="<bad_head> & old",
+            correct_part="<corrected> & aaaa",
+            explanation_ua="Помилка на початку речення.",
+        ),
+    )
     evaluation = _make_evaluation(
         is_correct=False,
         grammar_score=30,
-        corrected_answer="<corrected> & " + ("a" * 1500),
+        corrected_answer="<corrected> & " + ("a" * 1500) + " <tail> & end",
         errors=huge_errors,
         youtube_topic="Дуже довга тема & <тег> " + ("тема " * 80),
         summary_ua="<summary> & " + ("б" * 1500),
@@ -409,23 +596,58 @@ def test_format_evaluation_truncates_safely_within_telegram_limit() -> None:
     rendered = format_evaluation_message(evaluation)
 
     assert len(rendered) <= TELEGRAM_MAX_MESSAGE_LENGTH
+    assert "✅ <b>Правильний варіант:</b>\n" in rendered
+    assert "<b>&lt;corrected&gt; &amp; aaaa</b>" in rendered
     assert "https://www.youtube.com/results?search_query=" in rendered
     assert "<wrong_0>" not in rendered
     assert "<summary>" not in rendered
+    assert "&lt;summary&gt;" not in rendered
+    assert "💬" not in rendered
+    assert "<s>" not in rendered
+    assert "</s>" not in rendered
+    assert "<b><b>" not in rendered
+    assert "</b><b>" not in rendered
     _StrictHTMLValidator().assert_valid(rendered)
+
+    # Dense repeated highlights with special characters must also truncate cleanly <= 4096.
+    dense_eval = _make_evaluation(
+        is_correct=False,
+        grammar_score=20,
+        corrected_answer="<a>&b " * 900,
+        errors=[
+            ExerciseError(
+                wrong_part="<x>",
+                correct_part="<a>",
+                explanation_ua="Перевір тег та відмінок.",
+            ),
+        ],
+        youtube_topic="Wechselpräpositionen <A2> & Dativ",
+        summary_ua="Стислий підсумок не має з'являтися.",
+    )
+    rendered_dense = format_evaluation_message(dense_eval)
+    assert len(rendered_dense) <= TELEGRAM_MAX_MESSAGE_LENGTH
+    assert "💬" not in rendered_dense
+    assert "<s>" not in rendered_dense
+    assert "https://www.youtube.com/results?search_query=" in rendered_dense
+    _StrictHTMLValidator().assert_valid(rendered_dense)
 
     # Oversized evaluation without errors must also stay <= 4096 with valid HTML.
     no_errors_huge = _make_evaluation(
         is_correct=True,
         grammar_score=100,
-        corrected_answer="<ans> & " + ("a" * 3000),
+        corrected_answer="<ans> & " + ("a" * 4500),
         errors=[],
         youtube_topic="Тема & <B1>",
         summary_ua="<sum> & " + ("б" * 3000),
     )
     rendered_no_errors = format_evaluation_message(no_errors_huge)
     assert len(rendered_no_errors) <= TELEGRAM_MAX_MESSAGE_LENGTH
+    assert "✅ <b>Правильний варіант:</b>\n" in rendered_no_errors
     assert "Розбір помилок" not in rendered_no_errors
+    assert "💬" not in rendered_no_errors
+    assert "&lt;sum&gt;" not in rendered_no_errors
+    assert "<s>" not in rendered_no_errors
+    assert "https://www.youtube.com/results?search_query=" in rendered_no_errors
     _StrictHTMLValidator().assert_valid(rendered_no_errors)
 
     # Oversized exercise payload must stay <= 4096 with valid HTML.

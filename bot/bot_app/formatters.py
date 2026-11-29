@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import html
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import quote_plus
@@ -94,6 +94,109 @@ def _format_youtube_link_html(topic: str, *, max_label_len: int = MAX_YOUTUBE_LA
     return f'<a href="{url}">{label}</a>'
 
 
+def _find_highlight_spans(
+    text: str,
+    errors: Sequence[ExerciseError],
+) -> list[tuple[int, int]]:
+    """Find and merge literal match spans of non-blank ``correct_part`` values in raw text."""
+    if not text or not errors:
+        return []
+
+    raw_spans: list[tuple[int, int]] = []
+    seen_parts: set[str] = set()
+    for error in errors:
+        part = error.correct_part
+        if not part or not part.strip() or part in seen_parts:
+            continue
+        seen_parts.add(part)
+
+        start = text.find(part)
+        while start != -1:
+            raw_spans.append((start, start + len(part)))
+            start = text.find(part, start + 1)
+
+    if not raw_spans:
+        return []
+
+    raw_spans.sort()
+    merged: list[tuple[int, int]] = [raw_spans[0]]
+    for span_start, span_end in raw_spans[1:]:
+        prev_start, prev_end = merged[-1]
+        if span_start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, span_end))
+        else:
+            merged.append((span_start, span_end))
+    return merged
+
+
+def _render_highlighted_text(
+    text: str,
+    spans: Sequence[tuple[int, int]],
+    *,
+    prefix_len: int | None = None,
+    ellipsis: bool = False,
+) -> str:
+    """Render ``text`` (or its raw prefix) as safe Telegram HTML with merged ``<b>`` spans."""
+    sliced = text if prefix_len is None else text[:prefix_len].rstrip()
+    limit = len(sliced)
+
+    if not spans or limit == 0:
+        rendered = _escape(sliced)
+        return f"{rendered}…" if ellipsis else rendered
+
+    chunks: list[str] = []
+    cursor = 0
+    for span_start, span_end in spans:
+        if span_start >= limit:
+            break
+        clamped_end = min(span_end, limit)
+        if span_start > cursor:
+            chunks.append(_escape(sliced[cursor:span_start]))
+        if clamped_end > span_start:
+            chunks.append(f"<b>{_escape(sliced[span_start:clamped_end])}</b>")
+        cursor = clamped_end
+
+    if cursor < limit:
+        chunks.append(_escape(sliced[cursor:limit]))
+
+    if ellipsis:
+        chunks.append("…")
+    return "".join(chunks)
+
+
+def _fit_highlighted_text(
+    text: str,
+    spans: Sequence[tuple[int, int]],
+    max_html_len: int,
+) -> str:
+    """Render highlighted ``text`` safely within ``max_html_len`` characters.
+
+    Truncates raw ``text`` *before* HTML escaping and ``<b>`` wrapping so tags and
+    HTML entities are never split or left unbalanced.
+    """
+    if max_html_len <= 0:
+        return ""
+
+    full = _render_highlighted_text(text, spans)
+    if len(full) <= max_html_len:
+        return full
+    if max_html_len == 1:
+        return "…"
+
+    low = 0
+    high = len(text)
+    best = "…"
+    while low <= high:
+        mid = (low + high) // 2
+        candidate = _render_highlighted_text(text, spans, prefix_len=mid, ellipsis=True)
+        if len(candidate) <= max_html_len:
+            best = candidate
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
+
+
 def _format_error_item(error: ExerciseError, *, max_field_len: int | None = None) -> str:
     if max_field_len is None:
         wrong = _escape(error.wrong_part)
@@ -103,7 +206,7 @@ def _format_error_item(error: ExerciseError, *, max_field_len: int | None = None
         wrong = _fit_escaped(error.wrong_part, max_field_len)
         correct = _fit_escaped(error.correct_part, max_field_len)
         explanation = _fit_escaped(error.explanation_ua, max_field_len * 2)
-    return f"• <s>{wrong}</s> → <b>{correct}</b>\n  {explanation}"
+    return f"• <b>{wrong}</b> → <b>{correct}</b>\n  {explanation}"
 
 
 def format_exercise_message(
@@ -185,23 +288,27 @@ def format_evaluation_message(
     *,
     used_hint: bool = False,
 ) -> str:
-    """Format LLM answer feedback as safe Telegram HTML within 4096 characters.
+    """Format LLM answer feedback as compact safe Telegram HTML within 4096 characters.
 
-    Omits the errors section entirely when ``evaluation.errors`` is empty.
+    Highlights verbatim ``error.correct_part`` spans in bold inside ``corrected_answer``,
+    omits ``summary_ua`` completely, and omits the errors section when ``evaluation.errors``
+    is empty.
     """
     status_line = "✅ <b>Правильно!</b>" if evaluation.is_correct else "❌ <b>Є помилки</b>"
     hint_suffix = " (з підказкою)" if used_hint else ""
     score_line = f"📊 <b>Оцінка граматики:</b> {evaluation.grammar_score}/100{hint_suffix}"
     header_block = f"{status_line}\n{score_line}"
 
+    corrected_header = "✅ <b>Правильний варіант:</b>\n"
     youtube_line = (
         f"🎬 <b>Повторити на YouTube:</b> {_format_youtube_link_html(evaluation.youtube_topic)}"
     )
 
-    summary_block = f"💬 {_escape(evaluation.summary_ua)}"
-    corrected_block = f"✨ <b>Правильний варіант:</b>\n{_escape(evaluation.corrected_answer)}"
+    highlight_spans = _find_highlight_spans(evaluation.corrected_answer, evaluation.errors)
+    highlighted_corrected = _render_highlighted_text(evaluation.corrected_answer, highlight_spans)
+    corrected_block = f"{corrected_header}{highlighted_corrected}"
 
-    sections: list[str] = [header_block, summary_block, corrected_block]
+    sections: list[str] = [header_block, corrected_block]
     if evaluation.errors:
         error_lines = [_format_error_item(err) for err in evaluation.errors]
         sections.append("🔎 <b>Розбір помилок:</b>\n" + "\n".join(error_lines))
@@ -214,36 +321,29 @@ def format_evaluation_message(
     # Budget-aware assembly guaranteeing balanced HTML and <= 4096 chars.
     fixed_overhead = (
         len(header_block)
+        + len(corrected_header)
         + len(youtube_line)
-        + len("💬 ")
-        + len("✨ <b>Правильний варіант:</b>\n")
-        + 6  # separators between header, summary, corrected, youtube
+        + 4  # separators between header, corrected, youtube
     )
     available = max(0, TELEGRAM_MAX_MESSAGE_LENGTH - fixed_overhead)
 
     if not evaluation.errors:
-        summary_budget = min(len(_escape(evaluation.summary_ua)), available // 2)
-        corrected_budget = max(0, available - summary_budget)
         return "\n\n".join(
             [
                 header_block,
-                f"💬 {_fit_escaped(evaluation.summary_ua, summary_budget)}",
-                f"✨ <b>Правильний варіант:</b>\n"
-                f"{_fit_escaped(evaluation.corrected_answer, corrected_budget)}",
+                f"{corrected_header}{_fit_escaped(evaluation.corrected_answer, available)}",
                 youtube_line,
             ],
         )
 
     errors_header = "\n\n🔎 <b>Розбір помилок:</b>\n"
-    max_summary = min(len(_escape(evaluation.summary_ua)), 700, available // 4)
-    max_corrected = min(len(_escape(evaluation.corrected_answer)), 900, available // 3)
-    summary_trimmed = f"💬 {_fit_escaped(evaluation.summary_ua, max_summary)}"
+    max_corrected = min(len(highlighted_corrected), 1200, available // 2)
     corrected_trimmed = (
-        f"✨ <b>Правильний варіант:</b>\n"
-        f"{_fit_escaped(evaluation.corrected_answer, max_corrected)}"
+        f"{corrected_header}"
+        f"{_fit_highlighted_text(evaluation.corrected_answer, highlight_spans, max_corrected)}"
     )
 
-    base_without_errors = "\n\n".join([header_block, summary_trimmed, corrected_trimmed])
+    base_without_errors = "\n\n".join([header_block, corrected_trimmed])
     # Reserve space for errors block + separator before youtube_line.
     errors_budget = (
         TELEGRAM_MAX_MESSAGE_LENGTH
