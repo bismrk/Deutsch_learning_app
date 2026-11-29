@@ -788,6 +788,16 @@ class TestBuildEvaluationPrompts:
         # YouTube topic requirement
         assert "youtube_topic" in system_prompt
 
+        # Concise explanation_ua (1 short sentence, up to ~12 words) & verbatim correct_part
+        assert "explanation_ua" in system_prompt
+        assert "одним коротким реченням" in system_prompt
+        assert "12 слів" in system_prompt
+        assert "без вступної води" in system_prompt
+        assert "correct_part" in system_prompt
+        assert "дослівний" in system_prompt
+        assert "corrected_answer" in system_prompt
+        assert "summary_ua" in system_prompt
+
         # Prompt injection defense instructions
         assert USER_ANSWER_OPEN_TAG in system_prompt
         assert USER_ANSWER_CLOSE_TAG in system_prompt
@@ -804,7 +814,15 @@ class TestBuildEvaluationPrompts:
 
         # Guard against common Russisms / calques in prompts and examples
         combined_text = f"{system_prompt}\n{user_prompt}".lower()
-        for forbidden_russism in ("глагол", "предложение", "перевод", "являється", "слідуючий"):
+        for forbidden_russism in (
+            "глагол",
+            "предложение",
+            "перевод",
+            "являється",
+            "слідуючий",
+            "получити",
+            "приймати участь",
+        ):
             assert forbidden_russism not in combined_text
 
         # User prompt embeds exercise fields, target words, and delimited user answer
@@ -818,6 +836,48 @@ class TestBuildEvaluationPrompts:
             "Ich bin zu spät zum Treffen gekommen, weil der Zug hatte Verspätung."
             in user_prompt
         )
+
+    def test_evaluation_few_shot_examples_are_concise_and_match_corrected_answer(self) -> None:
+        assert any(example.errors for example in EVALUATION_FEW_SHOT_EXAMPLES)
+        assert any(not example.errors for example in EVALUATION_FEW_SHOT_EXAMPLES)
+
+        for example in EVALUATION_FEW_SHOT_EXAMPLES:
+            reparsed = ExerciseEvaluation.model_validate_json(example.model_dump_json())
+            assert reparsed == example
+            assert reparsed.summary_ua.strip()
+
+            for err in example.errors:
+                # correct_part must appear verbatim inside corrected_answer for bold highlighting
+                assert err.correct_part in example.corrected_answer
+
+                # explanation_ua must be one short sentence (<= 12 words)
+                words = err.explanation_ua.split()
+                assert 1 <= len(words) <= 12, (
+                    f"Expected <= 12 words in few-shot explanation_ua, got {len(words)}: "
+                    f"{err.explanation_ua!r}"
+                )
+                body = err.explanation_ua.rstrip(".!?")
+                assert not re.search(r"[.!?]", body), (
+                    f"Expected single sentence in explanation_ua: {err.explanation_ua!r}"
+                )
+
+            ua_texts = [
+                example.summary_ua,
+                example.youtube_topic,
+                *(rating.note_ua for rating in example.word_ratings),
+                *(err.explanation_ua for err in example.errors),
+            ]
+            combined = "\n".join(ua_texts).lower()
+            for forbidden_russism in (
+                "глагол",
+                "предложение",
+                "перевод",
+                "являється",
+                "слідуючий",
+                "получити",
+                "приймати участь",
+            ):
+                assert forbidden_russism not in combined
 
     def test_evaluation_accepts_exercise_mapping_and_empty_target_words(self) -> None:
         exercise_dict = _make_generated_exercise("find_error", target_word_ids=[])
