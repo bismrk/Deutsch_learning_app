@@ -1,5 +1,13 @@
 """Pydantic request and response schemas for Backend API endpoints."""
 
+from app.schemas.cards import (
+    CardIntervalPreview,
+    CardItem,
+    CardRating,
+    CardReviewRequest,
+    CardReviewResponse,
+    NextCardResponse,
+)
 from app.schemas.exercises import (
     CEFR_LEVELS,
     EXERCISE_TYPES,
@@ -41,11 +49,17 @@ __all__ = [
     "MAX_GRAMMAR_SCORE",
     "MIN_FSRS_RATING",
     "MIN_GRAMMAR_SCORE",
+    "CardIntervalPreview",
+    "CardItem",
+    "CardRating",
+    "CardReviewRequest",
+    "CardReviewResponse",
     "ExerciseError",
     "ExerciseEvaluation",
     "ExercisePublic",
     "ExerciseType",
     "GeneratedExercise",
+    "NextCardResponse",
     "SheetsSyncRequest",
     "TargetWord",
     "UserLevel",
