@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-export type AppTab = "stats" | "dictionary" | "settings";
+export type AppTab = "stats" | "cards" | "dictionary" | "settings";
 
 export interface BottomNavProps {
   activeTab: AppTab;
@@ -32,6 +32,27 @@ const NAV_ITEMS: ReadonlyArray<NavItemConfig> = [
         <path d="M12 12l8-3.5" />
         <path d="M12 12v9" />
         <path d="M12 12L4 8.5" />
+      </svg>
+    ),
+  },
+  {
+    id: "cards",
+    label: "Картки",
+    icon: (
+      <svg
+        className="bottom-nav-icon"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.9"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="3" y="6" width="14" height="14" rx="2.5" />
+        <path d="M7 6V4.5A2.5 2.5 0 0 1 9.5 2h9A2.5 2.5 0 0 1 21 4.5v9a2.5 2.5 0 0 1-2.5 2.5H17" />
+        <path d="M7 12h6" />
+        <path d="M7 15.5h4" />
       </svg>
     ),
   },

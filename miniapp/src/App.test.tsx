@@ -73,6 +73,32 @@ const SAMPLE_PROFILE = {
   created_at: "2026-11-24T10:00:00Z",
 };
 
+const SAMPLE_NEXT_CARD = {
+  card: {
+    word_id: 10,
+    word_de: "der Bahnhof",
+    translation_ua: "вокзал",
+    part_of_speech: "іменник",
+    state: 0,
+    stability: 0,
+    difficulty: 0,
+    due_at: "2026-11-24T10:00:00Z",
+    reps: 0,
+    lapses: 0,
+    last_review: null,
+    interval_previews: [
+      { rating: 1, interval_seconds: 60, label_ua: "1 хв" },
+      { rating: 2, interval_seconds: 300, label_ua: "5 хв" },
+      { rating: 3, interval_seconds: 600, label_ua: "10 хв" },
+      { rating: 4, interval_seconds: 345600, label_ua: "4 дн" },
+    ],
+  },
+  due_count: 1,
+  new_count: 1,
+  total_words: 1,
+  is_practice_ahead: false,
+};
+
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -97,11 +123,14 @@ describe("App", () => {
     delete document.documentElement.dataset.theme;
   });
 
-  it("switches across all 3 tabs (Статистика, Словник, Налаштування) and sets aria-current='page'", async () => {
+  it("switches across all 4 tabs (Статистика, Картки, Словник, Налаштування) in order and sets aria-current='page'", async () => {
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       const url = String(input);
       if (url === "/api/stats/radar") {
         return makeJsonResponse(SAMPLE_RADAR_STATS);
+      }
+      if (url === "/api/cards/next") {
+        return makeJsonResponse(SAMPLE_NEXT_CARD);
       }
       if (url === "/api/words") {
         return makeJsonResponse(SAMPLE_WORDS_LIST);
@@ -120,7 +149,16 @@ describe("App", () => {
     ).toBeTruthy();
 
     const nav = screen.getByRole("navigation", { name: "Основна навігація" });
+    const navButtons = within(nav).getAllByRole("button");
+    expect(navButtons.map((btn) => btn.textContent)).toEqual([
+      "Статистика",
+      "Картки",
+      "Словник",
+      "Налаштування",
+    ]);
+
     const statsTab = within(nav).getByRole("button", { name: "Статистика" });
+    const cardsTab = within(nav).getByRole("button", { name: "Картки" });
     const dictionaryTab = within(nav).getByRole("button", { name: "Словник" });
     const settingsTab = within(nav).getByRole("button", {
       name: "Налаштування",
@@ -128,6 +166,7 @@ describe("App", () => {
 
     // Starts on Статистика
     expect(statsTab.getAttribute("aria-current")).toBe("page");
+    expect(cardsTab.getAttribute("aria-current")).toBeNull();
     expect(dictionaryTab.getAttribute("aria-current")).toBeNull();
     expect(settingsTab.getAttribute("aria-current")).toBeNull();
 
@@ -135,20 +174,33 @@ describe("App", () => {
       expect(screen.getByTestId("radar-canvas")).toBeTruthy();
     });
 
+    // Switch to Картки
+    fireEvent.click(cardsTab);
+    expect(statsTab.getAttribute("aria-current")).toBeNull();
+    expect(cardsTab.getAttribute("aria-current")).toBe("page");
+    expect(dictionaryTab.getAttribute("aria-current")).toBeNull();
+    expect(settingsTab.getAttribute("aria-current")).toBeNull();
+
+    await waitFor(() => {
+      expect(screen.getByText("вокзал")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("radar-canvas")).toBeNull();
+
     // Switch to Словник
     fireEvent.click(dictionaryTab);
     expect(statsTab.getAttribute("aria-current")).toBeNull();
+    expect(cardsTab.getAttribute("aria-current")).toBeNull();
     expect(dictionaryTab.getAttribute("aria-current")).toBe("page");
     expect(settingsTab.getAttribute("aria-current")).toBeNull();
 
     await waitFor(() => {
       expect(screen.getByText("der Bahnhof")).toBeTruthy();
     });
-    expect(screen.queryByTestId("radar-canvas")).toBeNull();
 
     // Switch to Налаштування
     fireEvent.click(settingsTab);
     expect(statsTab.getAttribute("aria-current")).toBeNull();
+    expect(cardsTab.getAttribute("aria-current")).toBeNull();
     expect(dictionaryTab.getAttribute("aria-current")).toBeNull();
     expect(settingsTab.getAttribute("aria-current")).toBe("page");
 
@@ -165,6 +217,50 @@ describe("App", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("radar-canvas")).toBeTruthy();
+    });
+  });
+
+  it("navigates from empty Cards state directly to Dictionary tab", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === "/api/stats/radar") {
+        return makeJsonResponse(SAMPLE_RADAR_STATS);
+      }
+      if (url === "/api/cards/next") {
+        return makeJsonResponse({
+          card: null,
+          due_count: 0,
+          new_count: 0,
+          total_words: 0,
+          is_practice_ahead: false,
+        });
+      }
+      if (url === "/api/words") {
+        return makeJsonResponse({ items: [], total: 0 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    const nav = screen.getByRole("navigation", { name: "Основна навігація" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Картки" }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Перейти до словника" }),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Перейти до словника" }),
+    );
+
+    const dictionaryTab = within(nav).getByRole("button", { name: "Словник" });
+    expect(dictionaryTab.getAttribute("aria-current")).toBe("page");
+    await waitFor(() => {
+      expect(screen.getByText("Швидке додавання слів")).toBeTruthy();
     });
   });
 
@@ -254,6 +350,12 @@ describe("App", () => {
     });
 
     const nav = screen.getByRole("navigation", { name: "Основна навігація" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Картки" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+
     fireEvent.click(within(nav).getByRole("button", { name: "Словник" }));
 
     await waitFor(() => {

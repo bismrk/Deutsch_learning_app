@@ -7,6 +7,12 @@
   --text-secondary: #555555;
   --accent: #2563EB;
   --accent-fill: rgba(37, 99, 235, 0.22);
+  --success: #15803D;
+  --success-fill: rgba(21, 128, 61, 0.14);
+  --warning: #B45309;
+  --warning-fill: rgba(180, 83, 9, 0.14);
+  --danger: #B91C1C;
+  --danger-fill: rgba(185, 28, 28, 0.14);
   color-scheme: light;
 }
 
@@ -18,6 +24,12 @@
   --text-secondary: #A0A0A0;
   --accent: #3B82F6;
   --accent-fill: rgba(59, 130, 246, 0.25);
+  --success: #4ADE80;
+  --success-fill: rgba(74, 222, 128, 0.18);
+  --warning: #FBBF24;
+  --warning-fill: rgba(251, 191, 36, 0.18);
+  --danger: #F87171;
+  --danger-fill: rgba(248, 113, 113, 0.20);
   color-scheme: dark;
 }
 
@@ -412,7 +424,7 @@ textarea:focus-visible {
   z-index: 20;
   background-color: var(--bg-surface);
   border-top: 1px solid var(--border-subtle);
-  padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+  padding: 8px 8px calc(8px + env(safe-area-inset-bottom, 0px));
 }
 
 .bottom-nav-inner {
@@ -420,8 +432,8 @@ textarea:focus-visible {
   max-width: 560px;
   margin: 0 auto;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
 }
 
 .bottom-nav-item {
@@ -432,12 +444,12 @@ textarea:focus-visible {
   gap: 4px;
   min-width: 44px;
   min-height: 48px;
-  padding: 6px 8px;
+  padding: 6px 4px;
   border-radius: 12px;
   border: 1px solid transparent;
   background-color: transparent;
   color: var(--text-secondary);
-  font-size: 0.75rem;
+  font-size: 0.72rem;
   font-weight: 500;
   line-height: 1.1;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
@@ -461,6 +473,13 @@ textarea:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 100%;
+}
+
+@media (max-width: 360px) {
+  .bottom-nav-item {
+    font-size: 0.65625rem;
+    padding: 6px 2px;
+  }
 }
 
 .dictionary-page,
@@ -797,4 +816,336 @@ textarea:focus-visible {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.cards-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.cards-queue-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.count-pill--accent {
+  border-color: var(--accent);
+  background-color: var(--accent-fill);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.cards-skeleton-hero {
+  height: 132px;
+}
+
+.flashcard {
+  gap: 16px;
+}
+
+.flashcard-prompt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.flashcard-eyebrow {
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.flashcard-translation {
+  margin: 0;
+  font-size: 1.375rem;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.flashcard-pos-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.flashcard-input {
+  font-size: 1rem;
+}
+
+.german-chars-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.german-char-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: 1.125rem;
+  font-weight: 600;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.german-char-btn:active {
+  border-color: var(--accent);
+  background-color: var(--accent-fill);
+}
+
+.flashcard-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.flashcard-back {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.verdict-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-primary);
+}
+
+.verdict-banner--exact {
+  border-color: var(--success);
+  background-color: var(--success-fill);
+}
+
+.verdict-banner--minor_typo {
+  border-color: var(--warning);
+  background-color: var(--warning-fill);
+}
+
+.verdict-banner--article_error {
+  border-color: var(--warning);
+  background-color: var(--warning-fill);
+}
+
+.verdict-banner--mismatch {
+  border-color: var(--danger);
+  background-color: var(--danger-fill);
+}
+
+.verdict-badge {
+  font-size: 0.8125rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.verdict-explanation {
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.flashcard-answer-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-primary);
+}
+
+.flashcard-answer-word {
+  margin: 0;
+  font-size: 1.375rem;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.diff-comparison {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.diff-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 0.9375rem;
+}
+
+.diff-row-label {
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+}
+
+.diff-text {
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.diff-seg {
+  border-radius: 4px;
+}
+
+.diff-seg--equal {
+  color: var(--text-primary);
+}
+
+.diff-seg--minor {
+  padding: 0 2px;
+  background-color: var(--warning-fill);
+  color: var(--text-primary);
+  border-bottom: 2px solid var(--warning);
+}
+
+.diff-seg--missing {
+  padding: 0 2px;
+  background-color: var(--success-fill);
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.diff-seg--extra,
+.diff-seg--mismatch {
+  padding: 0 2px;
+  background-color: var(--danger-fill);
+  color: var(--text-primary);
+  text-decoration: line-through;
+  text-decoration-color: var(--danger);
+}
+
+.anki-rating-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.anki-rating-prompt {
+  margin: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.anki-rating-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.anki-rating-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 44px;
+  min-height: 56px;
+  padding: 8px 4px;
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  text-align: center;
+  transition: background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+
+.anki-rating-btn--again {
+  border-color: var(--danger);
+}
+
+.anki-rating-btn--hard {
+  border-color: var(--warning);
+}
+
+.anki-rating-btn--good {
+  border-color: var(--accent);
+}
+
+.anki-rating-btn--easy {
+  border-color: var(--success);
+}
+
+.anki-rating-btn--recommended {
+  border-width: 2px;
+  box-shadow: 0 0 0 2px var(--accent-fill);
+}
+
+.anki-rating-btn--recommended.anki-rating-btn--again {
+  background-color: var(--danger-fill);
+}
+
+.anki-rating-btn--recommended.anki-rating-btn--hard {
+  background-color: var(--warning-fill);
+}
+
+.anki-rating-btn--recommended.anki-rating-btn--good {
+  background-color: var(--accent-fill);
+}
+
+.anki-rating-btn--recommended.anki-rating-btn--easy {
+  background-color: var(--success-fill);
+}
+
+.anki-rating-label {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.15;
+  color: var(--text-primary);
+}
+
+.anki-rating-interval {
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1.15;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+@media (max-width: 340px) {
+  .anki-rating-grid {
+    gap: 4px;
+  }
+
+  .anki-rating-label {
+    font-size: 0.75rem;
+  }
+
+  .anki-rating-interval {
+    font-size: 0.6875rem;
+  }
 }

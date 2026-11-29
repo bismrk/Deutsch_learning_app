@@ -153,6 +153,87 @@ describe("api/client", () => {
     );
   });
 
+  it("sends getNextCard query params and reviewCard payload with Authorization header", async () => {
+    const sampleNext = {
+      card: {
+        word_id: 77,
+        word_de: "der Zug",
+        translation_ua: "потяг",
+        part_of_speech: "іменник",
+        state: 0,
+        stability: 0,
+        difficulty: 0,
+        due_at: "2026-11-29T10:00:00Z",
+        reps: 0,
+        lapses: 0,
+        last_review: null,
+        interval_previews: [
+          { rating: 1, interval_seconds: 60, label_ua: "1 хв" },
+          { rating: 2, interval_seconds: 300, label_ua: "5 хв" },
+          { rating: 3, interval_seconds: 600, label_ua: "10 хв" },
+          { rating: 4, interval_seconds: 345600, label_ua: "4 дн" },
+        ],
+      },
+      due_count: 1,
+      new_count: 2,
+      total_words: 3,
+      is_practice_ahead: false,
+    };
+    const sampleReview = {
+      word_id: 77,
+      rating: 3,
+      state: 1,
+      stability: 2.1,
+      difficulty: 5.0,
+      due_at: "2026-11-29T10:10:00Z",
+      reps: 1,
+      lapses: 0,
+      last_review: "2026-11-29T10:00:00Z",
+      next_interval_label_ua: "10 хв",
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeJsonResponse(sampleNext))
+      .mockResolvedValueOnce(makeJsonResponse({ ...sampleNext, is_practice_ahead: true }))
+      .mockResolvedValueOnce(makeJsonResponse({ ...sampleNext, is_practice_ahead: true }))
+      .mockResolvedValueOnce(makeJsonResponse(sampleReview));
+
+    const client = createApiClient({
+      getInitData: () => "card_init_data",
+      fetchImpl: fetchMock,
+    });
+
+    await client.getNextCard();
+    await client.getNextCard({ practiceAhead: true });
+    await client.getNextCard({ practiceAhead: true, excludeWordId: 77 });
+    const review = await client.reviewCard(77, 3);
+
+    expect(review.next_interval_label_ua).toBe("10 хв");
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/cards/next");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("GET");
+    expect(
+      new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get("Authorization"),
+    ).toBe("tma card_init_data");
+
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      "/api/cards/next?practice_ahead=true",
+    );
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(
+      "/api/cards/next?practice_ahead=true&exclude_word_id=77",
+    );
+
+    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/cards/77/review");
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe("POST");
+    expect(fetchMock.mock.calls[3]?.[1]?.body).toBe(
+      JSON.stringify({ rating: 3 }),
+    );
+    expect(
+      new Headers(fetchMock.mock.calls[3]?.[1]?.headers).get("Authorization"),
+    ).toBe("tma card_init_data");
+  });
+
   it("throws typed ApiError with Ukrainian messages for 401, 422, 429, 500, and network failures", async () => {
     const cases: Array<{
       status: number;

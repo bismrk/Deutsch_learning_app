@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { apiClient } from "./api/client";
 import { BottomNav, type AppTab } from "./components/BottomNav";
+import { CardsPage } from "./pages/CardsPage";
 import { DictionaryPage } from "./pages/DictionaryPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { StatsPage } from "./pages/StatsPage";
@@ -10,6 +11,7 @@ import { ThemeProvider, useTheme } from "./theme/ThemeProvider";
 
 const TAB_SUBTITLES: Record<AppTab, string> = {
   stats: "Прогрес за шкалою B1 та рекомендації для повторення",
+  cards: "Повторення слів і правопису за інтервалами FSRS",
   dictionary: "Особистий словник, імпорт та синхронізація слів",
   settings: "Оформлення, параметри навчання та щоденні нагадування",
 };
@@ -55,6 +57,11 @@ function AppShell() {
         </header>
 
         {activeTab === "stats" ? <StatsPage /> : null}
+        {activeTab === "cards" ? (
+          <CardsPage
+            onNavigateToDictionary={() => setActiveTab("dictionary")}
+          />
+        ) : null}
         {activeTab === "dictionary" ? <DictionaryPage /> : null}
         {activeTab === "settings" ? (
           <SettingsPage onUserThemeChange={handleUserThemeChange} />

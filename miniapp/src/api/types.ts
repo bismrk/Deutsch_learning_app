@@ -88,3 +88,56 @@ export interface WordImportResponse {
 export interface SheetsSyncRequest {
   sheets_url?: string | null;
 }
+
+export type CardRating = 1 | 2 | 3 | 4;
+
+export interface CardIntervalPreview {
+  rating: CardRating;
+  interval_seconds: number;
+  label_ua: string;
+}
+
+export interface CardItem {
+  word_id: number;
+  word_de: string;
+  translation_ua: string;
+  part_of_speech: string | null;
+  state: number;
+  stability: number;
+  difficulty: number;
+  due_at: string | null;
+  reps: number;
+  lapses: number;
+  last_review: string | null;
+  interval_previews: CardIntervalPreview[];
+}
+
+export interface NextCardResponse {
+  card: CardItem | null;
+  due_count: number;
+  new_count: number;
+  total_words: number;
+  is_practice_ahead: boolean;
+}
+
+export interface GetNextCardParams {
+  practiceAhead?: boolean;
+  excludeWordId?: number;
+}
+
+export interface CardReviewRequest {
+  rating: CardRating;
+}
+
+export interface CardReviewResponse {
+  word_id: number;
+  rating: CardRating;
+  state: number;
+  stability: number;
+  difficulty: number;
+  due_at: string;
+  reps: number;
+  lapses: number;
+  last_review: string;
+  next_interval_label_ua: string;
+}

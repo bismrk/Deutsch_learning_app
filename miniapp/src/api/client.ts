@@ -1,6 +1,11 @@
 import { getTelegramInitData } from "../telegram";
 import type {
+  CardRating,
+  CardReviewRequest,
+  CardReviewResponse,
+  GetNextCardParams,
   GetWordsParams,
+  NextCardResponse,
   RadarStatsResponse,
   SheetsSyncRequest,
   UserProfile,
@@ -48,6 +53,11 @@ export interface ApiClient {
   importWordsText: (text: string) => Promise<WordImportResponse>;
   syncSheets: (sheetsUrl?: string) => Promise<WordImportResponse>;
   deleteWord: (wordId: number) => Promise<void>;
+  getNextCard: (params?: GetNextCardParams) => Promise<NextCardResponse>;
+  reviewCard: (
+    wordId: number,
+    rating: CardRating,
+  ) => Promise<CardReviewResponse>;
 }
 
 function normalizeInitData(raw: string | null | undefined): string | null {
@@ -213,6 +223,31 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       request<void>(`/words/${encodeURIComponent(String(wordId))}`, {
         method: "DELETE",
       }),
+
+    getNextCard: (params?: GetNextCardParams) => {
+      const query = new URLSearchParams();
+      if (params?.practiceAhead === true) {
+        query.set("practice_ahead", "true");
+      }
+      if (params?.excludeWordId !== undefined) {
+        query.set("exclude_word_id", String(params.excludeWordId));
+      }
+      const suffix = query.toString();
+      return request<NextCardResponse>(
+        suffix ? `/cards/next?${suffix}` : "/cards/next",
+      );
+    },
+
+    reviewCard: (wordId: number, rating: CardRating) => {
+      const body: CardReviewRequest = { rating };
+      return request<CardReviewResponse>(
+        `/cards/${encodeURIComponent(String(wordId))}/review`,
+        {
+          method: "POST",
+          body,
+        },
+      );
+    },
   };
 }
 
@@ -226,3 +261,7 @@ export const getWords = (params?: GetWordsParams) => apiClient.getWords(params);
 export const importWordsText = (text: string) => apiClient.importWordsText(text);
 export const syncSheets = (sheetsUrl?: string) => apiClient.syncSheets(sheetsUrl);
 export const deleteWord = (wordId: number) => apiClient.deleteWord(wordId);
+export const getNextCard = (params?: GetNextCardParams) =>
+  apiClient.getNextCard(params);
+export const reviewCard = (wordId: number, rating: CardRating) =>
+  apiClient.reviewCard(wordId, rating);
