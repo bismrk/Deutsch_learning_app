@@ -10,6 +10,24 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from app.schemas.exercises import MAX_FSRS_RATING, MIN_FSRS_RATING
 
 CardRating = Literal[1, 2, 3, 4]
+CardCategory = Literal["noun", "verb", "adjective", "other"]
+
+
+class CardCategorySummary(BaseModel):
+    """Queue summary counts for a single part-of-speech flashcard category."""
+
+    category: CardCategory
+    label_ua: str
+    total_words: int = Field(ge=0)
+    due_count: int = Field(ge=0)
+    new_count: int = Field(ge=0)
+
+
+class CardCategoriesResponse(BaseModel):
+    """Response payload for ``GET /api/cards/categories``."""
+
+    categories: list[CardCategorySummary]
+    total_words: int = Field(ge=0)
 
 
 class CardIntervalPreview(BaseModel):
@@ -72,6 +90,9 @@ class CardReviewResponse(BaseModel):
 
 
 __all__ = [
+    "CardCategoriesResponse",
+    "CardCategory",
+    "CardCategorySummary",
     "CardIntervalPreview",
     "CardItem",
     "CardRating",

@@ -14,7 +14,7 @@ import pytest
 import respx
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_utc_now
@@ -31,7 +31,11 @@ from app.db.base import get_db
 from app.db.models import Attempt, Deck, TrainingSession, User, UserWordFSRS, Word
 from app.db.users import DEFAULT_DECK_LEVEL, DEFAULT_DECK_TITLE
 from app.main import create_app
-from app.schemas.cards import CardReviewRequest
+from app.schemas.cards import (
+    CardCategoriesResponse,
+    CardCategorySummary,
+    CardReviewRequest,
+)
 
 TEST_BOT_TOKEN = "123456789:AAH_cards_test_bot_token_secret_XYZ"
 TEST_INTERNAL_API_KEY = "cards-test-internal-api-key-987654"
@@ -353,18 +357,29 @@ async def test_openapi_schema_mounts_cards_routes_under_api_prefix(client: Async
     assert response.status_code == 200
     paths = response.json()["paths"]
 
+    assert "/api/cards/categories" in paths
+    assert "get" in paths["/api/cards/categories"]
     assert "/api/cards/next" in paths
     assert "get" in paths["/api/cards/next"]
     assert "/api/cards/{word_id}/review" in paths
     assert "post" in paths["/api/cards/{word_id}/review"]
 
+    assert "/cards/categories" not in paths
     assert "/cards/next" not in paths
     assert "/cards/{word_id}/review" not in paths
+
+    next_params = {
+        param["name"]: param for param in paths["/api/cards/next"]["get"].get("parameters", [])
+    }
+    assert "category" in next_params
+    assert next_params["category"]["in"] == "query"
+    assert next_params["category"]["required"] is False
 
 
 @pytest.mark.parametrize(
     ("method", "path", "body"),
     [
+        ("GET", "/api/cards/categories", None),
         ("GET", "/api/cards/next", None),
         ("POST", "/api/cards/1/review", {"rating": 3}),
     ],
@@ -422,9 +437,7 @@ async def test_get_next_card_auto_initializes_user_and_returns_empty_state(
     practice_ahead: bool,
 ) -> None:
     user_id = USER_A_ID if auth_mode == "tma" else USER_B_ID
-    headers = (
-        build_tma_headers(user_id) if auth_mode == "tma" else build_bot_headers(user_id)
-    )
+    headers = build_tma_headers(user_id) if auth_mode == "tma" else build_bot_headers(user_id)
 
     response = await cards_client.get(
         "/api/cards/next",
@@ -444,9 +457,7 @@ async def test_get_next_card_auto_initializes_user_and_returns_empty_state(
 
     user = await db_session.get(User, user_id)
     assert user is not None
-    decks = (
-        await db_session.execute(select(Deck).where(Deck.owner_id == user_id))
-    ).scalars().all()
+    decks = (await db_session.execute(select(Deck).where(Deck.owner_id == user_id))).scalars().all()
     assert len(decks) == 1
     assert decks[0].title == DEFAULT_DECK_TITLE
     assert decks[0].level == DEFAULT_DECK_LEVEL
@@ -1222,3 +1233,1107 @@ async def test_get_next_card_returns_partizip_ii_alongside_part_of_speech(
     assert noun_card["partizip_ii"] is None
 
 
+# ---------------------------------------------------------------------------
+# Issue #29: Card category summaries & category filtering tests
+# ---------------------------------------------------------------------------
+
+
+def test_card_category_schemas_validate_valid_and_reject_invalid_values() -> None:
+    summary = CardCategorySummary(
+        category="noun",
+        label_ua="Іменники",
+        total_words=0,
+        due_count=0,
+        new_count=0,
+    )
+    response = CardCategoriesResponse(categories=[summary], total_words=0)
+    assert response.total_words == 0
+    assert response.categories[0].category == "noun"
+
+    for invalid_summary in (
+        {
+            "category": "phrase",
+            "label_ua": "Фрази",
+            "total_words": 0,
+            "due_count": 0,
+            "new_count": 0,
+        },
+        {
+            "category": "NOUN",
+            "label_ua": "Іменники",
+            "total_words": 0,
+            "due_count": 0,
+            "new_count": 0,
+        },
+        {
+            "category": "adverb",
+            "label_ua": "Інше",
+            "total_words": 0,
+            "due_count": 0,
+            "new_count": 0,
+        },
+        {
+            "category": "noun",
+            "label_ua": "Іменники",
+            "total_words": -1,
+            "due_count": 0,
+            "new_count": 0,
+        },
+        {
+            "category": "noun",
+            "label_ua": "Іменники",
+            "total_words": 0,
+            "due_count": -1,
+            "new_count": 0,
+        },
+        {
+            "category": "noun",
+            "label_ua": "Іменники",
+            "total_words": 0,
+            "due_count": 0,
+            "new_count": -1,
+        },
+    ):
+        with pytest.raises(ValidationError):
+            CardCategorySummary.model_validate(invalid_summary)
+
+    with pytest.raises(ValidationError):
+        CardCategoriesResponse.model_validate({"categories": [], "total_words": -1})
+
+
+@pytest.mark.parametrize("auth_mode", ["tma", "bot"])
+async def test_get_card_categories_auto_initializes_user_and_returns_four_zero_categories(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+    auth_mode: str,
+) -> None:
+    user_id = USER_A_ID if auth_mode == "tma" else USER_B_ID
+    headers = build_tma_headers(user_id) if auth_mode == "tma" else build_bot_headers(user_id)
+
+    resp = await cards_client.get("/api/cards/categories", headers=headers)
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "categories": [
+            {
+                "category": "noun",
+                "label_ua": "Іменники",
+                "total_words": 0,
+                "due_count": 0,
+                "new_count": 0,
+            },
+            {
+                "category": "verb",
+                "label_ua": "Дієслова",
+                "total_words": 0,
+                "due_count": 0,
+                "new_count": 0,
+            },
+            {
+                "category": "adjective",
+                "label_ua": "Прикметники",
+                "total_words": 0,
+                "due_count": 0,
+                "new_count": 0,
+            },
+            {
+                "category": "other",
+                "label_ua": "Інше",
+                "total_words": 0,
+                "due_count": 0,
+                "new_count": 0,
+            },
+        ],
+        "total_words": 0,
+    }
+
+    user = await db_session.get(User, user_id)
+    assert user is not None
+    decks = (await db_session.execute(select(Deck).where(Deck.owner_id == user_id))).scalars().all()
+    assert len(decks) == 1
+    assert decks[0].title == DEFAULT_DECK_TITLE
+    assert decks[0].level == DEFAULT_DECK_LEVEL
+
+
+async def test_get_card_categories_normalization_fsrs_counts_phrase_exclusion_and_single_query(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_with_deck(db_session, USER_A_ID)
+
+    # Noun bucket (3 total: 1 due at exact now boundary, 1 new with due_at <= now, 1 upcoming)
+    await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="der Tisch",
+        translation_ua="стіл",
+        part_of_speech=" Noun ",
+        state=2,
+        stability=4.0,
+        difficulty=5.0,
+        due_at=FIXED_NOW,  # exact boundary due_at == now -> due_count
+        reps=2,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+    await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="das Buch",
+        translation_ua="книга",
+        part_of_speech="NOUN",
+        state=0,
+        due_at=FIXED_NOW - timedelta(hours=3),  # new with due_at <= now -> new_count ONLY
+        reps=0,
+        lapses=0,
+    )
+    await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="die Stadt",
+        translation_ua="місто",
+        part_of_speech="\tnoun\r\n",
+        state=2,
+        stability=10.0,
+        difficulty=4.0,
+        due_at=FIXED_NOW + timedelta(days=2),
+        reps=3,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+
+    # Verb bucket (2 total: 1 due, 1 new via state == 0 even with reps == 1)
+    await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="gehen",
+        translation_ua="йти",
+        part_of_speech="VERB",
+        partizip_ii="ist gegangen",
+        state=2,
+        stability=5.0,
+        difficulty=5.0,
+        due_at=FIXED_NOW - timedelta(minutes=15),
+        reps=4,
+        lapses=1,
+        last_review=FIXED_NOW - timedelta(days=2),
+    )
+    await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="machen",
+        translation_ua="робити",
+        part_of_speech="  verb  ",
+        state=0,
+        due_at=FIXED_NOW - timedelta(minutes=5),  # state == 0 -> new_count ONLY
+        reps=1,
+        lapses=0,
+    )
+
+    # Adjective bucket (2 total: 0 due, 1 new via reps == 0 even with state == 2, 1 upcoming)
+    await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="schön",
+        translation_ua="гарний",
+        part_of_speech="\tAdjective\n",
+        state=2,
+        stability=6.0,
+        difficulty=4.0,
+        due_at=FIXED_NOW + timedelta(days=1),
+        reps=2,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+    await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="schnell",
+        translation_ua="швидкий",
+        part_of_speech=" adjective ",
+        state=2,
+        due_at=FIXED_NOW - timedelta(minutes=1),  # reps == 0 -> new_count ONLY
+        reps=0,
+        lapses=0,
+    )
+
+    # Other bucket (7 total: 3 due, 2 new, 2 upcoming)
+    other_cases: list[tuple[str, str | None, int, int, datetime]] = [
+        ("oft", None, 2, 2, FIXED_NOW - timedelta(hours=1)),  # NULL -> due
+        ("hier", "", 0, 0, FIXED_NOW),  # empty -> new
+        ("dort", "   ", 2, 3, FIXED_NOW + timedelta(days=3)),  # spaces -> upcoming
+        ("immer", "\t\r\n", 1, 1, FIXED_NOW),  # tabs/newlines -> due at boundary
+        ("gern", " Adverb ", 0, 0, FIXED_NOW - timedelta(hours=2)),  # adverb -> new
+        ("weil", "other", 2, 2, FIXED_NOW + timedelta(days=4)),  # explicit other -> upcoming
+        ("trotzdem", "Manual_Custom_POS", 2, 2, FIXED_NOW - timedelta(hours=2)),  # custom -> due
+    ]
+    for word_de, pos, state, reps, due_at in other_cases:
+        await _add_word_card(
+            db_session,
+            user_id=USER_A_ID,
+            deck_id=deck.id,
+            word_de=word_de,
+            translation_ua=f"переклад-{word_de}",
+            part_of_speech=pos,
+            state=state,
+            stability=4.0 if reps > 0 else 0.0,
+            difficulty=5.0 if reps > 0 else 0.0,
+            due_at=due_at,
+            reps=reps,
+            lapses=0,
+            last_review=FIXED_NOW - timedelta(days=1) if reps > 0 else None,
+        )
+
+    # Excluded phrase words (3 total: due, new, upcoming) -> MUST NOT appear in any of the 4 buckets
+    for word_de, pos, state, reps, due_at in [
+        ("auf jeden Fall", "phrase", 2, 3, FIXED_NOW - timedelta(days=1)),
+        ("zum Beispiel", "  Phrase  ", 0, 0, FIXED_NOW),
+        ("es geht", "\tPHRASE\r\n", 2, 2, FIXED_NOW + timedelta(hours=1)),
+    ]:
+        await _add_word_card(
+            db_session,
+            user_id=USER_A_ID,
+            deck_id=deck.id,
+            word_de=word_de,
+            translation_ua=f"фраза-{word_de}",
+            part_of_speech=pos,
+            state=state,
+            stability=4.0 if reps > 0 else 0.0,
+            difficulty=5.0 if reps > 0 else 0.0,
+            due_at=due_at,
+            reps=reps,
+            lapses=5 if reps > 0 else 0,
+            last_review=FIXED_NOW - timedelta(days=1) if reps > 0 else None,
+        )
+    await db_session.commit()
+
+    # Count SQL SELECT queries executed against user_word_fsrs/words (must be 1, no N+1)
+    executed_statements: list[str] = []
+
+    def _capture_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: Any,
+    ) -> None:
+        executed_statements.append(statement)
+
+    sync_engine = db_session.get_bind().engine
+    event.listen(sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        resp = await cards_client.get(
+            "/api/cards/categories",
+            headers=build_tma_headers(USER_A_ID),
+        )
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _capture_sql)
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "categories": [
+            {
+                "category": "noun",
+                "label_ua": "Іменники",
+                "total_words": 3,
+                "due_count": 1,
+                "new_count": 1,
+            },
+            {
+                "category": "verb",
+                "label_ua": "Дієслова",
+                "total_words": 2,
+                "due_count": 1,
+                "new_count": 1,
+            },
+            {
+                "category": "adjective",
+                "label_ua": "Прикметники",
+                "total_words": 2,
+                "due_count": 0,
+                "new_count": 1,
+            },
+            {
+                "category": "other",
+                "label_ua": "Інше",
+                "total_words": 7,
+                "due_count": 3,
+                "new_count": 2,
+            },
+        ],
+        "total_words": 17,
+    }
+    fsrs_selects = [s for s in executed_statements if "user_word_fsrs" in s.lower()]
+    assert len(fsrs_selects) == 1
+
+
+async def test_phrase_only_dictionary_categories_zero_buckets_total_and_next_compatibility(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_with_deck(db_session, USER_A_ID)
+    w_phrase_due, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="auf jeden Fall",
+        translation_ua="у будь-якому разі",
+        part_of_speech="phrase",
+        state=2,
+        stability=5.0,
+        difficulty=5.0,
+        due_at=FIXED_NOW - timedelta(hours=1),
+        reps=2,
+        lapses=1,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+    await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="zum Beispiel",
+        translation_ua="наприклад",
+        part_of_speech="  PHRASE\n",
+        state=0,
+        due_at=FIXED_NOW,
+        reps=0,
+        lapses=0,
+    )
+    await db_session.commit()
+    phrase_due_id = w_phrase_due.id
+
+    headers = build_tma_headers(USER_A_ID)
+
+    # Categories: all 4 buckets are zero, top-level total_words == 2
+    cat_resp = await cards_client.get("/api/cards/categories", headers=headers)
+    assert cat_resp.status_code == 200
+    assert cat_resp.json() == {
+        "categories": [
+            {
+                "category": "noun",
+                "label_ua": "Іменники",
+                "total_words": 0,
+                "due_count": 0,
+                "new_count": 0,
+            },
+            {
+                "category": "verb",
+                "label_ua": "Дієслова",
+                "total_words": 0,
+                "due_count": 0,
+                "new_count": 0,
+            },
+            {
+                "category": "adjective",
+                "label_ua": "Прикметники",
+                "total_words": 0,
+                "due_count": 0,
+                "new_count": 0,
+            },
+            {
+                "category": "other",
+                "label_ua": "Інше",
+                "total_words": 0,
+                "due_count": 0,
+                "new_count": 0,
+            },
+        ],
+        "total_words": 2,
+    }
+
+    # Filtered GET /api/cards/next for every category returns empty state (both practice modes)
+    for category in ("noun", "verb", "adjective", "other"):
+        for practice_ahead in ("false", "true"):
+            resp = await cards_client.get(
+                "/api/cards/next",
+                headers=headers,
+                params={"category": category, "practice_ahead": practice_ahead},
+            )
+            assert resp.status_code == 200
+            assert resp.json() == {
+                "card": None,
+                "due_count": 0,
+                "new_count": 0,
+                "total_words": 0,
+                "is_practice_ahead": False,
+            }
+
+    # Backward compatibility: GET /api/cards/next WITHOUT category includes phrases
+    unfiltered = await cards_client.get("/api/cards/next", headers=headers)
+    assert unfiltered.status_code == 200
+    unfiltered_data = unfiltered.json()
+    assert unfiltered_data["total_words"] == 2
+    assert unfiltered_data["due_count"] == 1
+    assert unfiltered_data["new_count"] == 1
+    assert unfiltered_data["is_practice_ahead"] is False
+    assert unfiltered_data["card"]["word_id"] == phrase_due_id
+
+
+async def test_get_next_card_filtered_by_category_priorities_practice_ahead_and_exclude(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_with_deck(db_session, USER_A_ID)
+
+    # Noun: 2 due (different lapses), 1 new, 1 upcoming
+    w_noun_due_top, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="der Zug",
+        translation_ua="потяг",
+        part_of_speech=" Noun ",
+        state=2,
+        stability=4.0,
+        difficulty=6.0,
+        due_at=FIXED_NOW - timedelta(minutes=5),
+        reps=3,
+        lapses=3,
+        last_review=FIXED_NOW - timedelta(days=2),
+    )
+    w_noun_due_second, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="die Brücke",
+        translation_ua="міст",
+        part_of_speech="NOUN",
+        state=2,
+        stability=4.0,
+        difficulty=8.0,
+        due_at=FIXED_NOW - timedelta(hours=2),
+        reps=2,
+        lapses=1,
+        last_review=FIXED_NOW - timedelta(days=2),
+    )
+    w_noun_new, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="das Haus",
+        translation_ua="будинок",
+        part_of_speech="noun",
+        state=0,
+        due_at=FIXED_NOW,
+        reps=0,
+        lapses=0,
+    )
+    await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="der Baum",
+        translation_ua="дерево",
+        part_of_speech="noun",
+        state=2,
+        stability=9.0,
+        difficulty=4.0,
+        due_at=FIXED_NOW + timedelta(days=5),
+        reps=3,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+
+    # Adjective: ONLY 2 upcoming cards (due=0, new=0, total=2)
+    w_adj_soon, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="klein",
+        translation_ua="маленький",
+        part_of_speech="\tAdjective\n",
+        state=2,
+        stability=6.0,
+        difficulty=4.0,
+        due_at=FIXED_NOW + timedelta(hours=4),
+        reps=2,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+    w_adj_later, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="groß",
+        translation_ua="великий",
+        part_of_speech="ADJECTIVE",
+        state=2,
+        stability=8.0,
+        difficulty=3.5,
+        due_at=FIXED_NOW + timedelta(days=3),
+        reps=3,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+
+    # Other: 1 due (NULL), 1 new (" Adverb "), 1 upcoming ("   ")
+    w_other_due, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="immer",
+        translation_ua="завжди",
+        part_of_speech=None,
+        state=2,
+        stability=4.0,
+        difficulty=5.0,
+        due_at=FIXED_NOW - timedelta(minutes=20),
+        reps=2,
+        lapses=1,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+    w_other_new, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="oft",
+        translation_ua="часто",
+        part_of_speech=" Adverb ",
+        state=0,
+        due_at=FIXED_NOW,
+        reps=0,
+        lapses=0,
+    )
+    w_other_upcoming, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="manchmal",
+        translation_ua="іноді",
+        part_of_speech="   ",
+        state=2,
+        stability=10.0,
+        difficulty=4.0,
+        due_at=FIXED_NOW + timedelta(days=2),
+        reps=3,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+
+    # Phrase: highest lapses due card + nearest upcoming card -> MUST NEVER leak into filtered calls
+    w_phrase_due, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="wie geht es",
+        translation_ua="як справи",
+        part_of_speech="  Phrase  ",
+        state=2,
+        stability=3.0,
+        difficulty=9.0,
+        due_at=FIXED_NOW - timedelta(days=2),
+        reps=5,
+        lapses=10,
+        last_review=FIXED_NOW - timedelta(days=3),
+    )
+    await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="alles klar",
+        translation_ua="все зрозуміло",
+        part_of_speech="phrase",
+        state=2,
+        stability=7.0,
+        difficulty=4.0,
+        due_at=FIXED_NOW + timedelta(minutes=1),
+        reps=2,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+    await db_session.commit()
+
+    noun_due_top_id = w_noun_due_top.id
+    noun_due_second_id = w_noun_due_second.id
+    noun_new_id = w_noun_new.id
+    adj_soon_id = w_adj_soon.id
+    adj_later_id = w_adj_later.id
+    other_due_id = w_other_due.id
+    other_new_id = w_other_new.id
+    phrase_due_id = w_phrase_due.id
+
+    headers = build_tma_headers(USER_A_ID)
+
+    # 1. Unfiltered (category=None): backward compatible, includes phrase (picks lapses=10 phrase)
+    resp_all = await cards_client.get("/api/cards/next", headers=headers)
+    assert resp_all.status_code == 200
+    assert resp_all.json()["total_words"] == 11
+    assert resp_all.json()["due_count"] == 4
+    assert resp_all.json()["new_count"] == 2
+    assert resp_all.json()["card"]["word_id"] == phrase_due_id
+
+    # 2. category=noun: counts and priority strictly scoped to nouns
+    resp_noun = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={"category": "noun"},
+    )
+    assert resp_noun.status_code == 200
+    assert resp_noun.json()["total_words"] == 4
+    assert resp_noun.json()["due_count"] == 2
+    assert resp_noun.json()["new_count"] == 1
+    assert resp_noun.json()["is_practice_ahead"] is False
+    assert resp_noun.json()["card"]["word_id"] == noun_due_top_id
+
+    # exclude_word_id within noun rotates to second due noun
+    resp_noun_excl = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={"category": "noun", "exclude_word_id": noun_due_top_id},
+    )
+    assert resp_noun_excl.status_code == 200
+    assert resp_noun_excl.json()["card"]["word_id"] == noun_due_second_id
+
+    # Out-of-range int32 exclude_word_id with category MUST NOT 500
+    for bad_exclude in (0, -7, PG_INT32_MAX + 1, 9_999_999_999_999):
+        resp_oob = await cards_client.get(
+            "/api/cards/next",
+            headers=headers,
+            params={"category": "noun", "exclude_word_id": bad_exclude},
+        )
+        assert resp_oob.status_code == 200
+        assert resp_oob.json()["card"]["word_id"] == noun_due_top_id
+
+    # 3. category=verb (0 words): empty response for both practice_ahead=false and true
+    for pa in ("false", "true"):
+        resp_verb = await cards_client.get(
+            "/api/cards/next",
+            headers=headers,
+            params={"category": "verb", "practice_ahead": pa},
+        )
+        assert resp_verb.status_code == 200
+        assert resp_verb.json() == {
+            "card": None,
+            "due_count": 0,
+            "new_count": 0,
+            "total_words": 0,
+            "is_practice_ahead": False,
+        }
+
+    # 4. category=adjective (all upcoming): practice_ahead=false -> card=None, true -> nearest adj
+    resp_adj_default = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={"category": "adjective"},
+    )
+    assert resp_adj_default.status_code == 200
+    assert resp_adj_default.json() == {
+        "card": None,
+        "due_count": 0,
+        "new_count": 0,
+        "total_words": 2,
+        "is_practice_ahead": False,
+    }
+
+    resp_adj_pa = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={"category": "adjective", "practice_ahead": "true"},
+    )
+    assert resp_adj_pa.status_code == 200
+    assert resp_adj_pa.json()["is_practice_ahead"] is True
+    assert resp_adj_pa.json()["total_words"] == 2
+    assert resp_adj_pa.json()["card"]["word_id"] == adj_soon_id
+
+    # exclude_word_id in practice_ahead rotates to second adjective
+    resp_adj_rot = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={
+            "category": "adjective",
+            "practice_ahead": "true",
+            "exclude_word_id": adj_soon_id,
+        },
+    )
+    assert resp_adj_rot.status_code == 200
+    assert resp_adj_rot.json()["is_practice_ahead"] is True
+    assert resp_adj_rot.json()["card"]["word_id"] == adj_later_id
+
+    # Single-candidate fallback in practice_ahead (delete adj_later -> falls back to adj_soon)
+    await db_session.delete(w_adj_later)
+    await db_session.commit()
+    resp_adj_single = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={
+            "category": "adjective",
+            "practice_ahead": "true",
+            "exclude_word_id": adj_soon_id,
+        },
+    )
+    assert resp_adj_single.status_code == 200
+    assert resp_adj_single.json()["is_practice_ahead"] is True
+    assert resp_adj_single.json()["total_words"] == 1
+    assert resp_adj_single.json()["card"]["word_id"] == adj_soon_id
+
+    # 5. category=other: excludes phrases, picks NULL due card, rotates to Adverb new card
+    resp_other = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={"category": "other"},
+    )
+    assert resp_other.status_code == 200
+    assert resp_other.json()["total_words"] == 3
+    assert resp_other.json()["due_count"] == 1
+    assert resp_other.json()["new_count"] == 1
+    assert resp_other.json()["card"]["word_id"] == other_due_id
+
+    resp_other_excl = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={"category": "other", "exclude_word_id": other_due_id},
+    )
+    assert resp_other_excl.status_code == 200
+    assert resp_other_excl.json()["card"]["word_id"] == other_new_id
+
+    # Single-candidate fallback in due/new within category=other (no leak from noun/phrase)
+    await db_session.delete(w_other_new)
+    await db_session.delete(w_other_upcoming)
+    await db_session.commit()
+
+    resp_other_fallback = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={
+            "category": "other",
+            "practice_ahead": "true",
+            "exclude_word_id": other_due_id,
+        },
+    )
+    assert resp_other_fallback.status_code == 200
+    assert resp_other_fallback.json()["total_words"] == 1
+    assert resp_other_fallback.json()["due_count"] == 1
+    assert resp_other_fallback.json()["is_practice_ahead"] is False
+    assert resp_other_fallback.json()["card"]["word_id"] == other_due_id
+
+    # Single-new-card fallback in category=noun when due cards pushed to future
+    for wid in (noun_due_top_id, noun_due_second_id):
+        row = await db_session.get(UserWordFSRS, (USER_A_ID, wid))
+        assert row is not None
+        row.due_at = FIXED_NOW + timedelta(days=4)
+    await db_session.commit()
+
+    resp_noun_new_fallback = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={"category": "noun", "exclude_word_id": noun_new_id},
+    )
+    assert resp_noun_new_fallback.status_code == 200
+    assert resp_noun_new_fallback.json()["due_count"] == 0
+    assert resp_noun_new_fallback.json()["new_count"] == 1
+    assert resp_noun_new_fallback.json()["is_practice_ahead"] is False
+    assert resp_noun_new_fallback.json()["card"]["word_id"] == noun_new_id
+
+
+@pytest.mark.parametrize(
+    "invalid_category",
+    ["phrase", "adverb", "all", "NOUN", "", "unknown", "Verb", " noun "],
+)
+async def test_get_next_card_rejects_invalid_category_with_422(
+    cards_client: AsyncClient,
+    invalid_category: str,
+) -> None:
+    resp = await cards_client.get(
+        "/api/cards/next",
+        headers=build_tma_headers(USER_A_ID),
+        params={"category": invalid_category},
+    )
+    assert resp.status_code == 422
+
+
+async def test_categories_and_filtered_next_strict_user_id_isolation(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_with_deck(db_session, USER_A_ID)
+    _, deck_b = await _seed_user_with_deck(db_session, USER_B_ID)
+
+    w_a_noun, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="der Hund",
+        translation_ua="собака",
+        part_of_speech="noun",
+        state=0,
+        due_at=FIXED_NOW,
+        reps=0,
+    )
+    w_b_verb, _ = await _add_word_card(
+        db_session,
+        user_id=USER_B_ID,
+        deck_id=deck_b.id,
+        word_de="laufen",
+        translation_ua="бігти",
+        part_of_speech="verb",
+        state=2,
+        stability=5.0,
+        difficulty=5.0,
+        due_at=FIXED_NOW - timedelta(hours=1),
+        reps=2,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+    await _add_word_card(
+        db_session,
+        user_id=USER_B_ID,
+        deck_id=deck_b.id,
+        word_de="sehen",
+        translation_ua="бачити",
+        part_of_speech="verb",
+        state=0,
+        due_at=FIXED_NOW,
+        reps=0,
+    )
+    await _add_word_card(
+        db_session,
+        user_id=USER_B_ID,
+        deck_id=deck_b.id,
+        word_de="guten Tag",
+        translation_ua="добрий день",
+        part_of_speech="phrase",
+        state=0,
+        due_at=FIXED_NOW,
+        reps=0,
+    )
+    await db_session.commit()
+    word_a_id = w_a_noun.id
+    word_b_id = w_b_verb.id
+
+    headers_a = build_tma_headers(USER_A_ID)
+    headers_b = build_bot_headers(USER_B_ID)
+
+    # User A categories see only User A's noun
+    cat_a = await cards_client.get("/api/cards/categories", headers=headers_a)
+    assert cat_a.status_code == 200
+    assert cat_a.json() == {
+        "categories": [
+            {
+                "category": "noun",
+                "label_ua": "Іменники",
+                "total_words": 1,
+                "due_count": 0,
+                "new_count": 1,
+            },
+            {
+                "category": "verb",
+                "label_ua": "Дієслова",
+                "total_words": 0,
+                "due_count": 0,
+                "new_count": 0,
+            },
+            {
+                "category": "adjective",
+                "label_ua": "Прикметники",
+                "total_words": 0,
+                "due_count": 0,
+                "new_count": 0,
+            },
+            {
+                "category": "other",
+                "label_ua": "Інше",
+                "total_words": 0,
+                "due_count": 0,
+                "new_count": 0,
+            },
+        ],
+        "total_words": 1,
+    }
+
+    # User A filtered verb sees 0 cards (never User B's verbs)
+    next_a_verb = await cards_client.get(
+        "/api/cards/next",
+        headers=headers_a,
+        params={"category": "verb", "practice_ahead": "true"},
+    )
+    assert next_a_verb.status_code == 200
+    assert next_a_verb.json()["card"] is None
+    assert next_a_verb.json()["total_words"] == 0
+
+    next_a_noun = await cards_client.get(
+        "/api/cards/next",
+        headers=headers_a,
+        params={"category": "noun"},
+    )
+    assert next_a_noun.status_code == 200
+    assert next_a_noun.json()["card"]["word_id"] == word_a_id
+
+    # User B categories see only User B's verbs + phrase total
+    cat_b = await cards_client.get("/api/cards/categories", headers=headers_b)
+    assert cat_b.status_code == 200
+    assert cat_b.json()["total_words"] == 3
+    by_cat_b = {item["category"]: item for item in cat_b.json()["categories"]}
+    assert by_cat_b["noun"]["total_words"] == 0
+    assert by_cat_b["verb"] == {
+        "category": "verb",
+        "label_ua": "Дієслова",
+        "total_words": 2,
+        "due_count": 1,
+        "new_count": 1,
+    }
+
+    next_b_noun = await cards_client.get(
+        "/api/cards/next",
+        headers=headers_b,
+        params={"category": "noun", "practice_ahead": "true"},
+    )
+    assert next_b_noun.status_code == 200
+    assert next_b_noun.json()["card"] is None
+    assert next_b_noun.json()["total_words"] == 0
+
+    next_b_verb = await cards_client.get(
+        "/api/cards/next",
+        headers=headers_b,
+        params={"category": "verb"},
+    )
+    assert next_b_verb.status_code == 200
+    assert next_b_verb.json()["card"]["word_id"] == word_b_id
+
+
+async def test_categories_and_filtered_next_normalize_non_utc_now_and_are_read_only(
+    db_session: AsyncSession,
+) -> None:
+    initial_reset_date = date(2026, 7, 1)
+    _, deck = await _seed_user_with_deck(
+        db_session,
+        USER_A_ID,
+        daily_llm_calls=11,
+        llm_calls_reset_date=initial_reset_date,
+    )
+    w_noun_boundary, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="der Morgen",
+        translation_ua="ранок",
+        part_of_speech="noun",
+        state=2,
+        stability=5.0,
+        difficulty=4.5,
+        due_at=FIXED_NOW,  # exact UTC instant matching KYIV_FIXED_NOW (UTC+3)
+        reps=2,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+    w_verb_future, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="sprechen",
+        translation_ua="говорити",
+        part_of_speech="verb",
+        state=2,
+        stability=6.0,
+        difficulty=5.0,
+        due_at=FIXED_NOW + timedelta(seconds=1),  # 1s after KYIV_FIXED_NOW -> upcoming
+        reps=3,
+        lapses=1,
+        last_review=FIXED_NOW - timedelta(days=2),
+    )
+    await db_session.commit()
+    noun_id = w_noun_boundary.id
+    verb_id = w_verb_future.id
+
+    test_app = create_app(
+        settings=Settings(
+            _env_file=None,
+            app_env="test",
+            database_url=None,
+            bot_token=TEST_BOT_TOKEN,
+            internal_api_key=TEST_INTERNAL_API_KEY,
+        ),
+    )
+
+    async def override_get_db() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    test_app.dependency_overrides[get_db] = override_get_db
+    test_app.dependency_overrides[get_utc_now] = lambda: KYIV_FIXED_NOW
+
+    transport = ASGITransport(app=test_app)
+    headers = build_bot_headers(USER_A_ID)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+        with respx.mock(assert_all_called=False) as http_mock:
+            cat_resp = await async_client.get("/api/cards/categories", headers=headers)
+            next_noun = await async_client.get(
+                "/api/cards/next",
+                headers=headers,
+                params={"category": "noun"},
+            )
+            next_verb = await async_client.get(
+                "/api/cards/next",
+                headers=headers,
+                params={"category": "verb"},
+            )
+            assert len(http_mock.calls) == 0
+
+    assert cat_resp.status_code == 200
+    by_cat = {item["category"]: item for item in cat_resp.json()["categories"]}
+    assert by_cat["noun"] == {
+        "category": "noun",
+        "label_ua": "Іменники",
+        "total_words": 1,
+        "due_count": 1,
+        "new_count": 0,
+    }
+    assert by_cat["verb"] == {
+        "category": "verb",
+        "label_ua": "Дієслова",
+        "total_words": 1,
+        "due_count": 0,
+        "new_count": 0,
+    }
+    assert cat_resp.json()["total_words"] == 2
+
+    assert next_noun.status_code == 200
+    assert next_noun.json()["card"]["word_id"] == noun_id
+    due_dt = datetime.fromisoformat(next_noun.json()["card"]["due_at"])
+    assert due_dt.utcoffset() == timedelta(0)
+    assert due_dt == FIXED_NOW
+
+    assert next_verb.status_code == 200
+    assert next_verb.json()["card"] is None
+    assert next_verb.json()["due_count"] == 0
+    assert next_verb.json()["total_words"] == 1
+
+    # Verify zero mutations on user_word_fsrs, quota, sessions, and attempts
+    db_session.expire_all()
+    noun_fsrs = await db_session.get(UserWordFSRS, (USER_A_ID, noun_id))
+    verb_fsrs = await db_session.get(UserWordFSRS, (USER_A_ID, verb_id))
+    assert noun_fsrs is not None
+    assert noun_fsrs.reps == 2
+    assert noun_fsrs.lapses == 0
+    assert noun_fsrs.due_at == FIXED_NOW
+    assert verb_fsrs is not None
+    assert verb_fsrs.reps == 3
+    assert verb_fsrs.lapses == 1
+    assert verb_fsrs.due_at == FIXED_NOW + timedelta(seconds=1)
+
+    user = await db_session.get(User, USER_A_ID)
+    assert user is not None
+    assert user.daily_llm_calls == 11
+    assert user.llm_calls_reset_date == initial_reset_date
+
+    sessions_count = int(
+        (
+            await db_session.execute(
+                select(func.count(TrainingSession.id)).where(TrainingSession.user_id == USER_A_ID),
+            )
+        ).scalar_one(),
+    )
+    attempts_count = int(
+        (
+            await db_session.execute(
+                select(func.count(Attempt.id)).where(Attempt.user_id == USER_A_ID),
+            )
+        ).scalar_one(),
+    )
+    assert sessions_count == 0
+    assert attempts_count == 0

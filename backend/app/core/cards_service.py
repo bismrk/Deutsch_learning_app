@@ -16,6 +16,9 @@ from app.core.fsrs_engine import (
 )
 from app.db.models import UserWordFSRS, Word
 from app.schemas.cards import (
+    CardCategoriesResponse,
+    CardCategory,
+    CardCategorySummary,
     CardIntervalPreview,
     CardItem,
     CardRating,
@@ -25,6 +28,13 @@ from app.schemas.cards import (
 
 PG_INT32_MAX = 2_147_483_647
 CARD_RATINGS: tuple[CardRating, ...] = (1, 2, 3, 4)
+POS_WHITESPACE_CHARS = " \t\r\n"
+CARD_CATEGORY_SPECS: tuple[tuple[CardCategory, str], ...] = (
+    ("noun", "Іменники"),
+    ("verb", "Дієслова"),
+    ("adjective", "Прикметники"),
+    ("other", "Інше"),
+)
 
 SECONDS_PER_MINUTE = 60
 SECONDS_PER_HOUR = 3_600
@@ -156,14 +166,48 @@ def _upcoming_card_filter(now_utc: datetime) -> Any:
     )
 
 
+def _normalized_part_of_speech() -> Any:
+    return func.coalesce(
+        func.lower(func.btrim(Word.part_of_speech, POS_WHITESPACE_CHARS)),
+        "",
+    )
+
+
+def _category_case_expr() -> Any:
+    normalized_pos = _normalized_part_of_speech()
+    return case(
+        (normalized_pos == "noun", "noun"),
+        (normalized_pos == "verb", "verb"),
+        (normalized_pos == "adjective", "adjective"),
+        (normalized_pos == "phrase", None),
+        else_="other",
+    )
+
+
+def _category_filter(category: CardCategory) -> Any:
+    normalized_pos = _normalized_part_of_speech()
+    if category == "noun":
+        return normalized_pos == "noun"
+    if category == "verb":
+        return normalized_pos == "verb"
+    if category == "adjective":
+        return normalized_pos == "adjective"
+    if category == "other":
+        return normalized_pos.notin_(("noun", "verb", "adjective", "phrase"))
+    raise ValueError(f"Unsupported card category: {category}")
+
+
 async def _fetch_due_card(
     db: AsyncSession,
     user_id: int,
     now_utc: datetime,
     *,
+    category: CardCategory | None = None,
     exclude_word_id: int | None,
 ) -> tuple[UserWordFSRS, Word] | None:
     filters: list[Any] = [UserWordFSRS.user_id == user_id, _due_card_filter(now_utc)]
+    if category is not None:
+        filters.append(_category_filter(category))
     if exclude_word_id is not None:
         filters.append(UserWordFSRS.word_id != exclude_word_id)
 
@@ -187,9 +231,12 @@ async def _fetch_new_card(
     db: AsyncSession,
     user_id: int,
     *,
+    category: CardCategory | None = None,
     exclude_word_id: int | None,
 ) -> tuple[UserWordFSRS, Word] | None:
     filters: list[Any] = [UserWordFSRS.user_id == user_id, _new_card_filter()]
+    if category is not None:
+        filters.append(_category_filter(category))
     if exclude_word_id is not None:
         filters.append(UserWordFSRS.word_id != exclude_word_id)
 
@@ -209,9 +256,12 @@ async def _fetch_upcoming_card(
     user_id: int,
     now_utc: datetime,
     *,
+    category: CardCategory | None = None,
     exclude_word_id: int | None,
 ) -> tuple[UserWordFSRS, Word] | None:
     filters: list[Any] = [UserWordFSRS.user_id == user_id, _upcoming_card_filter(now_utc)]
+    if category is not None:
+        filters.append(_category_filter(category))
     if exclude_word_id is not None:
         filters.append(UserWordFSRS.word_id != exclude_word_id)
 
@@ -248,16 +298,82 @@ def _build_card_item(card: UserWordFSRS, word: Word, *, now_utc: datetime) -> Ca
     )
 
 
+async def get_card_categories(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    now: datetime,
+) -> CardCategoriesResponse:
+    """Return SQL-aggregated queue counts for the 4 part-of-speech flashcard categories."""
+    now_utc = _ensure_utc(now, field_name="now")
+
+    categorized_cards = (
+        select(
+            _category_case_expr().label("category"),
+            UserWordFSRS.word_id.label("word_id"),
+            case((_due_card_filter(now_utc), 1), else_=0).label("is_due"),
+            case((_new_card_filter(), 1), else_=0).label("is_new"),
+        )
+        .join(Word, Word.id == UserWordFSRS.word_id)
+        .where(UserWordFSRS.user_id == user_id)
+        .subquery()
+    )
+
+    stmt = select(
+        categorized_cards.c.category,
+        func.count(categorized_cards.c.word_id).label("total_words"),
+        func.coalesce(func.sum(categorized_cards.c.is_due), 0).label("due_count"),
+        func.coalesce(func.sum(categorized_cards.c.is_new), 0).label("new_count"),
+    ).group_by(categorized_cards.c.category)
+
+    rows = (await db.execute(stmt)).all()
+
+    counts_by_category: dict[str, tuple[int, int, int]] = {}
+    overall_total_words = 0
+    for row in rows:
+        row_total = int(row.total_words)
+        overall_total_words += row_total
+        if row.category is not None:
+            counts_by_category[str(row.category)] = (
+                row_total,
+                int(row.due_count),
+                int(row.new_count),
+            )
+
+    categories: list[CardCategorySummary] = []
+    for category_key, label_ua in CARD_CATEGORY_SPECS:
+        cat_total, cat_due, cat_new = counts_by_category.get(category_key, (0, 0, 0))
+        categories.append(
+            CardCategorySummary(
+                category=category_key,
+                label_ua=label_ua,
+                total_words=cat_total,
+                due_count=cat_due,
+                new_count=cat_new,
+            ),
+        )
+
+    return CardCategoriesResponse(
+        categories=categories,
+        total_words=overall_total_words,
+    )
+
+
 async def get_next_card(
     db: AsyncSession,
     user_id: int,
     *,
     now: datetime,
+    category: CardCategory | None = None,
     practice_ahead: bool = False,
     exclude_word_id: int | None = None,
 ) -> NextCardResponse:
     """Return the next Anki flashcard, user counts, and non-mutating FSRS interval previews."""
     now_utc = _ensure_utc(now, field_name="now")
+
+    counts_filters: list[Any] = [UserWordFSRS.user_id == user_id]
+    if category is not None:
+        counts_filters.append(_category_filter(category))
 
     counts_stmt = (
         select(
@@ -268,7 +384,7 @@ async def get_next_card(
             func.coalesce(func.sum(case((_new_card_filter(), 1), else_=0)), 0).label("new_count"),
         )
         .join(Word, Word.id == UserWordFSRS.word_id)
-        .where(UserWordFSRS.user_id == user_id)
+        .where(*counts_filters)
     )
     counts_row = (await db.execute(counts_stmt)).one()
     total_words = int(counts_row.total_words)
@@ -299,28 +415,48 @@ async def get_next_card(
                 db,
                 user_id,
                 now_utc,
+                category=category,
                 exclude_word_id=effective_exclude_id,
             )
         if selected is None and new_count > 0:
             selected = await _fetch_new_card(
                 db,
                 user_id,
+                category=category,
                 exclude_word_id=effective_exclude_id,
             )
         if selected is None and effective_exclude_id is not None:
             if due_count > 0:
-                selected = await _fetch_due_card(db, user_id, now_utc, exclude_word_id=None)
+                selected = await _fetch_due_card(
+                    db,
+                    user_id,
+                    now_utc,
+                    category=category,
+                    exclude_word_id=None,
+                )
             if selected is None and new_count > 0:
-                selected = await _fetch_new_card(db, user_id, exclude_word_id=None)
+                selected = await _fetch_new_card(
+                    db,
+                    user_id,
+                    category=category,
+                    exclude_word_id=None,
+                )
     elif practice_ahead:
         selected = await _fetch_upcoming_card(
             db,
             user_id,
             now_utc,
+            category=category,
             exclude_word_id=effective_exclude_id,
         )
         if selected is None and effective_exclude_id is not None:
-            selected = await _fetch_upcoming_card(db, user_id, now_utc, exclude_word_id=None)
+            selected = await _fetch_upcoming_card(
+                db,
+                user_id,
+                now_utc,
+                category=category,
+                exclude_word_id=None,
+            )
         is_practice_ahead = selected is not None
 
     if selected is None:
@@ -387,12 +523,14 @@ async def review_user_card(
 
 
 __all__ = [
+    "CARD_CATEGORY_SPECS",
     "CARD_RATINGS",
     "PG_INT32_MAX",
     "CardNotFoundError",
     "build_interval_previews",
     "compute_interval_seconds",
     "format_interval_ua",
+    "get_card_categories",
     "get_next_card",
     "is_valid_pg_int32_id",
     "review_user_card",
