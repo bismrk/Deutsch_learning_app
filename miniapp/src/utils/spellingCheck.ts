@@ -1,5 +1,7 @@
 import type { CardRating } from "../api/types";
 
+export type NounGender = "der" | "das" | "die";
+
 export type SpellingVerdict =
   | "exact"
   | "minor_typo"
@@ -14,32 +16,39 @@ export interface SpellingCheckOptions {
   requirePartizipII?: boolean;
 }
 
-export type DiffSegmentKind =
-  | "equal"
-  | "minor"
-  | "missing"
-  | "extra"
-  | "mismatch";
+export type AnkiUserSegmentKind = "match" | "missing" | "wrong";
+export type AnkiExpectedSegmentKind = "match" | "missed";
 
-export interface DiffSegment {
+export interface AnkiUserSegment {
   text: string;
-  kind: DiffSegmentKind;
+  kind: AnkiUserSegmentKind;
+}
+
+export interface AnkiExpectedSegment {
+  text: string;
+  kind: AnkiExpectedSegmentKind;
 }
 
 export interface SpellingCheckResult {
+  isExact: boolean;
   verdict: SpellingVerdict;
   recommendedRating: CardRating;
-  badgeLabel: string;
-  explanation: string;
   normalizedAnswer: string;
   normalizedTarget: string;
-  segments: DiffSegment[];
-  userSegments: DiffSegment[];
-  targetSegments: DiffSegment[];
+  userSegments: AnkiUserSegment[];
+  expectedSegments: AnkiExpectedSegment[];
+}
+
+export interface BoldTextToken {
+  text: string;
+  bold: boolean;
 }
 
 const ARTICLE_PREFIX_RE = /^(der|die|das)\s+(.+)$/i;
+const NOUN_GENDER_RE = /^(der|das|die)\s+\S/i;
 const AUX_PREFIX_RE = /^(hat|ist)\s+(.+)$/i;
+
+const MAX_DP_CELLS = 40_000;
 
 const UMLAUT_TO_BASE: Record<string, string> = {
   ä: "a",
@@ -53,48 +62,133 @@ const UMLAUT_TO_DIGRAPH: Record<string, string> = {
   ü: "ue",
 };
 
-interface MinorStep {
-  uText: string;
-  tText: string;
-  kind: "equal" | "minor";
-  caseDiff: boolean;
-  umlautDiff: boolean;
-  eszettDiff: boolean;
-}
+const POS_LABELS_DE: Record<string, string> = {
+  noun: "NOMEN",
+  verb: "VERB",
+  adjective: "ADJEKTIV",
+  adverb: "ADVERB",
+  phrase: "AUSDRUCK",
+  other: "SONSTIGES",
+};
 
-interface MinorMatch {
-  steps: MinorStep[];
-  caseDiff: boolean;
-  umlautDiff: boolean;
-  eszettDiff: boolean;
-}
+const BEISPIEL_LABELS_BY_CEFR: Record<string, string> = {
+  A1: "BEISPIEL (A1)",
+  A2: "BEISPIEL (A2)",
+  B1: "BEISPIEL (A2\u2013B1)",
+  B2: "BEISPIEL (B1\u2013B2)",
+  C1: "BEISPIEL (B2\u2013C1)",
+  C2: "BEISPIEL (C1\u2013C2)",
+};
 
 export function normalizeWhitespace(value: string): string {
   return value.normalize("NFC").trim().replace(/\s+/g, " ");
 }
 
-function isUpperChar(char: string): boolean {
-  return char !== char.toLowerCase() && char === char.toUpperCase();
-}
-
-function isDigraphCaseMismatch(digraph: string, singleChar: string): boolean {
-  if (isUpperChar(singleChar)) {
-    // Uppercase Ä/Ö/Ü matches Ae/AE, Oe/OE, Ue/UE (first char uppercase).
-    return !isUpperChar(digraph[0] ?? "");
+export function detectNounGender(
+  wordDe: string,
+  partOfSpeech?: string | null,
+): NounGender | null {
+  const normalizedPos =
+    typeof partOfSpeech === "string" ? partOfSpeech.trim().toLowerCase() : "";
+  if (normalizedPos !== "noun") {
+    return null;
   }
-  // Lowercase ä/ö/ü matches ae/oe/ue (both chars lowercase).
-  return digraph !== digraph.toLowerCase();
-}
-
-function isEszettCaseMismatch(ssText: string, eszettChar: string): boolean {
-  if (eszettChar === "ẞ") {
-    return ssText !== "SS";
+  const match = NOUN_GENDER_RE.exec(wordDe.trim());
+  if (!match) {
+    return null;
   }
-  return ssText !== "ss";
+  return match[1]!.toLowerCase() as NounGender;
 }
 
-function mergeSegments(segments: DiffSegment[]): DiffSegment[] {
-  const merged: DiffSegment[] = [];
+export function formatPartOfSpeechDe(
+  partOfSpeech?: string | null,
+): string | null {
+  if (typeof partOfSpeech !== "string") {
+    return null;
+  }
+  const trimmed = partOfSpeech.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  return POS_LABELS_DE[trimmed.toLowerCase()] ?? trimmed.toUpperCase();
+}
+
+export function normalizeCefrLevel(cefrLevel?: string | null): string | null {
+  if (typeof cefrLevel !== "string") {
+    return null;
+  }
+  const trimmed = cefrLevel.trim();
+  return trimmed.length > 0 ? trimmed.toUpperCase() : null;
+}
+
+export function formatBeispielLabel(cefrLevel?: string | null): string {
+  const normalized = normalizeCefrLevel(cefrLevel);
+  if (!normalized) {
+    return "BEISPIEL";
+  }
+  return BEISPIEL_LABELS_BY_CEFR[normalized] ?? "BEISPIEL";
+}
+
+export function parseBoldMarkdown(text: string): BoldTextToken[] {
+  if (!text) {
+    return [];
+  }
+
+  const tokens: BoldTextToken[] = [];
+  const pushToken = (chunk: string, bold: boolean) => {
+    if (chunk.length === 0) {
+      return;
+    }
+    const previous = tokens[tokens.length - 1];
+    if (previous && previous.bold === bold) {
+      previous.text += chunk;
+    } else {
+      tokens.push({ text: chunk, bold });
+    }
+  };
+
+  let cursor = 0;
+  while (cursor < text.length) {
+    const openIdx = text.indexOf("**", cursor);
+    if (openIdx === -1) {
+      pushToken(text.slice(cursor), false);
+      break;
+    }
+
+    const closeIdx = text.indexOf("**", openIdx + 2);
+    if (closeIdx === -1) {
+      pushToken(text.slice(cursor), false);
+      break;
+    }
+
+    if (closeIdx === openIdx + 2) {
+      pushToken(text.slice(cursor, openIdx + 2), false);
+      cursor = openIdx + 2;
+      continue;
+    }
+
+    if (openIdx > cursor) {
+      pushToken(text.slice(cursor, openIdx), false);
+    }
+    pushToken(text.slice(openIdx + 2, closeIdx), true);
+    cursor = closeIdx + 2;
+  }
+
+  return tokens;
+}
+
+function charsEqual(a: string, b: string, caseSensitive: boolean): boolean {
+  return caseSensitive ? a === b : a.toLowerCase() === b.toLowerCase();
+}
+
+function stringsEqual(a: string, b: string, caseSensitive: boolean): boolean {
+  return caseSensitive ? a === b : a.toLowerCase() === b.toLowerCase();
+}
+
+function mergeSegments<K extends string>(
+  segments: Array<{ text: string; kind: K }>,
+): Array<{ text: string; kind: K }> {
+  const merged: Array<{ text: string; kind: K }> = [];
   for (const segment of segments) {
     if (segment.text.length === 0) {
       continue;
@@ -109,42 +203,195 @@ function mergeSegments(segments: DiffSegment[]): DiffSegment[] {
   return merged;
 }
 
-function matchMinorOrthography(user: string, target: string): MinorMatch | null {
+function buildAnkiDiff(
+  user: string,
+  target: string,
+  caseSensitive: boolean,
+): {
+  userSegments: AnkiUserSegment[];
+  expectedSegments: AnkiExpectedSegment[];
+} {
   const u = Array.from(user);
   const t = Array.from(target);
   const n = u.length;
   const m = t.length;
 
-  interface Cell {
-    cost: number;
-    prevI: number;
-    prevJ: number;
-    step: MinorStep | null;
+  if (n === 0 && m === 0) {
+    return { userSegments: [], expectedSegments: [] };
+  }
+  if (n === 0) {
+    return {
+      userSegments: [{ text: "-".repeat(m), kind: "missing" }],
+      expectedSegments: [{ text: target, kind: "missed" }],
+    };
+  }
+  if (m === 0) {
+    return {
+      userSegments: [{ text: user, kind: "wrong" }],
+      expectedSegments: [],
+    };
   }
 
-  const dp: Array<Array<Cell | null>> = Array.from({ length: n + 1 }, () =>
-    Array.from({ length: m + 1 }, () => null),
-  );
-  dp[0]![0] = { cost: 0, prevI: -1, prevJ: -1, step: null };
+  let prefixLen = 0;
+  while (
+    prefixLen < n &&
+    prefixLen < m &&
+    charsEqual(u[prefixLen]!, t[prefixLen]!, caseSensitive)
+  ) {
+    prefixLen += 1;
+  }
 
-  const relax = (
-    nextI: number,
-    nextJ: number,
-    cost: number,
-    prevI: number,
-    prevJ: number,
-    step: MinorStep,
-  ) => {
-    const existing = dp[nextI]![nextJ];
-    if (existing === null || cost < existing.cost) {
-      dp[nextI]![nextJ] = { cost, prevI, prevJ, step };
+  if (prefixLen === n && prefixLen === m) {
+    return {
+      userSegments: [{ text: user, kind: "match" }],
+      expectedSegments: [{ text: target, kind: "match" }],
+    };
+  }
+
+  let suffixLen = 0;
+  while (
+    suffixLen < n - prefixLen &&
+    suffixLen < m - prefixLen &&
+    charsEqual(
+      u[n - 1 - suffixLen]!,
+      t[m - 1 - suffixLen]!,
+      caseSensitive,
+    )
+  ) {
+    suffixLen += 1;
+  }
+
+  const userSegments: AnkiUserSegment[] = [];
+  const expectedSegments: AnkiExpectedSegment[] = [];
+
+  if (prefixLen > 0) {
+    userSegments.push({ text: u.slice(0, prefixLen).join(""), kind: "match" });
+    expectedSegments.push({
+      text: t.slice(0, prefixLen).join(""),
+      kind: "match",
+    });
+  }
+
+  const uMid = u.slice(prefixLen, n - suffixLen);
+  const tMid = t.slice(prefixLen, m - suffixLen);
+  const nu = uMid.length;
+  const mt = tMid.length;
+
+  if (nu === 0 && mt > 0) {
+    userSegments.push({ text: "-".repeat(mt), kind: "missing" });
+    expectedSegments.push({ text: tMid.join(""), kind: "missed" });
+  } else if (mt === 0 && nu > 0) {
+    userSegments.push({ text: uMid.join(""), kind: "wrong" });
+  } else if (nu * mt > MAX_DP_CELLS) {
+    userSegments.push({ text: uMid.join(""), kind: "wrong" });
+    expectedSegments.push({ text: tMid.join(""), kind: "missed" });
+  } else if (nu > 0 && mt > 0) {
+    const dp: Int32Array[] = Array.from(
+      { length: nu + 1 },
+      () => new Int32Array(mt + 1),
+    );
+
+    for (let j = 0; j <= mt; j += 1) {
+      dp[nu]![j] = mt - j;
     }
+    for (let i = 0; i <= nu; i += 1) {
+      dp[i]![mt] = nu - i;
+    }
+
+    for (let i = nu - 1; i >= 0; i -= 1) {
+      const row = dp[i]!;
+      const nextRow = dp[i + 1]!;
+      const uChar = uMid[i]!;
+      for (let j = mt - 1; j >= 0; j -= 1) {
+        if (charsEqual(uChar, tMid[j]!, caseSensitive)) {
+          row[j] = nextRow[j + 1]!;
+        } else {
+          const sub = nextRow[j + 1]!;
+          const ins = nextRow[j]!;
+          const del = row[j + 1]!;
+          row[j] = 1 + Math.min(sub, ins, del);
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < nu && j < mt) {
+      const uChar = uMid[i]!;
+      const tChar = tMid[j]!;
+      const cur = dp[i]![j]!;
+
+      if (charsEqual(uChar, tChar, caseSensitive) && cur === dp[i + 1]![j + 1]!) {
+        userSegments.push({ text: uChar, kind: "match" });
+        expectedSegments.push({ text: tChar, kind: "match" });
+        i += 1;
+        j += 1;
+      } else if (cur === 1 + dp[i + 1]![j + 1]!) {
+        userSegments.push({ text: uChar, kind: "wrong" });
+        expectedSegments.push({ text: tChar, kind: "missed" });
+        i += 1;
+        j += 1;
+      } else if (cur === 1 + dp[i + 1]![j]!) {
+        userSegments.push({ text: uChar, kind: "wrong" });
+        i += 1;
+      } else {
+        userSegments.push({ text: "-", kind: "missing" });
+        expectedSegments.push({ text: tChar, kind: "missed" });
+        j += 1;
+      }
+    }
+
+    while (i < nu) {
+      userSegments.push({ text: uMid[i]!, kind: "wrong" });
+      i += 1;
+    }
+
+    while (j < mt) {
+      userSegments.push({ text: "-", kind: "missing" });
+      expectedSegments.push({ text: tMid[j]!, kind: "missed" });
+      j += 1;
+    }
+  }
+
+  if (suffixLen > 0) {
+    userSegments.push({
+      text: u.slice(n - suffixLen).join(""),
+      kind: "match",
+    });
+    expectedSegments.push({
+      text: t.slice(m - suffixLen).join(""),
+      kind: "match",
+    });
+  }
+
+  return {
+    userSegments: mergeSegments(userSegments),
+    expectedSegments: mergeSegments(expectedSegments),
   };
+}
+
+function isMinorOrthographyMatch(
+  user: string,
+  target: string,
+  caseSensitive: boolean,
+): boolean {
+  const u = Array.from(user);
+  const t = Array.from(target);
+  const n = u.length;
+  const m = t.length;
+
+  if (n * m > MAX_DP_CELLS) {
+    return false;
+  }
+
+  const dp: boolean[][] = Array.from({ length: n + 1 }, () =>
+    Array.from({ length: m + 1 }, () => false),
+  );
+  dp[0]![0] = true;
 
   for (let i = 0; i <= n; i += 1) {
     for (let j = 0; j <= m; j += 1) {
-      const current = dp[i]![j];
-      if (!current) {
+      if (!dp[i]![j]) {
         continue;
       }
 
@@ -154,346 +401,52 @@ function matchMinorOrthography(user: string, target: string): MinorMatch | null 
         const uLow = uChar.toLowerCase();
         const tLow = tChar.toLowerCase();
 
-        if (uChar === tChar) {
-          relax(i + 1, j + 1, current.cost, i, j, {
-            uText: uChar,
-            tText: tChar,
-            kind: "equal",
-            caseDiff: false,
-            umlautDiff: false,
-            eszettDiff: false,
-          });
-        } else if (uLow === tLow) {
-          relax(i + 1, j + 1, current.cost + 1, i, j, {
-            uText: uChar,
-            tText: tChar,
-            kind: "minor",
-            caseDiff: true,
-            umlautDiff: false,
-            eszettDiff: false,
-          });
-        } else if (
+        if (
+          charsEqual(uChar, tChar, caseSensitive) ||
+          uLow === tLow ||
           UMLAUT_TO_BASE[tLow] === uLow ||
           UMLAUT_TO_BASE[uLow] === tLow
         ) {
-          const caseDiff = isUpperChar(uChar) !== isUpperChar(tChar);
-          relax(i + 1, j + 1, current.cost + 2 + (caseDiff ? 1 : 0), i, j, {
-            uText: uChar,
-            tText: tChar,
-            kind: "minor",
-            caseDiff,
-            umlautDiff: true,
-            eszettDiff: false,
-          });
+          dp[i + 1]![j + 1] = true;
         }
       }
 
       if (i + 1 < n && j < m) {
-        const uPair = `${u[i]!}${u[i + 1]!}`;
-        const uPairLow = uPair.toLowerCase();
+        const uPairLow = `${u[i]!}${u[i + 1]!}`.toLowerCase();
         const tChar = t[j]!;
         const tLow = tChar.toLowerCase();
 
-        if (UMLAUT_TO_DIGRAPH[tLow] === uPairLow) {
-          const caseDiff = isDigraphCaseMismatch(uPair, tChar);
-          relax(i + 2, j + 1, current.cost + 2 + (caseDiff ? 1 : 0), i, j, {
-            uText: uPair,
-            tText: tChar,
-            kind: "minor",
-            caseDiff,
-            umlautDiff: true,
-            eszettDiff: false,
-          });
-        } else if ((tChar === "ß" || tChar === "ẞ") && uPairLow === "ss") {
-          const caseDiff = isEszettCaseMismatch(uPair, tChar);
-          relax(i + 2, j + 1, current.cost + 2 + (caseDiff ? 1 : 0), i, j, {
-            uText: uPair,
-            tText: tChar,
-            kind: "minor",
-            caseDiff,
-            umlautDiff: false,
-            eszettDiff: true,
-          });
+        if (
+          UMLAUT_TO_DIGRAPH[tLow] === uPairLow ||
+          ((tChar === "ß" || tChar === "ẞ") && uPairLow === "ss")
+        ) {
+          dp[i + 2]![j + 1] = true;
         }
       }
 
       if (i < n && j + 1 < m) {
         const uChar = u[i]!;
         const uLow = uChar.toLowerCase();
-        const tPair = `${t[j]!}${t[j + 1]!}`;
-        const tPairLow = tPair.toLowerCase();
+        const tPairLow = `${t[j]!}${t[j + 1]!}`.toLowerCase();
 
-        if (UMLAUT_TO_DIGRAPH[uLow] === tPairLow) {
-          const caseDiff = isDigraphCaseMismatch(tPair, uChar);
-          relax(i + 1, j + 2, current.cost + 2 + (caseDiff ? 1 : 0), i, j, {
-            uText: uChar,
-            tText: tPair,
-            kind: "minor",
-            caseDiff,
-            umlautDiff: true,
-            eszettDiff: false,
-          });
-        } else if ((uChar === "ß" || uChar === "ẞ") && tPairLow === "ss") {
-          const caseDiff = isEszettCaseMismatch(tPair, uChar);
-          relax(i + 1, j + 2, current.cost + 2 + (caseDiff ? 1 : 0), i, j, {
-            uText: uChar,
-            tText: tPair,
-            kind: "minor",
-            caseDiff,
-            umlautDiff: false,
-            eszettDiff: true,
-          });
+        if (
+          UMLAUT_TO_DIGRAPH[uLow] === tPairLow ||
+          ((uChar === "ß" || uChar === "ẞ") && tPairLow === "ss")
+        ) {
+          dp[i + 1]![j + 2] = true;
         }
       }
     }
   }
 
-  const endCell = dp[n]![m];
-  if (!endCell) {
-    return null;
-  }
-
-  const steps: MinorStep[] = [];
-  let ci = n;
-  let cj = m;
-  let caseDiff = false;
-  let umlautDiff = false;
-  let eszettDiff = false;
-
-  while (ci > 0 || cj > 0) {
-    const cell = dp[ci]![cj]!;
-    if (cell.step) {
-      steps.push(cell.step);
-      caseDiff = caseDiff || cell.step.caseDiff;
-      umlautDiff = umlautDiff || cell.step.umlautDiff;
-      eszettDiff = eszettDiff || cell.step.eszettDiff;
-    }
-    ci = cell.prevI;
-    cj = cell.prevJ;
-  }
-
-  steps.reverse();
-  return { steps, caseDiff, umlautDiff, eszettDiff };
-}
-
-function buildSegmentsFromMinorSteps(steps: MinorStep[]): {
-  segments: DiffSegment[];
-  userSegments: DiffSegment[];
-  targetSegments: DiffSegment[];
-} {
-  const unified: DiffSegment[] = [];
-  const userSegments: DiffSegment[] = [];
-  const targetSegments: DiffSegment[] = [];
-
-  for (const step of steps) {
-    if (step.kind === "equal") {
-      if (step.uText === step.tText) {
-        unified.push({ text: step.tText, kind: "equal" });
-      } else {
-        unified.push({ text: step.uText, kind: "extra" });
-        unified.push({ text: step.tText, kind: "missing" });
-      }
-      userSegments.push({ text: step.uText, kind: "equal" });
-      targetSegments.push({ text: step.tText, kind: "equal" });
-    } else {
-      unified.push({ text: step.uText, kind: "extra" });
-      unified.push({ text: step.tText, kind: "missing" });
-      userSegments.push({ text: step.uText, kind: "minor" });
-      targetSegments.push({ text: step.tText, kind: "minor" });
-    }
-  }
-
-  return {
-    segments: mergeSegments(unified),
-    userSegments: mergeSegments(userSegments),
-    targetSegments: mergeSegments(targetSegments),
-  };
-}
-
-function formatMinorExplanation(match: MinorMatch): string {
-  const reasons: string[] = [];
-  if (match.caseDiff) {
-    reasons.push("регістр літер");
-  }
-  if (match.umlautDiff) {
-    reasons.push("умляут (ä, ö, ü)");
-  }
-  if (match.eszettDiff) {
-    reasons.push("написання «ß»");
-  }
-
-  if (reasons.length === 0) {
-    return "Слово майже точне — перевірте написання нижче.";
-  }
-  if (reasons.length === 1) {
-    return `Слово правильне, але зверніть увагу на ${reasons[0]!}.`;
-  }
-  if (reasons.length === 2) {
-    return `Слово правильне, але зверніть увагу на ${reasons[0]!} та ${reasons[1]!}.`;
-  }
-  return `Слово правильне, але зверніть увагу на ${reasons[0]!}, ${reasons[1]!} та ${reasons[2]!}.`;
-}
-
-function buildLcsDiff(user: string, target: string): {
-  segments: DiffSegment[];
-  userSegments: DiffSegment[];
-  targetSegments: DiffSegment[];
-} {
-  const u = Array.from(user);
-  const t = Array.from(target);
-  const n = u.length;
-  const m = t.length;
-
-  if (n * m > 40_000) {
-    return {
-      segments: mergeSegments([
-        { text: user, kind: "extra" },
-        { text: target, kind: "missing" },
-      ]),
-      userSegments: user ? [{ text: user, kind: "mismatch" }] : [],
-      targetSegments: target ? [{ text: target, kind: "missing" }] : [],
-    };
-  }
-
-  const lcs: number[][] = Array.from({ length: n + 1 }, () =>
-    Array.from({ length: m + 1 }, () => 0),
-  );
-
-  for (let i = n - 1; i >= 0; i -= 1) {
-    for (let j = m - 1; j >= 0; j -= 1) {
-      if (u[i] === t[j]) {
-        lcs[i]![j] = lcs[i + 1]![j + 1]! + 1;
-      } else {
-        lcs[i]![j] = Math.max(lcs[i + 1]![j]!, lcs[i]![j + 1]!);
-      }
-    }
-  }
-
-  const unified: DiffSegment[] = [];
-  const userSegments: DiffSegment[] = [];
-  const targetSegments: DiffSegment[] = [];
-
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (u[i] === t[j]) {
-      const char = u[i]!;
-      unified.push({ text: char, kind: "equal" });
-      userSegments.push({ text: char, kind: "equal" });
-      targetSegments.push({ text: char, kind: "equal" });
-      i += 1;
-      j += 1;
-    } else if (lcs[i + 1]![j]! >= lcs[i]![j + 1]!) {
-      const char = u[i]!;
-      unified.push({ text: char, kind: "extra" });
-      userSegments.push({ text: char, kind: "mismatch" });
-      i += 1;
-    } else {
-      const char = t[j]!;
-      unified.push({ text: char, kind: "missing" });
-      targetSegments.push({ text: char, kind: "missing" });
-      j += 1;
-    }
-  }
-
-  while (i < n) {
-    const char = u[i]!;
-    unified.push({ text: char, kind: "extra" });
-    userSegments.push({ text: char, kind: "mismatch" });
-    i += 1;
-  }
-
-  while (j < m) {
-    const char = t[j]!;
-    unified.push({ text: char, kind: "missing" });
-    targetSegments.push({ text: char, kind: "missing" });
-    j += 1;
-  }
-
-  return {
-    segments: mergeSegments(unified),
-    userSegments: mergeSegments(userSegments),
-    targetSegments: mergeSegments(targetSegments),
-  };
-}
-
-interface InfinitiveMatch {
-  kind: "exact" | "minor";
-  steps: MinorStep[];
-  caseDiff: boolean;
-  umlautDiff: boolean;
-  eszettDiff: boolean;
+  return dp[n]![m] === true;
 }
 
 interface SplitUserVerbAnswer {
   infinitive: string;
   separator: string;
   partizip: string;
-}
-
-function matchInfinitive(
-  userInfinitive: string,
-  targetInfinitive: string,
-  tolerateInitialLowercase: boolean,
-): InfinitiveMatch | null {
-  if (userInfinitive === targetInfinitive) {
-    return {
-      kind: "exact",
-      steps: [
-        {
-          uText: userInfinitive,
-          tText: targetInfinitive,
-          kind: "equal",
-          caseDiff: false,
-          umlautDiff: false,
-          eszettDiff: false,
-        },
-      ],
-      caseDiff: false,
-      umlautDiff: false,
-      eszettDiff: false,
-    };
-  }
-
-  const minorMatch = matchMinorOrthography(userInfinitive, targetInfinitive);
-  if (minorMatch === null) {
-    return null;
-  }
-
-  let steps = minorMatch.steps;
-  let caseDiff = minorMatch.caseDiff;
-  let umlautDiff = minorMatch.umlautDiff;
-  let eszettDiff = minorMatch.eszettDiff;
-
-  if (tolerateInitialLowercase && steps.length > 0) {
-    const first = steps[0]!;
-    const firstTargetChar = Array.from(first.tText)[0] ?? "";
-    const firstUserChar = Array.from(first.uText)[0] ?? "";
-    if (
-      first.caseDiff &&
-      isUpperChar(firstTargetChar) &&
-      !isUpperChar(firstUserChar) &&
-      first.uText === first.uText.toLowerCase()
-    ) {
-      const updatedFirst: MinorStep = {
-        ...first,
-        caseDiff: false,
-        kind: !first.umlautDiff && !first.eszettDiff ? "equal" : "minor",
-      };
-      steps = [updatedFirst, ...steps.slice(1)];
-      caseDiff = steps.some((step) => step.caseDiff);
-      umlautDiff = steps.some((step) => step.umlautDiff);
-      eszettDiff = steps.some((step) => step.eszettDiff);
-    }
-  }
-
-  return {
-    kind: !caseDiff && !umlautDiff && !eszettDiff ? "exact" : "minor",
-    steps,
-    caseDiff,
-    umlautDiff,
-    eszettDiff,
-  };
+  hasComma: boolean;
 }
 
 function splitUserVerbAnswer(
@@ -515,6 +468,7 @@ function splitUserVerbAnswer(
       infinitive,
       separator: `${trailingLeftSpaces},${leadingRightSpaces}`,
       partizip,
+      hasComma: true,
     };
   }
 
@@ -525,6 +479,7 @@ function splitUserVerbAnswer(
       infinitive: normalizedAnswer,
       separator: "",
       partizip: "",
+      hasComma: false,
     };
   }
 
@@ -532,21 +487,7 @@ function splitUserVerbAnswer(
     infinitive: userTokens.slice(0, targetInfWords).join(" "),
     separator: " ",
     partizip: userTokens.slice(targetInfWords).join(" "),
-  };
-}
-
-function buildSeparatorSegments(
-  userSep: string,
-  targetSep: string,
-): {
-  segments: DiffSegment[];
-  userSegments: DiffSegment[];
-  targetSegments: DiffSegment[];
-} {
-  return {
-    segments: buildLcsDiff(userSep, targetSep).segments,
-    userSegments: userSep ? [{ text: userSep, kind: "equal" }] : [],
-    targetSegments: targetSep ? [{ text: targetSep, kind: "equal" }] : [],
+    hasComma: false,
   };
 }
 
@@ -554,164 +495,116 @@ function checkVerbWithPartizipII(
   normalizedAnswer: string,
   normalizedInfinitive: string,
   normalizedPartizip: string,
-  tolerateInitialLowercase: boolean,
+  caseSensitive: boolean,
 ): SpellingCheckResult {
   const fullTarget = `${normalizedInfinitive}, ${normalizedPartizip}`;
   const split = splitUserVerbAnswer(normalizedAnswer, normalizedInfinitive);
-  const infMatch =
-    split.infinitive.length > 0
-      ? matchInfinitive(
-          split.infinitive,
-          normalizedInfinitive,
-          tolerateInitialLowercase,
-        )
-      : null;
+
+  const infExact =
+    split.infinitive.length > 0 &&
+    stringsEqual(split.infinitive, normalizedInfinitive, caseSensitive);
+  const infMinor =
+    !infExact &&
+    split.infinitive.length > 0 &&
+    isMinorOrthographyMatch(
+      split.infinitive,
+      normalizedInfinitive,
+      caseSensitive,
+    );
+  const infRecognized = infExact || infMinor;
 
   if (split.partizip.length === 0) {
-    if (infMatch !== null) {
-      const infBuilt = buildSegmentsFromMinorSteps(infMatch.steps);
-      if (split.separator.length === 0) {
-        return {
-          verdict: "missing_partizip",
-          recommendedRating: 2,
-          badgeLabel: "Не вказано Partizip II",
-          explanation:
-            infMatch.kind === "exact"
-              ? `Інфінітив правильний, але пропущено форму Partizip II («${normalizedPartizip}»).`
-              : `Інфінітив майже точний, але пропущено форму Partizip II («${normalizedPartizip}»).`,
-          normalizedAnswer,
-          normalizedTarget: fullTarget,
-          segments: mergeSegments([
-            ...infBuilt.segments,
-            { text: `, ${normalizedPartizip}`, kind: "missing" },
-          ]),
-          userSegments: infBuilt.userSegments,
-          targetSegments: mergeSegments([
-            ...infBuilt.targetSegments,
-            { text: `, ${normalizedPartizip}`, kind: "missing" },
-          ]),
-        };
-      }
-
-      const sepBuilt = buildSeparatorSegments(split.separator, ", ");
+    const diff = buildAnkiDiff(normalizedAnswer, fullTarget, caseSensitive);
+    if (infRecognized) {
       return {
+        isExact: false,
         verdict: "missing_partizip",
         recommendedRating: 2,
-        badgeLabel: "Не вказано Partizip II",
-        explanation:
-          infMatch.kind === "exact"
-            ? `Інфінітив правильний, але пропущено форму Partizip II («${normalizedPartizip}»).`
-            : `Інфінітив майже точний, але пропущено форму Partizip II («${normalizedPartizip}»).`,
         normalizedAnswer,
         normalizedTarget: fullTarget,
-        segments: mergeSegments([
-          ...infBuilt.segments,
-          ...sepBuilt.segments,
-          { text: normalizedPartizip, kind: "missing" },
-        ]),
-        userSegments: mergeSegments([
-          ...infBuilt.userSegments,
-          ...sepBuilt.userSegments,
-        ]),
-        targetSegments: mergeSegments([
-          ...infBuilt.targetSegments,
-          ...sepBuilt.targetSegments,
-          { text: normalizedPartizip, kind: "missing" },
-        ]),
+        ...diff,
       };
     }
 
-    const diff = buildLcsDiff(normalizedAnswer, fullTarget);
     return {
+      isExact: false,
       verdict: "mismatch",
       recommendedRating: 1,
-      badgeLabel: "Не збігається",
-      explanation:
-        "Відповідь не збігається з правильним варіантом. Перевірте інфінітив і форму Partizip II нижче.",
       normalizedAnswer,
       normalizedTarget: fullTarget,
       ...diff,
     };
   }
 
-  if (infMatch === null) {
-    const diff = buildLcsDiff(normalizedAnswer, fullTarget);
+  const usePartwiseDiff = split.hasComma || infRecognized;
+  const diff = usePartwiseDiff
+    ? (() => {
+        const infDiff = buildAnkiDiff(
+          split.infinitive,
+          normalizedInfinitive,
+          caseSensitive,
+        );
+        const partizipDiff = buildAnkiDiff(
+          split.partizip,
+          normalizedPartizip,
+          caseSensitive,
+        );
+        return {
+          userSegments: mergeSegments<AnkiUserSegmentKind>([
+            ...infDiff.userSegments,
+            ...(split.separator
+              ? [{ text: split.separator, kind: "match" as const }]
+              : []),
+            ...partizipDiff.userSegments,
+          ]),
+          expectedSegments: mergeSegments<AnkiExpectedSegmentKind>([
+            ...infDiff.expectedSegments,
+            { text: ", ", kind: "match" as const },
+            ...partizipDiff.expectedSegments,
+          ]),
+        };
+      })()
+    : buildAnkiDiff(normalizedAnswer, fullTarget, caseSensitive);
+
+  if (!infRecognized) {
     return {
+      isExact: false,
       verdict: "mismatch",
       recommendedRating: 1,
-      badgeLabel: "Не збігається",
-      explanation:
-        "Відповідь не збігається з правильним варіантом. Перевірте інфінітив і форму Partizip II нижче.",
       normalizedAnswer,
       normalizedTarget: fullTarget,
       ...diff,
     };
   }
 
-  const infBuilt = buildSegmentsFromMinorSteps(infMatch.steps);
-  const sepBuilt = buildSeparatorSegments(split.separator, ", ");
-  const partizipMatch = matchMinorOrthography(
+  const partizipExact = stringsEqual(
     split.partizip,
     normalizedPartizip,
+    caseSensitive,
   );
-
-  if (partizipMatch !== null) {
-    const partizipExact =
-      !partizipMatch.caseDiff &&
-      !partizipMatch.umlautDiff &&
-      !partizipMatch.eszettDiff;
-
-    if (infMatch.kind === "exact" && partizipExact) {
-      return {
-        verdict: "exact",
-        recommendedRating: 3,
-        badgeLabel: "Точно!",
-        explanation: "Ідеальний збіг інфінітива та форми Partizip II.",
-        normalizedAnswer,
-        normalizedTarget: fullTarget,
-        segments:
-          normalizedAnswer === fullTarget
-            ? [{ text: fullTarget, kind: "equal" }]
-            : mergeSegments([
-                ...infBuilt.segments,
-                ...sepBuilt.segments,
-                { text: normalizedPartizip, kind: "equal" },
-              ]),
-        userSegments: [{ text: normalizedAnswer, kind: "equal" }],
-        targetSegments: [{ text: fullTarget, kind: "equal" }],
-      };
-    }
-
-    const partizipBuilt = buildSegmentsFromMinorSteps(partizipMatch.steps);
-    const combinedMatch: MinorMatch = {
-      steps: [],
-      caseDiff: infMatch.caseDiff || partizipMatch.caseDiff,
-      umlautDiff: infMatch.umlautDiff || partizipMatch.umlautDiff,
-      eszettDiff: infMatch.eszettDiff || partizipMatch.eszettDiff,
-    };
-
+  if (infExact && partizipExact) {
     return {
-      verdict: "minor_typo",
-      recommendedRating: 2,
-      badgeLabel: "Дрібна неточність",
-      explanation: formatMinorExplanation(combinedMatch),
+      isExact: true,
+      verdict: "exact",
+      recommendedRating: 3,
       normalizedAnswer,
       normalizedTarget: fullTarget,
-      segments: mergeSegments([
-        ...infBuilt.segments,
-        ...sepBuilt.segments,
-        ...partizipBuilt.segments,
-      ]),
-      userSegments: mergeSegments([
-        ...infBuilt.userSegments,
-        ...sepBuilt.userSegments,
-        ...partizipBuilt.userSegments,
-      ]),
-      targetSegments: mergeSegments([
-        ...infBuilt.targetSegments,
-        ...sepBuilt.targetSegments,
-        ...partizipBuilt.targetSegments,
-      ]),
+      userSegments: [{ text: normalizedAnswer, kind: "match" }],
+      expectedSegments: [{ text: fullTarget, kind: "match" }],
+    };
+  }
+
+  const partizipMinor =
+    !partizipExact &&
+    isMinorOrthographyMatch(split.partizip, normalizedPartizip, caseSensitive);
+  if (partizipExact || partizipMinor) {
+    return {
+      isExact: false,
+      verdict: "minor_typo",
+      recommendedRating: 2,
+      normalizedAnswer,
+      normalizedTarget: fullTarget,
+      ...diff,
     };
   }
 
@@ -724,93 +617,43 @@ function checkVerbWithPartizipII(
     if (userAuxMatch) {
       const userAux = userAuxMatch[1]!;
       const userParticiple = userAuxMatch[2]!;
-
-      if (userAux.toLowerCase() !== targetAux.toLowerCase()) {
-        const participleMatch = matchMinorOrthography(
-          userParticiple,
-          targetParticiple,
-        );
-        if (participleMatch !== null) {
-          const participleBuilt = buildSegmentsFromMinorSteps(
-            participleMatch.steps,
-          );
-          return {
-            verdict: "auxiliary_error",
-            recommendedRating: 2,
-            badgeLabel: "Помилка в допоміжному дієслові",
-            explanation: `Інфінітив і форма Partizip II правильні, але допоміжне дієслово інше. Правильно — «${targetAux}».`,
-            normalizedAnswer,
-            normalizedTarget: fullTarget,
-            segments: mergeSegments([
-              ...infBuilt.segments,
-              ...sepBuilt.segments,
-              { text: userAux, kind: "extra" },
-              { text: targetAux, kind: "missing" },
-              { text: " ", kind: "equal" },
-              ...participleBuilt.segments,
-            ]),
-            userSegments: mergeSegments([
-              ...infBuilt.userSegments,
-              ...sepBuilt.userSegments,
-              { text: userAux, kind: "mismatch" },
-              { text: " ", kind: "equal" },
-              ...participleBuilt.userSegments,
-            ]),
-            targetSegments: mergeSegments([
-              ...infBuilt.targetSegments,
-              ...sepBuilt.targetSegments,
-              { text: targetAux, kind: "missing" },
-              { text: " ", kind: "equal" },
-              ...participleBuilt.targetSegments,
-            ]),
-          };
-        }
-      }
-    } else {
-      const participleMatch = matchMinorOrthography(
-        split.partizip,
-        targetParticiple,
-      );
-      if (participleMatch !== null) {
-        const participleBuilt = buildSegmentsFromMinorSteps(
-          participleMatch.steps,
-        );
+      if (
+        userAux.toLowerCase() !== targetAux.toLowerCase() &&
+        (stringsEqual(userParticiple, targetParticiple, caseSensitive) ||
+          isMinorOrthographyMatch(
+            userParticiple,
+            targetParticiple,
+            caseSensitive,
+          ))
+      ) {
         return {
+          isExact: false,
           verdict: "auxiliary_error",
           recommendedRating: 2,
-          badgeLabel: "Помилка в допоміжному дієслові",
-          explanation: `Інфінітив і дієприкметник правильні, але пропущено допоміжне дієслово. Правильно — «${targetAux}».`,
           normalizedAnswer,
           normalizedTarget: fullTarget,
-          segments: mergeSegments([
-            ...infBuilt.segments,
-            ...sepBuilt.segments,
-            { text: `${targetAux} `, kind: "missing" },
-            ...participleBuilt.segments,
-          ]),
-          userSegments: mergeSegments([
-            ...infBuilt.userSegments,
-            ...sepBuilt.userSegments,
-            ...participleBuilt.userSegments,
-          ]),
-          targetSegments: mergeSegments([
-            ...infBuilt.targetSegments,
-            ...sepBuilt.targetSegments,
-            { text: `${targetAux} `, kind: "missing" },
-            ...participleBuilt.targetSegments,
-          ]),
+          ...diff,
         };
       }
+    } else if (
+      stringsEqual(split.partizip, targetParticiple, caseSensitive) ||
+      isMinorOrthographyMatch(split.partizip, targetParticiple, caseSensitive)
+    ) {
+      return {
+        isExact: false,
+        verdict: "auxiliary_error",
+        recommendedRating: 2,
+        normalizedAnswer,
+        normalizedTarget: fullTarget,
+        ...diff,
+      };
     }
   }
 
-  const diff = buildLcsDiff(normalizedAnswer, fullTarget);
   return {
+    isExact: false,
     verdict: "mismatch",
     recommendedRating: 1,
-    badgeLabel: "Не збігається",
-    explanation:
-      "Відповідь не збігається з правильним варіантом. Перевірте інфінітив і форму Partizip II нижче.",
     normalizedAnswer,
     normalizedTarget: fullTarget,
     ...diff,
@@ -835,31 +678,23 @@ export function checkGermanSpelling(
     typeof options?.partOfSpeech === "string"
       ? options.partOfSpeech.trim().toLowerCase()
       : "";
-  const isVerb = normalizedPos === "verb" || hasPartizip;
-  const isVerbInfinitive =
-    isVerb &&
-    normalizedTarget.length > 0 &&
-    !ARTICLE_PREFIX_RE.test(normalizedTarget);
+  const caseSensitive = normalizedPos === "noun";
 
   const displayTarget = requirePartizip
     ? `${normalizedTarget}, ${normalizedPartizip}`
     : normalizedTarget;
 
   if (normalizedAnswer.length === 0) {
-    const targetSegs: DiffSegment[] = displayTarget
-      ? [{ text: displayTarget, kind: "missing" }]
-      : [];
     return {
+      isExact: false,
       verdict: "mismatch",
       recommendedRating: 1,
-      badgeLabel: "Відповідь показано",
-      explanation:
-        "Відповідь показано. Запам'ятайте написання й оберіть оцінку нижче.",
       normalizedAnswer,
       normalizedTarget: displayTarget,
-      segments: targetSegs,
       userSegments: [],
-      targetSegments: targetSegs,
+      expectedSegments: displayTarget
+        ? [{ text: displayTarget, kind: "missed" }]
+        : [],
     };
   }
 
@@ -868,43 +703,32 @@ export function checkGermanSpelling(
       normalizedAnswer,
       normalizedTarget,
       normalizedPartizip,
-      isVerbInfinitive,
+      caseSensitive,
     );
   }
 
-  const infMatch = matchInfinitive(
-    normalizedAnswer,
-    normalizedTarget,
-    isVerbInfinitive,
-  );
-  if (infMatch !== null) {
-    if (infMatch.kind === "exact") {
-      const built = buildSegmentsFromMinorSteps(infMatch.steps);
-      return {
-        verdict: "exact",
-        recommendedRating: 3,
-        badgeLabel: "Точно!",
-        explanation: "Ідеальний збіг з артиклем, регістром та усіма літерами.",
-        normalizedAnswer,
-        normalizedTarget,
-        segments:
-          normalizedAnswer === normalizedTarget
-            ? [{ text: normalizedTarget, kind: "equal" }]
-            : built.segments,
-        userSegments: [{ text: normalizedAnswer, kind: "equal" }],
-        targetSegments: [{ text: normalizedTarget, kind: "equal" }],
-      };
-    }
-
-    const built = buildSegmentsFromMinorSteps(infMatch.steps);
+  if (stringsEqual(normalizedAnswer, normalizedTarget, caseSensitive)) {
     return {
-      verdict: "minor_typo",
-      recommendedRating: 2,
-      badgeLabel: "Дрібна неточність",
-      explanation: formatMinorExplanation(infMatch),
+      isExact: true,
+      verdict: "exact",
+      recommendedRating: 3,
       normalizedAnswer,
       normalizedTarget,
-      ...built,
+      userSegments: [{ text: normalizedAnswer, kind: "match" }],
+      expectedSegments: [{ text: normalizedTarget, kind: "match" }],
+    };
+  }
+
+  const diff = buildAnkiDiff(normalizedAnswer, normalizedTarget, caseSensitive);
+
+  if (isMinorOrthographyMatch(normalizedAnswer, normalizedTarget, caseSensitive)) {
+    return {
+      isExact: false,
+      verdict: "minor_typo",
+      recommendedRating: 2,
+      normalizedAnswer,
+      normalizedTarget,
+      ...diff,
     };
   }
 
@@ -917,69 +741,39 @@ export function checkGermanSpelling(
     if (userArticleMatch) {
       const userArticle = userArticleMatch[1]!;
       const userRest = userArticleMatch[2]!;
-
-      if (userArticle.toLowerCase() !== targetArticle.toLowerCase()) {
-        const restMinor = matchMinorOrthography(userRest, targetRest);
-        if (restMinor !== null) {
-          const restBuilt = buildSegmentsFromMinorSteps(restMinor.steps);
-          return {
-            verdict: "article_error",
-            recommendedRating: 2,
-            badgeLabel: "Помилка в артиклі",
-            explanation: `Слово правильне, але артикль інший. Правильний артикль — «${targetArticle}».`,
-            normalizedAnswer,
-            normalizedTarget,
-            segments: mergeSegments([
-              { text: userArticle, kind: "extra" },
-              { text: targetArticle, kind: "missing" },
-              { text: " ", kind: "equal" },
-              ...restBuilt.segments,
-            ]),
-            userSegments: mergeSegments([
-              { text: userArticle, kind: "mismatch" },
-              { text: " ", kind: "equal" },
-              ...restBuilt.userSegments,
-            ]),
-            targetSegments: mergeSegments([
-              { text: targetArticle, kind: "missing" },
-              { text: " ", kind: "equal" },
-              ...restBuilt.targetSegments,
-            ]),
-          };
-        }
-      }
-    } else {
-      const restMinor = matchMinorOrthography(normalizedAnswer, targetRest);
-      if (restMinor !== null) {
-        const restBuilt = buildSegmentsFromMinorSteps(restMinor.steps);
+      if (
+        userArticle.toLowerCase() !== targetArticle.toLowerCase() &&
+        (stringsEqual(userRest, targetRest, caseSensitive) ||
+          isMinorOrthographyMatch(userRest, targetRest, caseSensitive))
+      ) {
         return {
+          isExact: false,
           verdict: "article_error",
           recommendedRating: 2,
-          badgeLabel: "Помилка в артиклі",
-          explanation: `Слово правильне, але пропущено артикль. Правильний артикль — «${targetArticle}».`,
           normalizedAnswer,
           normalizedTarget,
-          segments: mergeSegments([
-            { text: `${targetArticle} `, kind: "missing" },
-            ...restBuilt.segments,
-          ]),
-          userSegments: restBuilt.userSegments,
-          targetSegments: mergeSegments([
-            { text: `${targetArticle} `, kind: "missing" },
-            ...restBuilt.targetSegments,
-          ]),
+          ...diff,
         };
       }
+    } else if (
+      stringsEqual(normalizedAnswer, targetRest, caseSensitive) ||
+      isMinorOrthographyMatch(normalizedAnswer, targetRest, caseSensitive)
+    ) {
+      return {
+        isExact: false,
+        verdict: "article_error",
+        recommendedRating: 2,
+        normalizedAnswer,
+        normalizedTarget,
+        ...diff,
+      };
     }
   }
 
-  const diff = buildLcsDiff(normalizedAnswer, normalizedTarget);
   return {
+    isExact: false,
     verdict: "mismatch",
     recommendedRating: 1,
-    badgeLabel: "Не збігається",
-    explanation:
-      "Відповідь не збігається з правильним варіантом. Перевірте написання нижче.",
     normalizedAnswer,
     normalizedTarget,
     ...diff,

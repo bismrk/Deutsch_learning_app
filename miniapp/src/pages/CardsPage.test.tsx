@@ -68,8 +68,10 @@ function makeCard(overrides: Partial<CardItem> = {}): CardItem {
     word_id: 101,
     word_de: "die Übung",
     translation_ua: "вправа",
-    part_of_speech: "іменник",
+    part_of_speech: "noun",
     partizip_ii: null,
+    cefr_level: "A2",
+    example_de: "Diese **Übung** ist sehr hilfreich.",
     state: 0,
     stability: 0,
     difficulty: 0,
@@ -890,10 +892,19 @@ describe("CardsPage", () => {
       ) as HTMLInputElement;
       expect(input.placeholder).toBe("Наприклад: der Zug");
 
-      // Typing word_de alone is evaluated with requirePartizipII: false -> "Точно!"
+      // Typing word_de alone is evaluated with requirePartizipII: false -> exact 2-row match, no verdict banner
       fireEvent.change(input, { target: { value: tc.word } });
       fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
-      expect(screen.getByText("Точно!")).toBeTruthy();
+      expect(container.querySelector(".verdict-banner")).toBeNull();
+      expect(screen.getByTestId("diff-user-answer").textContent).toBe(tc.word);
+      expect(screen.getByTestId("diff-expected-answer").textContent).toBe(
+        tc.word,
+      );
+      expect(
+        screen
+          .getByTestId("diff-user-answer")
+          .querySelector("[data-diff-kind='match']")?.textContent,
+      ).toBe(tc.word);
       // Expected answer is word_de only, NOT appended with ", hat gegeben"
       expect(container.querySelector(".flashcard-answer-word")?.textContent).toBe(
         tc.word,
@@ -1032,8 +1043,18 @@ describe("CardsPage", () => {
     expect(input.value).toBe("beginnen");
 
     fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
-    expect(screen.getByText("Точно!")).toBeTruthy();
-    expect(screen.getByText("Beginnen")).toBeTruthy();
+    expect(screen.getByTestId("flashcard-answer-word").textContent).toBe(
+      "Beginnen",
+    );
+    expect(screen.getByTestId("diff-user-answer").textContent).toBe("beginnen");
+    expect(screen.getByTestId("diff-expected-answer").textContent).toBe(
+      "Beginnen",
+    );
+    expect(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelector("[data-diff-kind='match']")?.textContent,
+    ).toBe("beginnen");
     const group = screen.getByRole("group", { name: "Оцінка картки за FSRS" });
     expect(
       within(group)
@@ -1041,23 +1062,40 @@ describe("CardsPage", () => {
         .getAttribute("data-recommended"),
     ).toBe("true");
 
-    // Toggle ON while on back side -> immediately recomputes to missing_partizip and full target
+    // Toggle ON while on back side -> immediately recomputes to missing Partizip II diff and full target
     fireEvent.click(sw);
-    expect(screen.getByText("Не вказано Partizip II")).toBeTruthy();
-    expect(screen.getByText("Beginnen, hat begonnen")).toBeTruthy();
+    expect(screen.getByTestId("flashcard-answer-word").textContent).toBe(
+      "Beginnen, hat begonnen",
+    );
+    expect(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelector("[data-diff-kind='missing']")?.textContent,
+    ).toBe("-".repeat(", hat begonnen".length));
+    expect(
+      screen
+        .getByTestId("diff-expected-answer")
+        .querySelector("[data-diff-kind='missed']")?.textContent,
+    ).toBe(", hat begonnen");
     expect(
       within(group)
         .getByRole("button", { name: /Важко/ })
         .getAttribute("data-recommended"),
     ).toBe("true");
 
-    // Toggle OFF again on back side -> immediately restores exact single-word verdict
+    // Toggle OFF again on back side -> immediately restores exact single-word diff
     fireEvent.click(sw);
-    expect(screen.getByText("Точно!")).toBeTruthy();
-    expect(screen.getByText("Beginnen")).toBeTruthy();
+    expect(screen.getByTestId("flashcard-answer-word").textContent).toBe(
+      "Beginnen",
+    );
+    expect(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelector("[data-diff-kind='missing']"),
+    ).toBeNull();
   });
 
-  it("shows full target '<word_de>, <partizip_ii>' on reveal and auxiliary_error in verb Partizip II mode", async () => {
+  it("shows full target '<word_de>, <partizip_ii>' and 2-row diff for auxiliary error in verb Partizip II mode", async () => {
     window.localStorage.setItem(PARTIZIP_MODE_STORAGE_KEY, "true");
     const verbCard = makeCard({
       word_id: 502,
@@ -1071,7 +1109,7 @@ describe("CardsPage", () => {
       .fn()
       .mockResolvedValue(makeNextResponse({ card: verbCard }));
 
-    render(
+    const { container } = render(
       <CardsPage
         loadCategories={loadCategories}
         loadNextCard={loadNextCard}
@@ -1090,12 +1128,24 @@ describe("CardsPage", () => {
     fireEvent.change(verbInput, { target: { value: "kommen, hat gekommen" } });
     fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
 
-    expect(screen.getByText("Помилка в допоміжному дієслові")).toBeTruthy();
-    expect(screen.getByText(/Правильно — «ist»/)).toBeTruthy();
-    expect(screen.getByText("kommen, ist gekommen")).toBeTruthy();
+    expect(container.querySelector(".verdict-banner")).toBeNull();
+    expect(screen.getByTestId("flashcard-answer-word").textContent).toBe(
+      "kommen, ist gekommen",
+    );
+    expect(screen.getByTestId("diff-arrow").textContent).toBe("↓");
+    expect(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelector("[data-diff-kind='wrong']")?.textContent,
+    ).toBe("ha");
+    expect(
+      screen
+        .getByTestId("diff-expected-answer")
+        .querySelector("[data-diff-kind='missed']")?.textContent,
+    ).toBe("is");
   });
 
-  it("renders front counters, translation, part_of_speech, and input mobile-autocorrect attributes", async () => {
+  it("renders front counters, translation, CEFR + German POS badges without article spoiler, and input mobile-autocorrect attributes", async () => {
     const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
     const loadNextCard = vi.fn().mockResolvedValue(makeNextResponse());
     render(
@@ -1112,7 +1162,12 @@ describe("CardsPage", () => {
 
     expect(screen.getByText("Дозріло: 3")).toBeTruthy();
     expect(screen.getByText("Нових: 5")).toBeTruthy();
-    expect(screen.getByText("іменник")).toBeTruthy();
+    expect(screen.getByTestId("badge-cefr").textContent).toBe("A2");
+    expect(screen.getByTestId("badge-pos").textContent).toBe("NOMEN");
+    expect(screen.queryByTestId("badge-article")).toBeNull();
+    expect(screen.getByTestId("flashcard").getAttribute("data-card-tone")).toBe(
+      "purple",
+    );
 
     const input = screen.getByLabelText(
       "Введіть слово німецькою",
@@ -1196,8 +1251,20 @@ describe("CardsPage", () => {
     fireEvent.submit(input.closest("form")!);
 
     expect(screen.getByTestId("flashcard-back")).toBeTruthy();
-    expect(screen.getByText("Дрібна неточність")).toBeTruthy();
-    expect(screen.getByText("die Übung")).toBeTruthy();
+    expect(screen.getByTestId("flashcard-answer-word").textContent).toBe(
+      "die Übung",
+    );
+    expect(screen.getByTestId("diff-arrow").textContent).toBe("↓");
+    expect(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelector("[data-diff-kind='wrong']")?.textContent,
+    ).toBe("U");
+    expect(
+      screen
+        .getByTestId("diff-expected-answer")
+        .querySelector("[data-diff-kind='missed']")?.textContent,
+    ).toBe("Ü");
   });
 
   it("reveals answer, recommends rating 1, lets user pick any rating, and sends category on next card fetch", async () => {
@@ -1276,9 +1343,15 @@ describe("CardsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
 
     expect(container.querySelector("script")).toBeNull();
-    expect(screen.getByTestId("diff-user-answer").textContent).toBe(
-      "<script>alert(1)</script> & <b>x</b>",
-    );
+    expect(container.querySelector("b")).toBeNull();
+    const userLine = screen.getByTestId("diff-user-answer");
+    const nonMissingText = Array.from(
+      userLine.querySelectorAll("[data-diff-kind]"),
+    )
+      .filter((el) => el.getAttribute("data-diff-kind") !== "missing")
+      .map((el) => el.textContent)
+      .join("");
+    expect(nonMissingText).toBe("<script>alert(1)</script> & <b>x</b>");
   });
 
   it("disables all 4 rating buttons during review submission and preserves back side on review error", async () => {
@@ -1349,5 +1422,395 @@ describe("CardsPage", () => {
     await waitFor(() => {
       expect(screen.getByText("місто")).toBeTruthy();
     });
+  });
+
+  it("keeps front card purple with no article spoiler, and applies der/das/die gender tones and article badge ONLY on back for nouns", async () => {
+    const genderCases: Array<{
+      word: string;
+      translation: string;
+      expectedGender: "der" | "das" | "die";
+    }> = [
+      { word: "der Zug", translation: "потяг", expectedGender: "der" },
+      { word: "das Haus", translation: "будинок", expectedGender: "das" },
+      { word: "DIE Übung", translation: "вправа", expectedGender: "die" },
+    ];
+
+    for (const tc of genderCases) {
+      const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+      const loadNextCard = vi.fn().mockResolvedValue(
+        makeNextResponse({
+          card: makeCard({
+            word_de: tc.word,
+            translation_ua: tc.translation,
+            part_of_speech: "noun",
+            cefr_level: "B1",
+          }),
+        }),
+      );
+
+      const { unmount } = render(
+        <CardsPage
+          loadCategories={loadCategories}
+          loadNextCard={loadNextCard}
+        />,
+      );
+
+      await openCategory("Іменники");
+      await waitFor(() => {
+        expect(screen.getByText(tc.translation)).toBeTruthy();
+      });
+
+      // Front side MUST be purple with NO article badge
+      const flashcardFront = screen.getByTestId("flashcard");
+      expect(flashcardFront.getAttribute("data-card-tone")).toBe("purple");
+      expect(flashcardFront.className).toContain("flashcard--purple");
+      expect(screen.queryByTestId("badge-article")).toBeNull();
+      expect(screen.getByTestId("badge-cefr").textContent).toBe("B1");
+      expect(screen.getByTestId("badge-pos").textContent).toBe("NOMEN");
+
+      // Flip to back via reveal
+      fireEvent.click(
+        screen.getByRole("button", { name: "Не знаю / Показати" }),
+      );
+
+      const flashcardBack = screen.getByTestId("flashcard");
+      expect(flashcardBack.getAttribute("data-card-tone")).toBe(
+        tc.expectedGender,
+      );
+      expect(flashcardBack.className).toContain(
+        `flashcard--${tc.expectedGender}`,
+      );
+      const articleBadge = screen.getByTestId("badge-article");
+      expect(articleBadge.textContent).toBe(tc.expectedGender);
+      expect(articleBadge.getAttribute("data-article")).toBe(tc.expectedGender);
+
+      unmount();
+    }
+  });
+
+  it("keeps purple theme and omits article badge on back for non-nouns and genderless nouns, and maps all POS badges", async () => {
+    const cases: Array<{
+      categoryLabel: string;
+      word: string;
+      translation: string;
+      pos: string | null;
+      expectedPosBadge: string | null;
+      cefr: string | null;
+      expectedCefrBadge: string | null;
+    }> = [
+      {
+        categoryLabel: "Іменники",
+        word: "Haus",
+        translation: "дім",
+        pos: "noun",
+        expectedPosBadge: "NOMEN",
+        cefr: "A1",
+        expectedCefrBadge: "A1",
+      },
+      {
+        categoryLabel: "Дієслова",
+        word: "gehen",
+        translation: "йти",
+        pos: "verb",
+        expectedPosBadge: "VERB",
+        cefr: "  a2 ",
+        expectedCefrBadge: "A2",
+      },
+      {
+        categoryLabel: "Прикметники",
+        word: "schnell",
+        translation: "швидкий",
+        pos: "adjective",
+        expectedPosBadge: "ADJEKTIV",
+        cefr: null,
+        expectedCefrBadge: null,
+      },
+      {
+        categoryLabel: "Інше",
+        word: "manchmal",
+        translation: "іноді",
+        pos: "adverb",
+        expectedPosBadge: "ADVERB",
+        cefr: "   ",
+        expectedCefrBadge: null,
+      },
+      {
+        categoryLabel: "Інше",
+        word: "der ganze Tag",
+        translation: "весь день",
+        pos: "phrase",
+        expectedPosBadge: "AUSDRUCK",
+        cefr: "B2",
+        expectedCefrBadge: "B2",
+      },
+      {
+        categoryLabel: "Інше",
+        word: "immer",
+        translation: "завжди",
+        pos: "other",
+        expectedPosBadge: "SONSTIGES",
+        cefr: "C1",
+        expectedCefrBadge: "C1",
+      },
+      {
+        categoryLabel: "Інше",
+        word: "zwischen",
+        translation: "між",
+        pos: "preposition",
+        expectedPosBadge: "PREPOSITION",
+        cefr: null,
+        expectedCefrBadge: null,
+      },
+      {
+        categoryLabel: "Інше",
+        word: "der Bahnhof",
+        translation: "вокзал",
+        pos: null,
+        expectedPosBadge: null,
+        cefr: null,
+        expectedCefrBadge: null,
+      },
+    ];
+
+    for (const tc of cases) {
+      const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+      const loadNextCard = vi.fn().mockResolvedValue(
+        makeNextResponse({
+          card: makeCard({
+            word_de: tc.word,
+            translation_ua: tc.translation,
+            part_of_speech: tc.pos,
+            cefr_level: tc.cefr,
+          }),
+        }),
+      );
+
+      const { unmount } = render(
+        <CardsPage
+          loadCategories={loadCategories}
+          loadNextCard={loadNextCard}
+        />,
+      );
+
+      await openCategory(tc.categoryLabel);
+      await waitFor(() => {
+        expect(screen.getByText(tc.translation)).toBeTruthy();
+      });
+
+      if (tc.expectedCefrBadge) {
+        expect(screen.getByTestId("badge-cefr").textContent).toBe(
+          tc.expectedCefrBadge,
+        );
+      } else {
+        expect(screen.queryByTestId("badge-cefr")).toBeNull();
+      }
+
+      if (tc.expectedPosBadge) {
+        expect(screen.getByTestId("badge-pos").textContent).toBe(
+          tc.expectedPosBadge,
+        );
+      } else {
+        expect(screen.queryByTestId("badge-pos")).toBeNull();
+      }
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Не знаю / Показати" }),
+      );
+
+      const cardBack = screen.getByTestId("flashcard");
+      expect(cardBack.getAttribute("data-card-tone")).toBe("purple");
+      expect(cardBack.className).toContain("flashcard--purple");
+      expect(screen.queryByTestId("badge-article")).toBeNull();
+
+      unmount();
+    }
+  });
+
+  it("renders 2-row Anki diff with arrow for typed answers, hides diff on reveal, ignores case for non-nouns, and never renders .verdict-banner", async () => {
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+
+    // 1. Missing character inside noun -> 'die Spätsc-icht' / ↓ / 'die Spätschicht'
+    const loadSpats = vi.fn().mockResolvedValue(
+      makeNextResponse({
+        card: makeCard({
+          word_de: "die Spätschicht",
+          translation_ua: "пізня зміна",
+          part_of_speech: "noun",
+        }),
+      }),
+    );
+    const { container: c1, unmount: u1 } = render(
+      <CardsPage loadCategories={loadCategories} loadNextCard={loadSpats} />,
+    );
+    await openCategory("Іменники");
+    await waitFor(() => {
+      expect(screen.getByText("пізня зміна")).toBeTruthy();
+    });
+    fireEvent.change(screen.getByLabelText("Введіть слово німецькою"), {
+      target: { value: "die Spätscicht" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+
+    expect(c1.querySelector(".verdict-banner")).toBeNull();
+    expect(screen.getByTestId("anki-diff")).toBeTruthy();
+    expect(screen.getByTestId("diff-user-answer").textContent).toBe(
+      "die Spätsc-icht",
+    );
+    expect(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelector("[data-diff-kind='missing']")?.textContent,
+    ).toBe("-");
+    expect(screen.getByTestId("diff-arrow").textContent).toBe("↓");
+    expect(screen.getByTestId("diff-expected-answer").textContent).toBe(
+      "die Spätschicht",
+    );
+    expect(
+      screen
+        .getByTestId("diff-expected-answer")
+        .querySelector("[data-diff-kind='missed']")?.textContent,
+    ).toBe("h");
+    u1();
+
+    // 2. Non-noun case-insensitive exact match: 'Schnell' vs 'schnell'
+    const loadAdj = vi.fn().mockResolvedValue(
+      makeNextResponse({
+        card: makeCard({
+          word_de: "schnell",
+          translation_ua: "швидкий",
+          part_of_speech: "adjective",
+        }),
+      }),
+    );
+    const { container: c2, unmount: u2 } = render(
+      <CardsPage loadCategories={loadCategories} loadNextCard={loadAdj} />,
+    );
+    await openCategory("Прикметники");
+    await waitFor(() => {
+      expect(screen.getByText("швидкий")).toBeTruthy();
+    });
+    fireEvent.change(screen.getByLabelText("Введіть слово німецькою"), {
+      target: { value: "Schnell" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+
+    expect(c2.querySelector(".verdict-banner")).toBeNull();
+    expect(screen.getByTestId("diff-user-answer").textContent).toBe("Schnell");
+    expect(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelectorAll("[data-diff-kind='match']"),
+    ).toHaveLength(1);
+    expect(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelector("[data-diff-kind='wrong']"),
+    ).toBeNull();
+    expect(screen.getByTestId("diff-expected-answer").textContent).toBe(
+      "schnell",
+    );
+    expect(
+      screen
+        .getByTestId("diff-expected-answer")
+        .querySelectorAll("[data-diff-kind='match']"),
+    ).toHaveLength(1);
+    u2();
+
+    // 3. Reveal ('Не знаю / Показати') -> NO Anki diff rendered and NO .verdict-banner
+    const { container: c3, unmount: u3 } = render(
+      <CardsPage loadCategories={loadCategories} loadNextCard={loadSpats} />,
+    );
+    await openCategory("Іменники");
+    await waitFor(() => {
+      expect(screen.getByText("пізня зміна")).toBeTruthy();
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Не знаю / Показати" }),
+    );
+    expect(c3.querySelector(".verdict-banner")).toBeNull();
+    expect(screen.queryByTestId("anki-diff")).toBeNull();
+    expect(screen.getByTestId("flashcard-answer-word").textContent).toBe(
+      "die Spätschicht",
+    );
+    u3();
+  });
+
+  it("renders BEISPIEL block with CEFR eyebrow, safe <strong> bold parsing, XSS protection, and hides when example_de is empty", async () => {
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+
+    // 1. Multiple **...** spans + unclosed ** + HTML-like content (XSS test) + B1 eyebrow
+    const loadWithExample = vi.fn().mockResolvedValue(
+      makeNextResponse({
+        card: makeCard({
+          word_de: "aufstehen",
+          translation_ua: "вставати",
+          part_of_speech: "verb",
+          cefr_level: "B1",
+          example_de:
+            "Ich **stehe** <script>alert(1)</script> früh **auf** & **<img src=x> unclosed",
+        }),
+      }),
+    );
+    const { container, unmount } = render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadWithExample}
+      />,
+    );
+    await openCategory("Дієслова");
+    await waitFor(() => {
+      expect(screen.getByText("вставати")).toBeTruthy();
+    });
+
+    // Not visible on front side
+    expect(screen.queryByTestId("flashcard-example")).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Не знаю / Показати" }),
+    );
+
+    expect(screen.getByTestId("flashcard-example-label").textContent).toBe(
+      "BEISPIEL (A2–B1)",
+    );
+    const exampleTextEl = screen.getByTestId("flashcard-example-text");
+    const strongEls = Array.from(exampleTextEl.querySelectorAll("strong"));
+    expect(strongEls.map((el) => el.textContent)).toEqual(["stehe", "auf"]);
+    // Unclosed ** and HTML-like strings stay literal escaped text with zero DOM injection
+    expect(exampleTextEl.textContent).toBe(
+      "Ich stehe <script>alert(1)</script> früh auf & **<img src=x> unclosed",
+    );
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    unmount();
+
+    // 2. Hidden when example_de is null or whitespace
+    for (const emptyExample of [null, "   "]) {
+      const loadNoExample = vi.fn().mockResolvedValue(
+        makeNextResponse({
+          card: makeCard({
+            word_de: "der Zug",
+            translation_ua: "потяг",
+            part_of_speech: "noun",
+            cefr_level: null,
+            example_de: emptyExample,
+          }),
+        }),
+      );
+      const { unmount: unmountEmpty } = render(
+        <CardsPage
+          loadCategories={loadCategories}
+          loadNextCard={loadNoExample}
+        />,
+      );
+      await openCategory("Іменники");
+      await waitFor(() => {
+        expect(screen.getByText("потяг")).toBeTruthy();
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: "Не знаю / Показати" }),
+      );
+      expect(screen.queryByTestId("flashcard-example")).toBeNull();
+      unmountEmpty();
+    }
   });
 });

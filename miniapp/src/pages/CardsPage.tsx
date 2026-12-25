@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -21,7 +22,14 @@ import type {
 } from "../api/types";
 import {
   checkGermanSpelling,
-  type DiffSegment,
+  detectNounGender,
+  formatBeispielLabel,
+  formatPartOfSpeechDe,
+  normalizeCefrLevel,
+  parseBoldMarkdown,
+  type AnkiExpectedSegment,
+  type AnkiUserSegment,
+  type NounGender,
   type SpellingCheckResult,
 } from "../utils/spellingCheck";
 
@@ -84,25 +92,25 @@ function getPreviewLabel(card: CardItem, rating: CardRating): string {
   return match?.label_ua ?? "";
 }
 
-function DiffSegmentText({
+function AnkiDiffLine({
   segments,
   testId,
 }: {
-  segments: DiffSegment[];
-  testId?: string;
+  segments: ReadonlyArray<AnkiUserSegment | AnkiExpectedSegment>;
+  testId: string;
 }) {
   return (
-    <span className="diff-text" data-testid={testId}>
+    <div className="anki-diff-line" data-testid={testId}>
       {segments.map((segment, index) => (
         <span
           key={`${index}-${segment.kind}`}
-          className={`diff-seg diff-seg--${segment.kind}`}
+          className={`anki-seg anki-seg--${segment.kind}`}
           data-diff-kind={segment.kind}
         >
           {segment.text}
         </span>
       ))}
-    </span>
+    </div>
   );
 }
 
@@ -299,6 +307,7 @@ export function CardsPage({
 
   const card = response?.card ?? null;
   const trimmedPartizip = card?.partizip_ii?.trim() ?? "";
+  const trimmedExampleDe = card?.example_de?.trim() ?? "";
   const showPartizipSwitch = selectedCategory === "verb";
   const isPartizipActiveForCard =
     selectedCategory === "verb" && partizipMode && trimmedPartizip.length > 0;
@@ -313,6 +322,11 @@ export function CardsPage({
       requirePartizipII: isPartizipActiveForCard,
     });
   }, [card, isPartizipActiveForCard, side, submittedAnswer]);
+
+  const exampleTokens = useMemo(
+    () => (trimmedExampleDe.length > 0 ? parseBoldMarkdown(trimmedExampleDe) : []),
+    [trimmedExampleDe],
+  );
 
   const handleTogglePartizipMode = useCallback(() => {
     setPartizipMode((prev) => {
@@ -741,11 +755,21 @@ export function CardsPage({
     );
   }
 
-  const hasPartOfSpeech =
-    card.part_of_speech !== null && card.part_of_speech.trim().length > 0;
+  const cefrLabel = normalizeCefrLevel(card.cefr_level);
+  const posLabelDe = formatPartOfSpeechDe(card.part_of_speech);
+  const nounGender = detectNounGender(card.word_de, card.part_of_speech);
+  const cardTone: "purple" | NounGender =
+    side === "back" && nounGender ? nounGender : "purple";
+  const showArticleBadge = side === "back" && nounGender !== null;
+  const hasBadges =
+    cefrLabel !== null ||
+    posLabelDe !== null ||
+    isPartizipActiveForCard ||
+    showArticleBadge;
   const expectedAnswerDisplay = isPartizipActiveForCard
     ? `${card.word_de}, ${trimmedPartizip}`
     : card.word_de;
+  const beispielLabel = formatBeispielLabel(card.cefr_level);
 
   return (
     <div className="cards-page">
@@ -770,138 +794,198 @@ export function CardsPage({
         ) : null}
       </div>
 
-      <section className="surface-card flashcard" aria-label="Картка слова">
-        <div className="flashcard-prompt">
-          <span className="flashcard-eyebrow">Переклад українською</span>
-          <h2 className="flashcard-translation">{card.translation_ua}</h2>
-          {hasPartOfSpeech || isPartizipActiveForCard ? (
-            <div className="flashcard-badges">
-              {hasPartOfSpeech ? (
-                <span className="flashcard-pos-badge">
-                  {card.part_of_speech}
-                </span>
-              ) : null}
-              {isPartizipActiveForCard ? (
-                <span className="flashcard-pos-badge flashcard-partizip-badge">
-                  + Partizip II
-                </span>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
+      <section
+        className={`surface-card flashcard flashcard--${cardTone}`}
+        data-card-tone={cardTone}
+        data-card-side={side}
+        data-testid="flashcard"
+        aria-label="Картка слова"
+      >
+        {hasBadges ? (
+          <div className="flashcard-badges" data-testid="flashcard-badges">
+            {cefrLabel ? (
+              <span
+                className="flashcard-badge flashcard-badge--cefr"
+                data-testid="badge-cefr"
+              >
+                {cefrLabel}
+              </span>
+            ) : null}
+            {posLabelDe ? (
+              <span
+                className="flashcard-badge flashcard-badge--pos"
+                data-testid="badge-pos"
+              >
+                {posLabelDe}
+              </span>
+            ) : null}
+            {isPartizipActiveForCard ? (
+              <span
+                className="flashcard-badge flashcard-badge--partizip"
+                data-testid="badge-partizip"
+              >
+                + Partizip II
+              </span>
+            ) : null}
+            {showArticleBadge ? (
+              <span
+                className={`flashcard-badge flashcard-badge--article flashcard-badge--article-${nounGender}`}
+                data-testid="badge-article"
+                data-article={nounGender}
+              >
+                {nounGender}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
 
         {side === "front" ? (
-          <form
-            className="stack-form"
-            onSubmit={handleCheckSubmit}
-            noValidate
-          >
-            <div className="form-field">
-              <label htmlFor="card-answer-input" className="field-label">
-                Введіть слово німецькою
-              </label>
-              <input
-                ref={inputRef}
-                id="card-answer-input"
-                type="text"
-                className="text-input flashcard-input"
-                value={answer}
-                onChange={(event) => {
-                  setAnswer(event.target.value);
-                  if (inputHint !== null) {
-                    setInputHint(null);
-                  }
-                }}
-                placeholder={
-                  isPartizipActiveForCard
-                    ? "Наприклад: geben, hat gegeben"
-                    : "Наприклад: der Zug"
-                }
-                autoCapitalize="off"
-                autoCorrect="off"
-                autoComplete="off"
-                spellCheck={false}
-                enterKeyHint="done"
-              />
-              {inputHint ? (
-                <span className="field-hint" role="status">
-                  {inputHint}
-                </span>
-              ) : null}
+          <>
+            <div className="flashcard-prompt">
+              <h2 className="flashcard-translation">{card.translation_ua}</h2>
             </div>
 
-            <div
-              className="german-chars-row"
-              role="group"
-              aria-label="Швидка вставка німецьких літер"
+            <form
+              className="stack-form"
+              onSubmit={handleCheckSubmit}
+              noValidate
             >
-              {GERMAN_QUICK_CHARS.map((char) => (
-                <button
-                  key={char}
-                  type="button"
-                  className="german-char-btn"
-                  title={`Вставити «${char}»`}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => handleInsertChar(char)}
-                >
-                  {char}
-                </button>
-              ))}
-            </div>
+              <div className="form-field">
+                <label htmlFor="card-answer-input" className="field-label">
+                  Введіть слово німецькою
+                </label>
+                <input
+                  ref={inputRef}
+                  id="card-answer-input"
+                  type="text"
+                  className="text-input flashcard-input"
+                  value={answer}
+                  onChange={(event) => {
+                    setAnswer(event.target.value);
+                    if (inputHint !== null) {
+                      setInputHint(null);
+                    }
+                  }}
+                  placeholder={
+                    isPartizipActiveForCard
+                      ? "Наприклад: geben, hat gegeben"
+                      : "Наприклад: der Zug"
+                  }
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  autoComplete="off"
+                  spellCheck={false}
+                  enterKeyHint="done"
+                />
+                {inputHint ? (
+                  <span className="field-hint" role="status">
+                    {inputHint}
+                  </span>
+                ) : null}
+              </div>
 
-            <div className="flashcard-actions">
-              <button
-                type="submit"
-                className="btn-primary submit-full-width"
+              <div
+                className="german-chars-row"
+                role="group"
+                aria-label="Швидка вставка німецьких літер"
               >
-                Перевірити
-              </button>
-              <button
-                type="button"
-                className="btn-secondary submit-full-width"
-                onClick={handleRevealAnswer}
-              >
-                Не знаю / Показати
-              </button>
-            </div>
-          </form>
+                {GERMAN_QUICK_CHARS.map((char) => (
+                  <button
+                    key={char}
+                    type="button"
+                    className="german-char-btn"
+                    title={`Вставити «${char}»`}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => handleInsertChar(char)}
+                  >
+                    {char}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flashcard-actions">
+                <button
+                  type="submit"
+                  className="btn-primary flashcard-submit-btn submit-full-width"
+                >
+                  Перевірити
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary submit-full-width"
+                  onClick={handleRevealAnswer}
+                >
+                  Не знаю / Показати
+                </button>
+              </div>
+            </form>
+          </>
         ) : (
           <div className="flashcard-back" data-testid="flashcard-back">
-            {checkResult ? (
+            <div className="flashcard-back-prompt">
+              <p className="flashcard-translation-reminder">
+                {card.translation_ua}
+              </p>
+            </div>
+
+            <p
+              className="flashcard-answer-word"
+              data-testid="flashcard-answer-word"
+            >
+              {expectedAnswerDisplay}
+            </p>
+
+            {checkResult && checkResult.normalizedAnswer.length > 0 ? (
               <div
-                className={`verdict-banner verdict-banner--${checkResult.verdict}`}
-                data-verdict={checkResult.verdict}
+                className="anki-diff"
+                data-testid="anki-diff"
+                aria-label="Порівняння відповіді"
               >
-                <span className="verdict-badge">{checkResult.badgeLabel}</span>
-                <p className="verdict-explanation">{checkResult.explanation}</p>
+                <AnkiDiffLine
+                  segments={checkResult.userSegments}
+                  testId="diff-user-answer"
+                />
+                <div
+                  className="anki-diff-arrow"
+                  aria-hidden="true"
+                  data-testid="diff-arrow"
+                >
+                  ↓
+                </div>
+                <AnkiDiffLine
+                  segments={checkResult.expectedSegments}
+                  testId="diff-expected-answer"
+                />
               </div>
             ) : null}
 
-            <div className="flashcard-answer-box">
-              <span className="flashcard-eyebrow">Правильний варіант</span>
-              <p className="flashcard-answer-word">{expectedAnswerDisplay}</p>
-
-              {checkResult && checkResult.normalizedAnswer.length > 0 ? (
-                <div className="diff-comparison">
-                  <div className="diff-row">
-                    <span className="diff-row-label">Ваша відповідь:</span>
-                    <DiffSegmentText
-                      segments={checkResult.userSegments}
-                      testId="diff-user-answer"
-                    />
-                  </div>
-                  {checkResult.verdict !== "exact" ? (
-                    <div className="diff-row">
-                      <span className="diff-row-label">Порівняння:</span>
-                      <DiffSegmentText
-                        segments={checkResult.segments}
-                        testId="diff-segments"
-                      />
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
+            {trimmedExampleDe.length > 0 ? (
+              <div
+                className="flashcard-example"
+                data-testid="flashcard-example"
+              >
+                <span
+                  className="flashcard-example-eyebrow"
+                  data-testid="flashcard-example-label"
+                >
+                  {beispielLabel}
+                </span>
+                <p
+                  className="flashcard-example-text"
+                  data-testid="flashcard-example-text"
+                >
+                  {exampleTokens.map((token, index) =>
+                    token.bold ? (
+                      <strong key={index} className="flashcard-example-bold">
+                        {token.text}
+                      </strong>
+                    ) : (
+                      <Fragment key={index}>{token.text}</Fragment>
+                    ),
+                  )}
+                </p>
+              </div>
+            ) : null}
 
             {reviewError ? (
               <p

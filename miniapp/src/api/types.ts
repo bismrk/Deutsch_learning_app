@@ -60,6 +60,8 @@ export interface WordItem {
   translation_ua: string;
   part_of_speech: string | null;
   partizip_ii: string | null;
+  cefr_level: string | null;
+  example_de: string | null;
   source: WordSource;
   state: number;
   stability: number;
@@ -125,6 +127,8 @@ export interface CardItem {
   translation_ua: string;
   part_of_speech: string | null;
   partizip_ii: string | null;
+  cefr_level: string | null;
+  example_de: string | null;
   state: number;
   stability: number;
   difficulty: number;

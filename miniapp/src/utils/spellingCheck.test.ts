@@ -2,291 +2,398 @@ import { describe, expect, it } from "vitest";
 
 import {
   checkGermanSpelling,
+  detectNounGender,
+  formatBeispielLabel,
+  formatPartOfSpeechDe,
+  normalizeCefrLevel,
   normalizeWhitespace,
+  parseBoldMarkdown,
   type SpellingCheckResult,
 } from "./spellingCheck";
 
-function assertDiffInvariants(result: SpellingCheckResult) {
-  const reconstructedTarget = result.segments
-    .filter((segment) => segment.kind !== "extra")
-    .map((segment) => segment.text)
-    .join("");
-  const reconstructedUser = result.segments
-    .filter((segment) => segment.kind !== "missing")
-    .map((segment) => segment.text)
-    .join("");
-
-  expect(reconstructedTarget).toBe(result.normalizedTarget);
-  expect(reconstructedUser).toBe(result.normalizedAnswer);
-  expect(result.userSegments.map((s) => s.text).join("")).toBe(
-    result.normalizedAnswer,
-  );
-  expect(result.targetSegments.map((s) => s.text).join("")).toBe(
+function assertAnkiDiffInvariants(result: SpellingCheckResult) {
+  expect(result.expectedSegments.map((s) => s.text).join("")).toBe(
     result.normalizedTarget,
   );
+
+  const userNonMissing = result.userSegments
+    .filter((s) => s.kind !== "missing")
+    .map((s) => s.text)
+    .join("");
+  expect(userNonMissing).toBe(result.normalizedAnswer);
+
+  for (const segment of result.userSegments) {
+    expect(segment.text.length).toBeGreaterThan(0);
+    if (segment.kind === "missing") {
+      expect(segment.text).toMatch(/^-+$/);
+    }
+  }
+
+  for (const segment of result.expectedSegments) {
+    expect(segment.text.length).toBeGreaterThan(0);
+  }
 }
 
 describe("spellingCheck", () => {
-  it("normalizes leading, trailing, repeated internal whitespace and Unicode NFC", () => {
-    expect(normalizeWhitespace("   der   Zug \t ")).toBe("der Zug");
-    expect(normalizeWhitespace("die\n\tU\u0308bung")).toBe("die Übung");
-  });
-
-  it("classifies exact match including article, case, umlauts, and ß", () => {
-    const result = checkGermanSpelling("  die   Straße  ", "die Straße");
-
-    expect(result.verdict).toBe("exact");
-    expect(result.recommendedRating).toBe(3);
-    expect(result.normalizedAnswer).toBe("die Straße");
-    expect(result.normalizedTarget).toBe("die Straße");
-    expect(result.segments).toEqual([{ text: "die Straße", kind: "equal" }]);
-    assertDiffInvariants(result);
-  });
-
-  it("classifies exact match for NFD-encoded umlaut input", () => {
-    const result = checkGermanSpelling("die U\u0308bung", "die Übung");
-
-    expect(result.verdict).toBe("exact");
-    expect(result.recommendedRating).toBe(3);
-    assertDiffInvariants(result);
-  });
-
-  it("classifies case-only differences as minor_typo with case explanation", () => {
-    const result = checkGermanSpelling("der zug", "der Zug");
-
-    expect(result.verdict).toBe("minor_typo");
-    expect(result.recommendedRating).toBe(2);
-    expect(result.explanation).toMatch(/регістр/i);
-    expect(result.userSegments).toEqual([
-      { text: "der ", kind: "equal" },
-      { text: "z", kind: "minor" },
-      { text: "ug", kind: "equal" },
-    ]);
-    assertDiffInvariants(result);
-  });
-
-  it("classifies missing umlaut as minor_typo with umlaut explanation", () => {
-    const result = checkGermanSpelling("die Ubung", "die Übung");
-
-    expect(result.verdict).toBe("minor_typo");
-    expect(result.recommendedRating).toBe(2);
-    expect(result.explanation).toMatch(/умляут/i);
-    assertDiffInvariants(result);
-  });
-
-  it("classifies transliterated umlaut (ae/oe/ue) as minor_typo with umlaut explanation", () => {
-    const ueResult = checkGermanSpelling("die Uebung", "die Übung");
-    expect(ueResult.verdict).toBe("minor_typo");
-    expect(ueResult.recommendedRating).toBe(2);
-    expect(ueResult.explanation).toMatch(/умляут/i);
-    expect(ueResult.explanation).not.toMatch(/регістр/i);
-    assertDiffInvariants(ueResult);
-
-    const aeResult = checkGermanSpelling("die Verspaetung", "die Verspätung");
-    expect(aeResult.verdict).toBe("minor_typo");
-    expect(aeResult.explanation).toMatch(/умляут/i);
-    assertDiffInvariants(aeResult);
-
-    const oeResult = checkGermanSpelling("oeffnen", "öffnen");
-    expect(oeResult.verdict).toBe("minor_typo");
-    expect(oeResult.explanation).toMatch(/умляут/i);
-    assertDiffInvariants(oeResult);
-  });
-
-  it("classifies ss/ß differences as minor_typo with ß explanation", () => {
-    const result = checkGermanSpelling("die Strasse", "die Straße");
-
-    expect(result.verdict).toBe("minor_typo");
-    expect(result.recommendedRating).toBe(2);
-    expect(result.explanation).toContain("ß");
-    expect(result.userSegments).toEqual([
-      { text: "die Stra", kind: "equal" },
-      { text: "ss", kind: "minor" },
-      { text: "e", kind: "equal" },
-    ]);
-    expect(result.targetSegments).toEqual([
-      { text: "die Stra", kind: "equal" },
-      { text: "ß", kind: "minor" },
-      { text: "e", kind: "equal" },
-    ]);
-    assertDiffInvariants(result);
-  });
-
-  it("combines multiple minor orthography explanations when case and umlaut/ß both differ", () => {
-    const result = checkGermanSpelling("die ubung", "die Übung");
-
-    expect(result.verdict).toBe("minor_typo");
-    expect(result.explanation).toMatch(/регістр/i);
-    expect(result.explanation).toMatch(/умляут/i);
-    assertDiffInvariants(result);
-  });
-
-  it("classifies wrong definite article as article_error and states the correct article", () => {
-    const result = checkGermanSpelling("die Zug", "der Zug");
-
-    expect(result.verdict).toBe("article_error");
-    expect(result.recommendedRating).toBe(2);
-    expect(result.explanation).toContain("der");
-    expect(result.userSegments[0]).toEqual({ text: "die", kind: "mismatch" });
-    expect(result.targetSegments[0]).toEqual({ text: "der", kind: "missing" });
-    assertDiffInvariants(result);
-  });
-
-  it("classifies missing definite article as article_error and states the correct article", () => {
-    const result = checkGermanSpelling("Zug", "der Zug");
-
-    expect(result.verdict).toBe("article_error");
-    expect(result.recommendedRating).toBe(2);
-    expect(result.explanation).toMatch(/пропущено артикль/i);
-    expect(result.explanation).toContain("der");
-    assertDiffInvariants(result);
-  });
-
-  it("does not trigger article_error falsely on words without an article", () => {
-    const addedArticle = checkGermanSpelling("der gehen", "gehen");
-    expect(addedArticle.verdict).toBe("mismatch");
-    expect(addedArticle.recommendedRating).toBe(1);
-    assertDiffInvariants(addedArticle);
-
-    const singleArticleWord = checkGermanSpelling("der", "die");
-    expect(singleArticleWord.verdict).toBe("mismatch");
-    expect(singleArticleWord.recommendedRating).toBe(1);
-    assertDiffInvariants(singleArticleWord);
-
-    const differentVerb = checkGermanSpelling("fahren", "gehen");
-    expect(differentVerb.verdict).toBe("mismatch");
-    expect(differentVerb.recommendedRating).toBe(1);
-    assertDiffInvariants(differentVerb);
-  });
-
-  it("classifies empty/whitespace answer (reveal) as mismatch recommending rating 1", () => {
-    const result = checkGermanSpelling("   ", "der Bahnhof");
-
-    expect(result.verdict).toBe("mismatch");
-    expect(result.recommendedRating).toBe(1);
-    expect(result.userSegments).toEqual([]);
-    expect(result.segments).toEqual([{ text: "der Bahnhof", kind: "missing" }]);
-    assertDiffInvariants(result);
-  });
-
-  it("classifies unrelated word as mismatch with character diff segments", () => {
-    const result = checkGermanSpelling("der Bus", "der Zug");
-
-    expect(result.verdict).toBe("mismatch");
-    expect(result.recommendedRating).toBe(1);
-    expect(result.segments.some((s) => s.kind === "equal" && s.text === "der ")).toBe(
-      true,
-    );
-    expect(result.segments.some((s) => s.kind === "extra")).toBe(true);
-    expect(result.segments.some((s) => s.kind === "missing")).toBe(true);
-    assertDiffInvariants(result);
-  });
-
-  it("preserves HTML-special characters as raw plain text segments", () => {
-    const result = checkGermanSpelling("<script>&alert</script>", "der Zug");
-
-    expect(result.verdict).toBe("mismatch");
-    assertDiffInvariants(result);
-    const joinedUser = result.userSegments.map((s) => s.text).join("");
-    expect(joinedUser).toBe("<script>&alert</script>");
-  });
-
-  describe("verb infinitive case tolerance and Partizip II mode", () => {
-    it("accepts lowercase verb infinitive when DB stores capitalized word_de (via partOfSpeech or partizipII)", () => {
-      const viaPos = checkGermanSpelling("beginnen", "Beginnen", {
-        partOfSpeech: "  VERB  ",
-        requirePartizipII: false,
-      });
-      expect(viaPos.verdict).toBe("exact");
-      expect(viaPos.recommendedRating).toBe(3);
-      expect(viaPos.userSegments).toEqual([{ text: "beginnen", kind: "equal" }]);
-      assertDiffInvariants(viaPos);
-
-      const viaPartizip = checkGermanSpelling("beginnen", "Beginnen", {
-        partOfSpeech: null,
-        partizipII: "hat begonnen",
-        requirePartizipII: false,
-      });
-      expect(viaPartizip.verdict).toBe("exact");
-      expect(viaPartizip.recommendedRating).toBe(3);
-      assertDiffInvariants(viaPartizip);
-
-      const reflexive = checkGermanSpelling("sich freuen", "Sich freuen", {
-        partOfSpeech: "verb",
-      });
-      expect(reflexive.verdict).toBe("exact");
-      expect(reflexive.recommendedRating).toBe(3);
-      assertDiffInvariants(reflexive);
-
-      const umlautVerb = checkGermanSpelling("öffnen", "Öffnen", {
-        partOfSpeech: "verb",
-      });
-      expect(umlautVerb.verdict).toBe("exact");
-      expect(umlautVerb.recommendedRating).toBe(3);
-      assertDiffInvariants(umlautVerb);
+  describe("normalization & case rules", () => {
+    it("normalizes leading, trailing, repeated whitespace and Unicode NFC", () => {
+      expect(normalizeWhitespace("   der   Zug \t ")).toBe("der Zug");
+      expect(normalizeWhitespace("die\n\tU\u0308bung")).toBe("die Übung");
     });
 
-    it("still flags non-canonical verb casing or umlaut errors cleanly", () => {
-      const umlautOnly = checkGermanSpelling("oeffnen", "Öffnen", {
-        partOfSpeech: "verb",
+    it("enforces case sensitivity ONLY when partOfSpeech normalizes to 'noun'", () => {
+      const exactNoun = checkGermanSpelling("  der   Zug ", "der Zug", {
+        partOfSpeech: "  NOUN  ",
       });
-      expect(umlautOnly.verdict).toBe("minor_typo");
-      expect(umlautOnly.recommendedRating).toBe(2);
-      expect(umlautOnly.explanation).toMatch(/умляут/i);
-      expect(umlautOnly.explanation).not.toMatch(/регістр/i);
-      assertDiffInvariants(umlautOnly);
+      expect(exactNoun.isExact).toBe(true);
+      expect(exactNoun.verdict).toBe("exact");
+      expect(exactNoun.recommendedRating).toBe(3);
+      expect(exactNoun.userSegments).toEqual([
+        { text: "der Zug", kind: "match" },
+      ]);
+      expect(exactNoun.expectedSegments).toEqual([
+        { text: "der Zug", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(exactNoun);
 
-      const unexpectedUpper = checkGermanSpelling("Beginnen", "beginnen", {
-        partOfSpeech: "verb",
-      });
-      expect(unexpectedUpper.verdict).toBe("minor_typo");
-      expect(unexpectedUpper.recommendedRating).toBe(2);
-      expect(unexpectedUpper.explanation).toMatch(/регістр/i);
-      assertDiffInvariants(unexpectedUpper);
-    });
-
-    it("keeps strict capitalization and article rules for nouns and words with articles", () => {
-      const lowerNounWithArticle = checkGermanSpelling("der zug", "der Zug", {
+      const lowerNoun = checkGermanSpelling("der zug", "der Zug", {
         partOfSpeech: "noun",
-        partizipII: null,
-        requirePartizipII: true,
       });
-      expect(lowerNounWithArticle.verdict).toBe("minor_typo");
-      expect(lowerNounWithArticle.recommendedRating).toBe(2);
-      assertDiffInvariants(lowerNounWithArticle);
+      expect(lowerNoun.isExact).toBe(false);
+      expect(lowerNoun.verdict).toBe("minor_typo");
+      expect(lowerNoun.recommendedRating).toBe(2);
+      expect(lowerNoun.userSegments).toEqual([
+        { text: "der ", kind: "match" },
+        { text: "z", kind: "wrong" },
+        { text: "ug", kind: "match" },
+      ]);
+      expect(lowerNoun.expectedSegments).toEqual([
+        { text: "der ", kind: "match" },
+        { text: "Z", kind: "missed" },
+        { text: "ug", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(lowerNoun);
 
-      const wrongArticle = checkGermanSpelling("die Zug", "der Zug", {
+      const upperArticleNoun = checkGermanSpelling("DER Zug", "der Zug", {
         partOfSpeech: "noun",
-        partizipII: null,
-        requirePartizipII: true,
       });
-      expect(wrongArticle.verdict).toBe("article_error");
-      expect(wrongArticle.recommendedRating).toBe(2);
-      assertDiffInvariants(wrongArticle);
-
-      const missingArticle = checkGermanSpelling("Zug", "der Zug", {
-        partOfSpeech: "noun",
-        partizipII: null,
-        requirePartizipII: true,
-      });
-      expect(missingArticle.verdict).toBe("article_error");
-      expect(missingArticle.recommendedRating).toBe(2);
-      assertDiffInvariants(missingArticle);
+      expect(upperArticleNoun.isExact).toBe(false);
+      expect(upperArticleNoun.verdict).toBe("minor_typo");
+      expect(upperArticleNoun.userSegments).toEqual([
+        { text: "DER", kind: "wrong" },
+        { text: " Zug", kind: "match" },
+      ]);
+      expect(upperArticleNoun.expectedSegments).toEqual([
+        { text: "der", kind: "missed" },
+        { text: " Zug", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(upperArticleNoun);
 
       const bareNounLower = checkGermanSpelling("haus", "Haus", {
         partOfSpeech: "noun",
       });
-      expect(bareNounLower.verdict).toBe("minor_typo");
-      expect(bareNounLower.recommendedRating).toBe(2);
-      assertDiffInvariants(bareNounLower);
+      expect(bareNounLower.isExact).toBe(false);
+      expect(bareNounLower.userSegments).toEqual([
+        { text: "h", kind: "wrong" },
+        { text: "aus", kind: "match" },
+      ]);
+      expect(bareNounLower.expectedSegments).toEqual([
+        { text: "H", kind: "missed" },
+        { text: "aus", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(bareNounLower);
     });
 
-    it("accepts flexible single-field Partizip II formats (with comma, without space, without comma, reflexive)", () => {
+    it("completely ignores case for all non-noun parts of speech (verb, adjective, adverb, phrase, other, null, undefined, unknown)", () => {
       const cases: Array<{
         user: string;
         target: string;
-        partizip: string;
+        options?: Parameters<typeof checkGermanSpelling>[2];
       }> = [
+        {
+          user: "Schnell",
+          target: "schnell",
+          options: { partOfSpeech: "adjective" },
+        },
+        {
+          user: "GEBEN, HAT GEGEBEN",
+          target: "geben",
+          options: {
+            partOfSpeech: "verb",
+            partizipII: "hat gegeben",
+            requirePartizipII: true,
+          },
+        },
+        {
+          user: "Manchmal",
+          target: "manchmal",
+          options: { partOfSpeech: "adverb" },
+        },
+        {
+          user: "Üben",
+          target: "üben",
+          options: { partOfSpeech: "verb" },
+        },
+        {
+          user: "beginnen",
+          target: "Beginnen",
+          options: { partOfSpeech: "  VERB " },
+        },
+        {
+          user: "GUTEN TAG",
+          target: "guten Tag",
+          options: { partOfSpeech: "phrase" },
+        },
+        {
+          user: "IMMER",
+          target: "immer",
+          options: { partOfSpeech: "other" },
+        },
+        {
+          user: "IMMER",
+          target: "immer",
+          options: { partOfSpeech: null },
+        },
+        {
+          user: "IMMER",
+          target: "immer",
+          options: undefined,
+        },
+        {
+          user: "ZWISCHEN",
+          target: "zwischen",
+          options: { partOfSpeech: "preposition" },
+        },
+      ];
+
+      for (const tc of cases) {
+        const result = checkGermanSpelling(tc.user, tc.target, tc.options);
+        expect(result.isExact).toBe(true);
+        expect(result.verdict).toBe("exact");
+        expect(result.recommendedRating).toBe(3);
+        expect(result.userSegments).toEqual([
+          { text: normalizeWhitespace(tc.user), kind: "match" },
+        ]);
+        expect(result.expectedSegments).toEqual([
+          { text: result.normalizedTarget, kind: "match" },
+        ]);
+        assertAnkiDiffInvariants(result);
+      }
+    });
+
+    it("marks case-differing letters as 'match' (not 'wrong') when a non-noun also has a real spelling error", () => {
+      const result = checkGermanSpelling("Schnel", "schnell", {
+        partOfSpeech: "adjective",
+      });
+
+      expect(result.isExact).toBe(false);
+      expect(result.verdict).toBe("mismatch");
+      expect(result.userSegments).toEqual([
+        { text: "Schnel", kind: "match" },
+        { text: "-", kind: "missing" },
+      ]);
+      expect(result.expectedSegments).toEqual([
+        { text: "schnel", kind: "match" },
+        { text: "l", kind: "missed" },
+      ]);
+      assertAnkiDiffInvariants(result);
+    });
+
+    it("handles NFD-encoded umlauts identically to NFC", () => {
+      const result = checkGermanSpelling("die U\u0308bung", "die Übung", {
+        partOfSpeech: "noun",
+      });
+
+      expect(result.isExact).toBe(true);
+      expect(result.verdict).toBe("exact");
+      expect(result.userSegments).toEqual([
+        { text: "die Übung", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(result);
+    });
+  });
+
+  describe("two-row Anki diff alignment", () => {
+    it("marks missing target characters as '-' (missing) in Row 1 and 'missed' in Row 2", () => {
+      const missingH = checkGermanSpelling(
+        "die Spätscicht",
+        "die Spätschicht",
+        { partOfSpeech: "noun" },
+      );
+      expect(missingH.isExact).toBe(false);
+      expect(missingH.userSegments).toEqual([
+        { text: "die Spätsc", kind: "match" },
+        { text: "-", kind: "missing" },
+        { text: "icht", kind: "match" },
+      ]);
+      expect(missingH.expectedSegments).toEqual([
+        { text: "die Spätsc", kind: "match" },
+        { text: "h", kind: "missed" },
+        { text: "icht", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(missingH);
+
+      const missingEnding = checkGermanSpelling(
+        "der Altenpfleger",
+        "der Altenpfleger, die Altenpflegerin",
+        { partOfSpeech: "noun" },
+      );
+      expect(missingEnding.userSegments).toEqual([
+        { text: "der Altenpfleger", kind: "match" },
+        { text: "-".repeat(", die Altenpflegerin".length), kind: "missing" },
+      ]);
+      expect(missingEnding.expectedSegments).toEqual([
+        { text: "der Altenpfleger", kind: "match" },
+        { text: ", die Altenpflegerin", kind: "missed" },
+      ]);
+      assertAnkiDiffInvariants(missingEnding);
+
+      const missingArticle = checkGermanSpelling("Zug", "der Zug", {
+        partOfSpeech: "noun",
+      });
+      expect(missingArticle.verdict).toBe("article_error");
+      expect(missingArticle.recommendedRating).toBe(2);
+      expect(missingArticle.userSegments).toEqual([
+        { text: "----", kind: "missing" },
+        { text: "Zug", kind: "match" },
+      ]);
+      expect(missingArticle.expectedSegments).toEqual([
+        { text: "der ", kind: "missed" },
+        { text: "Zug", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(missingArticle);
+    });
+
+    it("renders 1-to-1 substitutions as wrong/missed without spurious dashes", () => {
+      const busVsZug = checkGermanSpelling("der Bus", "der Zug", {
+        partOfSpeech: "noun",
+      });
+      expect(busVsZug.verdict).toBe("mismatch");
+      expect(busVsZug.recommendedRating).toBe(1);
+      expect(busVsZug.userSegments).toEqual([
+        { text: "der ", kind: "match" },
+        { text: "B", kind: "wrong" },
+        { text: "u", kind: "match" },
+        { text: "s", kind: "wrong" },
+      ]);
+      expect(busVsZug.expectedSegments).toEqual([
+        { text: "der ", kind: "match" },
+        { text: "Z", kind: "missed" },
+        { text: "u", kind: "match" },
+        { text: "g", kind: "missed" },
+      ]);
+      assertAnkiDiffInvariants(busVsZug);
+
+      const ubung = checkGermanSpelling("die Ubung", "die Übung", {
+        partOfSpeech: "noun",
+      });
+      expect(ubung.verdict).toBe("minor_typo");
+      expect(ubung.recommendedRating).toBe(2);
+      expect(ubung.userSegments).toEqual([
+        { text: "die ", kind: "match" },
+        { text: "U", kind: "wrong" },
+        { text: "bung", kind: "match" },
+      ]);
+      expect(ubung.expectedSegments).toEqual([
+        { text: "die ", kind: "match" },
+        { text: "Ü", kind: "missed" },
+        { text: "bung", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(ubung);
+
+      const wrongArticle = checkGermanSpelling("die Zug", "der Zug", {
+        partOfSpeech: "noun",
+      });
+      expect(wrongArticle.verdict).toBe("article_error");
+      expect(wrongArticle.recommendedRating).toBe(2);
+      expect(wrongArticle.userSegments).toEqual([
+        { text: "d", kind: "match" },
+        { text: "ie", kind: "wrong" },
+        { text: " Zug", kind: "match" },
+      ]);
+      expect(wrongArticle.expectedSegments).toEqual([
+        { text: "d", kind: "match" },
+        { text: "er", kind: "missed" },
+        { text: " Zug", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(wrongArticle);
+    });
+
+    it("renders extra user characters as 'wrong' in Row 1 without changing Row 2", () => {
+      const extraChar = checkGermanSpelling("der Zugg", "der Zug", {
+        partOfSpeech: "noun",
+      });
+      expect(extraChar.userSegments).toEqual([
+        { text: "der Zug", kind: "match" },
+        { text: "g", kind: "wrong" },
+      ]);
+      expect(extraChar.expectedSegments).toEqual([
+        { text: "der Zug", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(extraChar);
+
+      const strasse = checkGermanSpelling("die Strasse", "die Straße", {
+        partOfSpeech: "noun",
+      });
+      expect(strasse.verdict).toBe("minor_typo");
+      expect(strasse.userSegments).toEqual([
+        { text: "die Stra", kind: "match" },
+        { text: "ss", kind: "wrong" },
+        { text: "e", kind: "match" },
+      ]);
+      expect(strasse.expectedSegments).toEqual([
+        { text: "die Stra", kind: "match" },
+        { text: "ß", kind: "missed" },
+        { text: "e", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(strasse);
+    });
+
+    it("returns empty userSegments on blank answer (reveal) and keeps HTML-like text raw", () => {
+      const revealed = checkGermanSpelling("   ", "der Bahnhof", {
+        partOfSpeech: "noun",
+      });
+      expect(revealed.isExact).toBe(false);
+      expect(revealed.recommendedRating).toBe(1);
+      expect(revealed.normalizedAnswer).toBe("");
+      expect(revealed.userSegments).toEqual([]);
+      expect(revealed.expectedSegments).toEqual([
+        { text: "der Bahnhof", kind: "missed" },
+      ]);
+      assertAnkiDiffInvariants(revealed);
+
+      const xss = checkGermanSpelling("<script>&alert</script>", "der Zug", {
+        partOfSpeech: "noun",
+      });
+      assertAnkiDiffInvariants(xss);
+      expect(
+        xss.userSegments
+          .filter((s) => s.kind !== "missing")
+          .map((s) => s.text)
+          .join(""),
+      ).toBe("<script>&alert</script>");
+    });
+
+    it("guards against very long strings (n * m > 40_000) without freezing", () => {
+      const longUser = "a".repeat(250);
+      const longTarget = "b".repeat(250);
+      const result = checkGermanSpelling(longUser, longTarget, {
+        partOfSpeech: "noun",
+      });
+
+      expect(result.isExact).toBe(false);
+      expect(result.verdict).toBe("mismatch");
+      expect(result.userSegments).toEqual([{ text: longUser, kind: "wrong" }]);
+      expect(result.expectedSegments).toEqual([
+        { text: longTarget, kind: "missed" },
+      ]);
+      assertAnkiDiffInvariants(result);
+    });
+  });
+
+  describe("Partizip II mode", () => {
+    it("accepts flexible separators and case-insensitivity for verbs", () => {
+      const cases = [
         { user: "geben, hat gegeben", target: "geben", partizip: "hat gegeben" },
         { user: "geben,hat gegeben", target: "geben", partizip: "hat gegeben" },
         { user: "geben hat gegeben", target: "geben", partizip: "hat gegeben" },
@@ -296,29 +403,14 @@ describe("spellingCheck", () => {
           partizip: "hat gegeben",
         },
         {
-          user: "beginnen, hat begonnen",
-          target: "Beginnen",
-          partizip: "hat begonnen",
+          user: "GEBEN, HAT GEGEBEN",
+          target: "geben",
+          partizip: "hat gegeben",
         },
         {
           user: "beginnen hat begonnen",
           target: "Beginnen",
           partizip: "hat begonnen",
-        },
-        {
-          user: "Beginnen, hat begonnen",
-          target: "Beginnen",
-          partizip: "hat begonnen",
-        },
-        {
-          user: "sich freuen, hat sich gefreut",
-          target: "sich freuen",
-          partizip: "hat sich gefreut",
-        },
-        {
-          user: "sich freuen,hat sich gefreut",
-          target: "sich freuen",
-          partizip: "hat sich gefreut",
         },
         {
           user: "sich freuen hat sich gefreut",
@@ -327,89 +419,62 @@ describe("spellingCheck", () => {
         },
       ];
 
-      for (const testCase of cases) {
-        const result = checkGermanSpelling(testCase.user, testCase.target, {
+      for (const tc of cases) {
+        const result = checkGermanSpelling(tc.user, tc.target, {
           partOfSpeech: "verb",
-          partizipII: testCase.partizip,
+          partizipII: tc.partizip,
           requirePartizipII: true,
         });
+        expect(result.isExact).toBe(true);
         expect(result.verdict).toBe("exact");
         expect(result.recommendedRating).toBe(3);
-        expect(result.normalizedTarget).toBe(
-          `${testCase.target}, ${testCase.partizip}`,
-        );
-        assertDiffInvariants(result);
+        expect(result.normalizedTarget).toBe(`${tc.target}, ${tc.partizip}`);
+        expect(result.userSegments).toEqual([
+          { text: normalizeWhitespace(tc.user), kind: "match" },
+        ]);
+        expect(result.expectedSegments).toEqual([
+          { text: `${tc.target}, ${tc.partizip}`, kind: "match" },
+        ]);
+        assertAnkiDiffInvariants(result);
       }
     });
 
-    it("classifies minor orthography issues (umlaut/ß/case) in infinitive or Partizip II as minor_typo", () => {
-      const eszettResult = checkGermanSpelling(
-        "geniessen, hat genossen",
-        "genießen",
-        {
-          partOfSpeech: "verb",
-          partizipII: "hat genossen",
-          requirePartizipII: true,
-        },
-      );
-      expect(eszettResult.verdict).toBe("minor_typo");
-      expect(eszettResult.recommendedRating).toBe(2);
-      expect(eszettResult.explanation).toContain("ß");
-      assertDiffInvariants(eszettResult);
+    it("produces aligned 2-row diff for missing Partizip II, auxiliary errors, and typos", () => {
+      const missingPartizip = checkGermanSpelling("geben", "geben", {
+        partOfSpeech: "verb",
+        partizipII: "hat gegeben",
+        requirePartizipII: true,
+      });
+      expect(missingPartizip.verdict).toBe("missing_partizip");
+      expect(missingPartizip.recommendedRating).toBe(2);
+      expect(missingPartizip.userSegments).toEqual([
+        { text: "geben", kind: "match" },
+        { text: "-".repeat(", hat gegeben".length), kind: "missing" },
+      ]);
+      expect(missingPartizip.expectedSegments).toEqual([
+        { text: "geben", kind: "match" },
+        { text: ", hat gegeben", kind: "missed" },
+      ]);
+      assertAnkiDiffInvariants(missingPartizip);
 
-      const umlautPartizip = checkGermanSpelling(
-        "öffnen hat geoeffnet",
-        "öffnen",
-        {
-          partOfSpeech: "verb",
-          partizipII: "hat geöffnet",
-          requirePartizipII: true,
-        },
-      );
-      expect(umlautPartizip.verdict).toBe("minor_typo");
-      expect(umlautPartizip.recommendedRating).toBe(2);
-      expect(umlautPartizip.explanation).toMatch(/умляут/i);
-      assertDiffInvariants(umlautPartizip);
-
-      const casePartizip = checkGermanSpelling(
-        "geben, Hat gegeben",
-        "geben",
-        {
-          partOfSpeech: "verb",
-          partizipII: "hat gegeben",
-          requirePartizipII: true,
-        },
-      );
-      expect(casePartizip.verdict).toBe("minor_typo");
-      expect(casePartizip.recommendedRating).toBe(2);
-      expect(casePartizip.explanation).toMatch(/регістр/i);
-      assertDiffInvariants(casePartizip);
-    });
-
-    it("classifies wrong auxiliary (hat vs ist) as auxiliary_error recommending Hard (2)", () => {
-      const wrongHat = checkGermanSpelling("kommen, hat gekommen", "kommen", {
+      const wrongAux = checkGermanSpelling("kommen, hat gekommen", "kommen", {
         partOfSpeech: "verb",
         partizipII: "ist gekommen",
         requirePartizipII: true,
       });
-      expect(wrongHat.verdict).toBe("auxiliary_error");
-      expect(wrongHat.recommendedRating).toBe(2);
-      expect(wrongHat.explanation).toContain("ist");
-      assertDiffInvariants(wrongHat);
-
-      const wrongIstNoComma = checkGermanSpelling(
-        "sich freuen ist sich gefreut",
-        "sich freuen",
-        {
-          partOfSpeech: "verb",
-          partizipII: "hat sich gefreut",
-          requirePartizipII: true,
-        },
-      );
-      expect(wrongIstNoComma.verdict).toBe("auxiliary_error");
-      expect(wrongIstNoComma.recommendedRating).toBe(2);
-      expect(wrongIstNoComma.explanation).toContain("hat");
-      assertDiffInvariants(wrongIstNoComma);
+      expect(wrongAux.verdict).toBe("auxiliary_error");
+      expect(wrongAux.recommendedRating).toBe(2);
+      expect(wrongAux.userSegments).toEqual([
+        { text: "kommen, ", kind: "match" },
+        { text: "ha", kind: "wrong" },
+        { text: "t gekommen", kind: "match" },
+      ]);
+      expect(wrongAux.expectedSegments).toEqual([
+        { text: "kommen, ", kind: "match" },
+        { text: "is", kind: "missed" },
+        { text: "t gekommen", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(wrongAux);
 
       const missingAux = checkGermanSpelling("kommen, gekommen", "kommen", {
         partOfSpeech: "verb",
@@ -417,102 +482,136 @@ describe("spellingCheck", () => {
         requirePartizipII: true,
       });
       expect(missingAux.verdict).toBe("auxiliary_error");
-      expect(missingAux.recommendedRating).toBe(2);
-      expect(missingAux.explanation).toContain("ist");
-      assertDiffInvariants(missingAux);
-    });
-
-    it("classifies infinitive-only answer in Partizip II mode as missing_partizip recommending Hard (2) with missing diff", () => {
-      const onlyInf = checkGermanSpelling("geben", "geben", {
-        partOfSpeech: "verb",
-        partizipII: "hat gegeben",
-        requirePartizipII: true,
-      });
-      expect(onlyInf.verdict).toBe("missing_partizip");
-      expect(onlyInf.recommendedRating).toBe(2);
-      expect(onlyInf.explanation).toContain("hat gegeben");
-      expect(
-        onlyInf.segments.some(
-          (segment) =>
-            segment.kind === "missing" && segment.text.includes("hat gegeben"),
-        ),
-      ).toBe(true);
-      assertDiffInvariants(onlyInf);
-
-      const lowerDbCap = checkGermanSpelling("beginnen", "Beginnen", {
-        partOfSpeech: "verb",
-        partizipII: "hat begonnen",
-        requirePartizipII: true,
-      });
-      expect(lowerDbCap.verdict).toBe("missing_partizip");
-      expect(lowerDbCap.recommendedRating).toBe(2);
-      assertDiffInvariants(lowerDbCap);
-
-      const trailingComma = checkGermanSpelling("geben,", "geben", {
-        partOfSpeech: "verb",
-        partizipII: "hat gegeben",
-        requirePartizipII: true,
-      });
-      expect(trailingComma.verdict).toBe("missing_partizip");
-      expect(trailingComma.recommendedRating).toBe(2);
-      assertDiffInvariants(trailingComma);
-    });
-
-    it("classifies substantive errors in infinitive or Partizip II as mismatch recommending Again (1)", () => {
-      const wrongParticiple = checkGermanSpelling(
-        "geben, hat gegebt",
-        "geben",
-        {
-          partOfSpeech: "verb",
-          partizipII: "hat gegeben",
-          requirePartizipII: true,
-        },
-      );
-      expect(wrongParticiple.verdict).toBe("mismatch");
-      expect(wrongParticiple.recommendedRating).toBe(1);
-      assertDiffInvariants(wrongParticiple);
-
-      const wrongInfinitive = checkGermanSpelling(
-        "fahren, hat gegeben",
-        "geben",
-        {
-          partOfSpeech: "verb",
-          partizipII: "hat gegeben",
-          requirePartizipII: true,
-        },
-      );
-      expect(wrongInfinitive.verdict).toBe("mismatch");
-      expect(wrongInfinitive.recommendedRating).toBe(1);
-      assertDiffInvariants(wrongInfinitive);
-    });
-
-    it("shows full target '<word_de>, <partizip_ii>' on empty answer (reveal) in Partizip II mode", () => {
-      const result = checkGermanSpelling("", "geben", {
-        partOfSpeech: "verb",
-        partizipII: "hat gegeben",
-        requirePartizipII: true,
-      });
-
-      expect(result.verdict).toBe("mismatch");
-      expect(result.recommendedRating).toBe(1);
-      expect(result.normalizedTarget).toBe("geben, hat gegeben");
-      expect(result.segments).toEqual([
-        { text: "geben, hat gegeben", kind: "missing" },
+      expect(missingAux.userSegments).toEqual([
+        { text: "kommen, ", kind: "match" },
+        { text: "----", kind: "missing" },
+        { text: "gekommen", kind: "match" },
       ]);
-      assertDiffInvariants(result);
-    });
+      expect(missingAux.expectedSegments).toEqual([
+        { text: "kommen, ", kind: "match" },
+        { text: "ist ", kind: "missed" },
+        { text: "gekommen", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(missingAux);
 
-    it("falls back to single-word mode when requirePartizipII is true but partizipII is empty or null", () => {
-      const result = checkGermanSpelling("beginnen", "Beginnen", {
+      const revealed = checkGermanSpelling("", "geben", {
+        partOfSpeech: "verb",
+        partizipII: "hat gegeben",
+        requirePartizipII: true,
+      });
+      expect(revealed.normalizedTarget).toBe("geben, hat gegeben");
+      expect(revealed.userSegments).toEqual([]);
+      expect(revealed.expectedSegments).toEqual([
+        { text: "geben, hat gegeben", kind: "missed" },
+      ]);
+      assertAnkiDiffInvariants(revealed);
+
+      const fallbackNoPartizip = checkGermanSpelling("beginnen", "Beginnen", {
         partOfSpeech: "verb",
         partizipII: "   ",
         requirePartizipII: true,
       });
+      expect(fallbackNoPartizip.isExact).toBe(true);
+      expect(fallbackNoPartizip.normalizedTarget).toBe("Beginnen");
+      assertAnkiDiffInvariants(fallbackNoPartizip);
+    });
+  });
 
-      expect(result.verdict).toBe("exact");
-      expect(result.recommendedRating).toBe(3);
-      expect(result.normalizedTarget).toBe("Beginnen");
-      assertDiffInvariants(result);
+  describe("card metadata helpers", () => {
+    it("detects grammatical gender ONLY for nouns with leading der/das/die", () => {
+      expect(detectNounGender("der Zug", "noun")).toBe("der");
+      expect(detectNounGender("  DER  Bahnhof ", "  NOUN ")).toBe("der");
+      expect(detectNounGender("das Haus", "noun")).toBe("das");
+      expect(detectNounGender("Das Treffen", "Noun")).toBe("das");
+      expect(detectNounGender("die Übung", "noun")).toBe("die");
+      expect(detectNounGender("DIE Straße", "noun")).toBe("die");
+
+      // Genderless nouns or malformed prefixes
+      expect(detectNounGender("Haus", "noun")).toBeNull();
+      expect(detectNounGender("derzeit", "noun")).toBeNull();
+      expect(detectNounGender("der   ", "noun")).toBeNull();
+
+      // Non-nouns never get gender color even if starting with der/die/das
+      expect(detectNounGender("der Bahnhof", "phrase")).toBeNull();
+      expect(detectNounGender("das Beste", "other")).toBeNull();
+      expect(detectNounGender("die ganze Zeit", "adverb")).toBeNull();
+      expect(detectNounGender("der Zug", null)).toBeNull();
+      expect(detectNounGender("der Zug", undefined)).toBeNull();
+    });
+
+    it("maps part_of_speech to German uppercase labels with safe fallback", () => {
+      expect(formatPartOfSpeechDe("noun")).toBe("NOMEN");
+      expect(formatPartOfSpeechDe("  Noun ")).toBe("NOMEN");
+      expect(formatPartOfSpeechDe("verb")).toBe("VERB");
+      expect(formatPartOfSpeechDe("adjective")).toBe("ADJEKTIV");
+      expect(formatPartOfSpeechDe("adverb")).toBe("ADVERB");
+      expect(formatPartOfSpeechDe("phrase")).toBe("AUSDRUCK");
+      expect(formatPartOfSpeechDe("other")).toBe("SONSTIGES");
+      expect(formatPartOfSpeechDe("preposition")).toBe("PREPOSITION");
+      expect(formatPartOfSpeechDe("іменник")).toBe("ІМЕННИК");
+      expect(formatPartOfSpeechDe(null)).toBeNull();
+      expect(formatPartOfSpeechDe(undefined)).toBeNull();
+      expect(formatPartOfSpeechDe("")).toBeNull();
+      expect(formatPartOfSpeechDe("   ")).toBeNull();
+    });
+
+    it("normalizes CEFR levels and formats BEISPIEL eyebrow labels", () => {
+      expect(normalizeCefrLevel(" a1 ")).toBe("A1");
+      expect(normalizeCefrLevel("b2")).toBe("B2");
+      expect(normalizeCefrLevel("   ")).toBeNull();
+      expect(normalizeCefrLevel(null)).toBeNull();
+
+      expect(formatBeispielLabel("A1")).toBe("BEISPIEL (A1)");
+      expect(formatBeispielLabel(" a2 ")).toBe("BEISPIEL (A2)");
+      expect(formatBeispielLabel("B1")).toBe("BEISPIEL (A2–B1)");
+      expect(formatBeispielLabel("b2")).toBe("BEISPIEL (B1–B2)");
+      expect(formatBeispielLabel("C1")).toBe("BEISPIEL (B2–C1)");
+      expect(formatBeispielLabel("C2")).toBe("BEISPIEL (C1–C2)");
+      expect(formatBeispielLabel(null)).toBe("BEISPIEL");
+      expect(formatBeispielLabel("")).toBe("BEISPIEL");
+      expect(formatBeispielLabel("   ")).toBe("BEISPIEL");
+      expect(formatBeispielLabel("D1")).toBe("BEISPIEL");
+    });
+
+    it("parses **...** bold markdown safely including multiple spans, unclosed markers, and HTML-like strings", () => {
+      expect(parseBoldMarkdown("Der **Zug** fährt ab.")).toEqual([
+        { text: "Der ", bold: false },
+        { text: "Zug", bold: true },
+        { text: " fährt ab.", bold: false },
+      ]);
+
+      expect(
+        parseBoldMarkdown("Ich **stehe** jeden Morgen früh **auf**."),
+      ).toEqual([
+        { text: "Ich ", bold: false },
+        { text: "stehe", bold: true },
+        { text: " jeden Morgen früh ", bold: false },
+        { text: "auf", bold: true },
+        { text: ".", bold: false },
+      ]);
+
+      expect(parseBoldMarkdown("Das ist **unclosed")).toEqual([
+        { text: "Das ist **unclosed", bold: false },
+      ]);
+
+      expect(parseBoldMarkdown("Der **Zug** kommt **bald")).toEqual([
+        { text: "Der ", bold: false },
+        { text: "Zug", bold: true },
+        { text: " kommt **bald", bold: false },
+      ]);
+
+      expect(parseBoldMarkdown("Leer **** hier")).toEqual([
+        { text: "Leer **** hier", bold: false },
+      ]);
+
+      expect(
+        parseBoldMarkdown("<script>x</script> **<img src=x> & y**"),
+      ).toEqual([
+        { text: "<script>x</script> ", bold: false },
+        { text: "<img src=x> & y", bold: true },
+      ]);
+
+      expect(parseBoldMarkdown("")).toEqual([]);
     });
   });
 });
