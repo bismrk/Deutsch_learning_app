@@ -8,6 +8,7 @@ import {
 
 import { apiClient, ApiError } from "../api/client";
 import type {
+  EnrichPartizipResponse,
   GetWordsParams,
   WordImportResponse,
   WordItem,
@@ -68,6 +69,18 @@ export function formatImportSummary(
   return `${prefix}: додано ${result.imported}, дублікатів ${result.duplicates}, пропущено ${result.skipped}.`;
 }
 
+export function formatEnrichPartizipSummary(
+  result: EnrichPartizipResponse,
+): string {
+  if (result.processed === 0 && result.remaining === 0) {
+    return "Усі слова у словнику вже перевірено — дієслів без Partizip II не залишилося.";
+  }
+  if (result.remaining > 0) {
+    return `Перевірено слів: ${result.processed}, оновлено дієслів із Partizip II: ${result.verbs_updated}, залишилося: ${result.remaining}. Натисніть «Заповнити Partizip II» ще раз, щоб продовжити.`;
+  }
+  return `Перевірено слів: ${result.processed}, оновлено дієслів із Partizip II: ${result.verbs_updated}, залишилося: 0. Увесь словник оброблено.`;
+}
+
 export function formatSyncSheetsError(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.status === 400) {
@@ -103,6 +116,7 @@ export interface DictionaryPageProps {
   loadWords?: (params?: GetWordsParams) => Promise<WordListResponse>;
   importWords?: (text: string) => Promise<WordImportResponse>;
   syncSheets?: () => Promise<WordImportResponse>;
+  enrichPartizip?: (limit?: number) => Promise<EnrichPartizipResponse>;
   removeWord?: (wordId: number) => Promise<void>;
 }
 
@@ -110,6 +124,7 @@ export function DictionaryPage({
   loadWords,
   importWords,
   syncSheets,
+  enrichPartizip,
   removeWord,
 }: DictionaryPageProps) {
   const [status, setStatus] = useState<ListLoadStatus>("loading");
@@ -134,6 +149,12 @@ export function DictionaryPage({
     text: string;
   } | null>(null);
 
+  const [isEnriching, setIsEnriching] = useState(false);
+  const [enrichFeedback, setEnrichFeedback] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
+
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [deletingWordId, setDeletingWordId] = useState<number | null>(null);
   const [deleteFeedback, setDeleteFeedback] = useState<{
@@ -146,6 +167,9 @@ export function DictionaryPage({
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isImportingRef = useRef(false);
   const isSyncingRef = useRef(false);
+  const isEnrichingRef = useRef(false);
+  const appliedSearchRef = useRef(appliedSearch);
+  appliedSearchRef.current = appliedSearch;
   const deletingWordIdRef = useRef<number | null>(null);
 
   const fetchWords = useCallback(
@@ -348,6 +372,44 @@ export function DictionaryPage({
     }
   };
 
+  const handleEnrichPartizip = async () => {
+    if (isEnrichingRef.current) {
+      return;
+    }
+
+    isEnrichingRef.current = true;
+    setIsEnriching(true);
+    setEnrichFeedback(null);
+
+    try {
+      const enricher =
+        enrichPartizip ?? ((limit?: number) => apiClient.enrichPartizip(limit));
+      const result = await enricher();
+      if (!isMountedRef.current) {
+        return;
+      }
+      setEnrichFeedback({
+        kind: "success",
+        text: formatEnrichPartizipSummary(result),
+      });
+      await fetchWords(appliedSearchRef.current);
+    } catch (error: unknown) {
+      if (!isMountedRef.current) {
+        return;
+      }
+      const message =
+        error instanceof ApiError
+          ? error.detail ?? error.message
+          : "Не вдалося заповнити Partizip II. Спробуйте ще раз.";
+      setEnrichFeedback({ kind: "error", text: message });
+    } finally {
+      isEnrichingRef.current = false;
+      if (isMountedRef.current) {
+        setIsEnriching(false);
+      }
+    }
+  };
+
   const handleConfirmDelete = async (word: WordItem) => {
     if (deletingWordIdRef.current !== null) {
       return;
@@ -498,6 +560,28 @@ export function DictionaryPage({
           </button>
         </form>
 
+        <div className="dictionary-tools-row">
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={isEnriching}
+            onClick={() => void handleEnrichPartizip()}
+          >
+            {isEnriching ? "Заповнюємо…" : "Заповнити Partizip II"}
+          </button>
+        </div>
+
+        {enrichFeedback ? (
+          <p
+            className={`feedback-banner${
+              enrichFeedback.kind === "error" ? " feedback-banner--error" : ""
+            }`}
+            role={enrichFeedback.kind === "error" ? "alert" : "status"}
+          >
+            {enrichFeedback.text}
+          </p>
+        ) : null}
+
         {deleteFeedback ? (
           <p
             className={`feedback-banner${
@@ -567,12 +651,18 @@ export function DictionaryPage({
                 const badge = getFsrsBadge(word);
                 const isConfirming = confirmDeleteId === word.id;
                 const isDeleting = deletingWordId === word.id;
+                const trimmedPartizip = word.partizip_ii?.trim() ?? "";
 
                 return (
                   <li key={word.id} className="word-item">
                     <div className="word-item-main">
                       <div className="word-item-text">
                         <span className="word-de">{word.word_de}</span>
+                        {trimmedPartizip.length > 0 ? (
+                          <span className="word-partizip">
+                            {trimmedPartizip}
+                          </span>
+                        ) : null}
                         <span className="word-ua">{word.translation_ua}</span>
                       </div>
 

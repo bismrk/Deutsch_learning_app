@@ -49,6 +49,7 @@ const SAMPLE_WORDS_LIST = {
       word_de: "der Bahnhof",
       translation_ua: "вокзал",
       part_of_speech: "noun",
+      partizip_ii: null,
       source: "text",
       state: 0,
       stability: 0,
@@ -79,6 +80,7 @@ const SAMPLE_NEXT_CARD = {
     word_de: "der Bahnhof",
     translation_ua: "вокзал",
     part_of_speech: "іменник",
+    partizip_ii: null,
     state: 0,
     stability: 0,
     difficulty: 0,
@@ -180,6 +182,9 @@ describe("App", () => {
     expect(cardsTab.getAttribute("aria-current")).toBe("page");
     expect(dictionaryTab.getAttribute("aria-current")).toBeNull();
     expect(settingsTab.getAttribute("aria-current")).toBeNull();
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Тренування слів" }),
+    ).toBeTruthy();
 
     await waitFor(() => {
       expect(screen.getByText("вокзал")).toBeTruthy();
@@ -192,6 +197,9 @@ describe("App", () => {
     expect(cardsTab.getAttribute("aria-current")).toBeNull();
     expect(dictionaryTab.getAttribute("aria-current")).toBe("page");
     expect(settingsTab.getAttribute("aria-current")).toBeNull();
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Тренажер німецької" }),
+    ).toBeTruthy();
 
     await waitFor(() => {
       expect(screen.getByText("der Bahnhof")).toBeTruthy();
@@ -203,6 +211,9 @@ describe("App", () => {
     expect(cardsTab.getAttribute("aria-current")).toBeNull();
     expect(dictionaryTab.getAttribute("aria-current")).toBeNull();
     expect(settingsTab.getAttribute("aria-current")).toBe("page");
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Тренажер німецької" }),
+    ).toBeTruthy();
 
     await waitFor(() => {
       expect(
@@ -214,6 +225,9 @@ describe("App", () => {
     // Switch back to Статистика
     fireEvent.click(statsTab);
     expect(statsTab.getAttribute("aria-current")).toBe("page");
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Тренажер німецької" }),
+    ).toBeTruthy();
 
     await waitFor(() => {
       expect(screen.getByTestId("radar-canvas")).toBeTruthy();

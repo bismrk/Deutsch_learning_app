@@ -9,6 +9,13 @@ import { StatsPage } from "./pages/StatsPage";
 import { getTelegramInitData } from "./telegram";
 import { ThemeProvider, useTheme } from "./theme/ThemeProvider";
 
+const TAB_TITLES: Record<AppTab, string> = {
+  stats: "Тренажер німецької",
+  cards: "Тренування слів",
+  dictionary: "Тренажер німецької",
+  settings: "Тренажер німецької",
+};
+
 const TAB_SUBTITLES: Record<AppTab, string> = {
   stats: "Прогрес за шкалою B1 та рекомендації для повторення",
   cards: "Повторення слів і правопису за інтервалами FSRS",
@@ -52,7 +59,7 @@ function AppShell() {
     <div className="app-layout">
       <main className="app-shell">
         <header className="app-header">
-          <h1 className="app-title">Тренажер німецької</h1>
+          <h1 className="app-title">{TAB_TITLES[activeTab]}</h1>
           <p className="app-subtitle">{TAB_SUBTITLES[activeTab]}</p>
         </header>
 

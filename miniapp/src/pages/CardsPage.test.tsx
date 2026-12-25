@@ -6,7 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "../api/client";
 import type {
@@ -16,7 +16,7 @@ import type {
   GetNextCardParams,
   NextCardResponse,
 } from "../api/types";
-import { CardsPage } from "./CardsPage";
+import { CardsPage, PARTIZIP_MODE_STORAGE_KEY } from "./CardsPage";
 
 function makeCard(overrides: Partial<CardItem> = {}): CardItem {
   return {
@@ -24,6 +24,7 @@ function makeCard(overrides: Partial<CardItem> = {}): CardItem {
     word_de: "die Übung",
     translation_ua: "вправа",
     part_of_speech: "іменник",
+    partizip_ii: null,
     state: 0,
     stability: 0,
     difficulty: 0,
@@ -73,9 +74,14 @@ function makeReviewResponse(
 }
 
 describe("CardsPage", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    window.localStorage.clear();
   });
 
   it("shows loading state and safely ignores responses resolving after unmount", async () => {
@@ -504,5 +510,281 @@ describe("CardsPage", () => {
       expect(screen.getByText("вправа")).toBeTruthy();
     });
     expect(loadNextCard).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders Partizip II switch on both active card and all-caught-up screen and persists state in localStorage", async () => {
+    const loadNextCard = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeNextResponse({
+          card: null,
+          due_count: 0,
+          new_count: 0,
+          total_words: 3,
+          is_practice_ahead: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeNextResponse({
+          card: makeCard({
+            word_id: 301,
+            word_de: "geben",
+            translation_ua: "давати",
+            part_of_speech: "verb",
+            partizip_ii: "hat gegeben",
+          }),
+          due_count: 1,
+          new_count: 0,
+          total_words: 3,
+          is_practice_ahead: true,
+        }),
+      );
+
+    const { unmount } = render(<CardsPage loadNextCard={loadNextCard} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Усе на сьогодні повторено!")).toBeTruthy();
+    });
+
+    const doneSwitch = screen.getByRole("switch", { name: "Partizip II" });
+    expect(doneSwitch.getAttribute("aria-checked")).toBe("false");
+
+    // Toggle ON from all-caught-up screen
+    fireEvent.click(doneSwitch);
+    expect(doneSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(window.localStorage.getItem(PARTIZIP_MODE_STORAGE_KEY)).toBe("true");
+
+    // Enter practice-ahead -> switch stays ON and active verb shows + Partizip II badge
+    fireEvent.click(
+      screen.getByRole("button", { name: "Потренувати наперед" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText("давати")).toBeTruthy();
+    });
+    expect(
+      screen.getByRole("switch", { name: "Partizip II" }).getAttribute("aria-checked"),
+    ).toBe("true");
+    expect(screen.getByText("+ Partizip II")).toBeTruthy();
+    unmount();
+
+    // Remounting restores stored "true" state
+    const reloadMock = vi.fn().mockResolvedValue(
+      makeNextResponse({
+        card: makeCard({
+          word_id: 301,
+          word_de: "geben",
+          translation_ua: "давати",
+          part_of_speech: "verb",
+          partizip_ii: "hat gegeben",
+        }),
+      }),
+    );
+    render(<CardsPage loadNextCard={reloadMock} />);
+    await waitFor(() => {
+      expect(screen.getByText("давати")).toBeTruthy();
+    });
+    expect(
+      screen.getByRole("switch", { name: "Partizip II" }).getAttribute("aria-checked"),
+    ).toBe("true");
+  });
+
+  it("handles corrupt localStorage data and SecurityError safely without crashing", async () => {
+    window.localStorage.setItem(PARTIZIP_MODE_STORAGE_KEY, "{broken-json");
+    const loadNextCard = vi.fn().mockResolvedValue(makeNextResponse());
+
+    const { unmount } = render(<CardsPage loadNextCard={loadNextCard} />);
+    await waitFor(() => {
+      expect(screen.getByText("вправа")).toBeTruthy();
+    });
+    expect(
+      screen.getByRole("switch", { name: "Partizip II" }).getAttribute("aria-checked"),
+    ).toBe("false");
+    unmount();
+
+    // Simulate SecurityError on both getItem and setItem
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("Blocked", "SecurityError");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Blocked", "SecurityError");
+    });
+
+    render(<CardsPage loadNextCard={loadNextCard} />);
+    await waitFor(() => {
+      expect(screen.getByText("вправа")).toBeTruthy();
+    });
+
+    const sw = screen.getByRole("switch", { name: "Partizip II" });
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(sw);
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("keeps nouns in queue without + Partizip II badge while enabling Partizip II mode for verbs", async () => {
+    window.localStorage.setItem(PARTIZIP_MODE_STORAGE_KEY, "true");
+    const nounCard = makeCard({
+      word_id: 401,
+      word_de: "der Zug",
+      translation_ua: "потяг",
+      part_of_speech: "noun",
+      partizip_ii: null,
+    });
+    const verbCard = makeCard({
+      word_id: 402,
+      word_de: "kommen",
+      translation_ua: "приходити",
+      part_of_speech: "verb",
+      partizip_ii: "ist gekommen",
+    });
+
+    const loadNextCard = vi
+      .fn()
+      .mockResolvedValueOnce(makeNextResponse({ card: nounCard }))
+      .mockResolvedValueOnce(makeNextResponse({ card: verbCard }));
+    const submitReview = vi
+      .fn<(wordId: number, rating: CardRating) => Promise<CardReviewResponse>>()
+      .mockResolvedValue(makeReviewResponse(401, 3));
+
+    render(<CardsPage loadNextCard={loadNextCard} submitReview={submitReview} />);
+
+    // Noun stays in queue (standard GET /cards/next, no filtering)
+    await waitFor(() => {
+      expect(screen.getByText("потяг")).toBeTruthy();
+    });
+    expect(loadNextCard).toHaveBeenCalledWith(undefined);
+    expect(screen.queryByText("+ Partizip II")).toBeNull();
+    const nounInput = screen.getByLabelText(
+      "Введіть слово німецькою",
+    ) as HTMLInputElement;
+    expect(nounInput.placeholder).toBe("Наприклад: der Zug");
+
+    // Check noun normally -> exact
+    fireEvent.change(nounInput, { target: { value: "der Zug" } });
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+    expect(screen.getByText("Точно!")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Добре/ }));
+
+    // Next card is a verb with partizip_ii -> shows + Partizip II badge and verb placeholder
+    await waitFor(() => {
+      expect(screen.getByText("приходити")).toBeTruthy();
+    });
+    expect(screen.getByText("+ Partizip II")).toBeTruthy();
+    const verbInput = screen.getByLabelText(
+      "Введіть слово німецькою",
+    ) as HTMLInputElement;
+    expect(verbInput.placeholder).toBe("Наприклад: geben, hat gegeben");
+
+    // Wrong auxiliary hat instead of ist -> auxiliary_error recommending Hard (2)
+    fireEvent.change(verbInput, { target: { value: "kommen, hat gekommen" } });
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+
+    expect(screen.getByText("Помилка в допоміжному дієслові")).toBeTruthy();
+    expect(screen.getByText(/Правильно — «ist»/)).toBeTruthy();
+    expect(screen.getByText("kommen, ist gekommen")).toBeTruthy();
+    const group = screen.getByRole("group", { name: "Оцінка картки за FSRS" });
+    expect(
+      within(group)
+        .getByRole("button", { name: /Важко/ })
+        .getAttribute("data-recommended"),
+    ).toBe("true");
+  });
+
+  it("handles mid-card Partizip II toggling on both front and back sides predictably", async () => {
+    const verbCard = makeCard({
+      word_id: 501,
+      word_de: "Beginnen",
+      translation_ua: "починати",
+      part_of_speech: "verb",
+      partizip_ii: "hat begonnen",
+    });
+    const loadNextCard = vi
+      .fn()
+      .mockResolvedValue(makeNextResponse({ card: verbCard }));
+
+    render(<CardsPage loadNextCard={loadNextCard} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("починати")).toBeTruthy();
+    });
+
+    const sw = screen.getByRole("switch", { name: "Partizip II" });
+    const input = screen.getByLabelText(
+      "Введіть слово німецькою",
+    ) as HTMLInputElement;
+
+    // Type lowercase infinitive on front side (DB has "Beginnen")
+    fireEvent.change(input, { target: { value: "beginnen" } });
+    expect(screen.queryByText("+ Partizip II")).toBeNull();
+    expect(input.placeholder).toBe("Наприклад: der Zug");
+
+    // Toggle ON on front side -> badge & placeholder update immediately while keeping typed text
+    fireEvent.click(sw);
+    expect(screen.getByText("+ Partizip II")).toBeTruthy();
+    expect(input.placeholder).toBe("Наприклад: geben, hat gegeben");
+    expect(input.value).toBe("beginnen");
+
+    // Toggle OFF and check -> verb lowercase tolerance evaluates "beginnen" vs "Beginnen" as exact
+    fireEvent.click(sw);
+    expect(screen.queryByText("+ Partizip II")).toBeNull();
+    expect(input.value).toBe("beginnen");
+
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+    expect(screen.getByText("Точно!")).toBeTruthy();
+    expect(screen.getByText("Beginnen")).toBeTruthy();
+    const group = screen.getByRole("group", { name: "Оцінка картки за FSRS" });
+    expect(
+      within(group)
+        .getByRole("button", { name: /Добре/ })
+        .getAttribute("data-recommended"),
+    ).toBe("true");
+
+    // Toggle ON while on back side -> immediately recomputes to missing_partizip and full target!
+    fireEvent.click(sw);
+    expect(screen.getByText("Не вказано Partizip II")).toBeTruthy();
+    expect(screen.getByText("Beginnen, hat begonnen")).toBeTruthy();
+    expect(
+      within(group)
+        .getByRole("button", { name: /Важко/ })
+        .getAttribute("data-recommended"),
+    ).toBe("true");
+
+    // Toggle OFF again on back side -> immediately restores exact single-word verdict
+    fireEvent.click(sw);
+    expect(screen.getByText("Точно!")).toBeTruthy();
+    expect(screen.getByText("Beginnen")).toBeTruthy();
+  });
+
+  it("shows full target '<word_de>, <partizip_ii>' on reveal in Partizip II mode", async () => {
+    window.localStorage.setItem(PARTIZIP_MODE_STORAGE_KEY, "true");
+    const verbCard = makeCard({
+      word_id: 502,
+      word_de: "geben",
+      translation_ua: "давати",
+      part_of_speech: "verb",
+      partizip_ii: "hat gegeben",
+    });
+    const loadNextCard = vi
+      .fn()
+      .mockResolvedValue(makeNextResponse({ card: verbCard }));
+
+    render(<CardsPage loadNextCard={loadNextCard} />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Не знаю / Показати" }),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Не знаю / Показати" }),
+    );
+
+    expect(screen.getByText("geben, hat gegeben")).toBeTruthy();
+    const group = screen.getByRole("group", { name: "Оцінка картки за FSRS" });
+    expect(
+      within(group)
+        .getByRole("button", { name: /Знову/ })
+        .getAttribute("data-recommended"),
+    ).toBe("true");
   });
 });

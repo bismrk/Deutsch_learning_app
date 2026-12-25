@@ -59,6 +59,7 @@ export interface WordItem {
   word_de: string;
   translation_ua: string;
   part_of_speech: string | null;
+  partizip_ii: string | null;
   source: WordSource;
   state: number;
   stability: number;
@@ -89,6 +90,12 @@ export interface SheetsSyncRequest {
   sheets_url?: string | null;
 }
 
+export interface EnrichPartizipResponse {
+  processed: number;
+  verbs_updated: number;
+  remaining: number;
+}
+
 export type CardRating = 1 | 2 | 3 | 4;
 
 export interface CardIntervalPreview {
@@ -102,6 +109,7 @@ export interface CardItem {
   word_de: string;
   translation_ua: string;
   part_of_speech: string | null;
+  partizip_ii: string | null;
   state: number;
   stability: number;
   difficulty: number;

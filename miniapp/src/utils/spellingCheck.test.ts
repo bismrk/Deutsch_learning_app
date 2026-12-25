@@ -190,4 +190,329 @@ describe("spellingCheck", () => {
     const joinedUser = result.userSegments.map((s) => s.text).join("");
     expect(joinedUser).toBe("<script>&alert</script>");
   });
+
+  describe("verb infinitive case tolerance and Partizip II mode", () => {
+    it("accepts lowercase verb infinitive when DB stores capitalized word_de (via partOfSpeech or partizipII)", () => {
+      const viaPos = checkGermanSpelling("beginnen", "Beginnen", {
+        partOfSpeech: "  VERB  ",
+        requirePartizipII: false,
+      });
+      expect(viaPos.verdict).toBe("exact");
+      expect(viaPos.recommendedRating).toBe(3);
+      expect(viaPos.userSegments).toEqual([{ text: "beginnen", kind: "equal" }]);
+      assertDiffInvariants(viaPos);
+
+      const viaPartizip = checkGermanSpelling("beginnen", "Beginnen", {
+        partOfSpeech: null,
+        partizipII: "hat begonnen",
+        requirePartizipII: false,
+      });
+      expect(viaPartizip.verdict).toBe("exact");
+      expect(viaPartizip.recommendedRating).toBe(3);
+      assertDiffInvariants(viaPartizip);
+
+      const reflexive = checkGermanSpelling("sich freuen", "Sich freuen", {
+        partOfSpeech: "verb",
+      });
+      expect(reflexive.verdict).toBe("exact");
+      expect(reflexive.recommendedRating).toBe(3);
+      assertDiffInvariants(reflexive);
+
+      const umlautVerb = checkGermanSpelling("öffnen", "Öffnen", {
+        partOfSpeech: "verb",
+      });
+      expect(umlautVerb.verdict).toBe("exact");
+      expect(umlautVerb.recommendedRating).toBe(3);
+      assertDiffInvariants(umlautVerb);
+    });
+
+    it("still flags non-canonical verb casing or umlaut errors cleanly", () => {
+      const umlautOnly = checkGermanSpelling("oeffnen", "Öffnen", {
+        partOfSpeech: "verb",
+      });
+      expect(umlautOnly.verdict).toBe("minor_typo");
+      expect(umlautOnly.recommendedRating).toBe(2);
+      expect(umlautOnly.explanation).toMatch(/умляут/i);
+      expect(umlautOnly.explanation).not.toMatch(/регістр/i);
+      assertDiffInvariants(umlautOnly);
+
+      const unexpectedUpper = checkGermanSpelling("Beginnen", "beginnen", {
+        partOfSpeech: "verb",
+      });
+      expect(unexpectedUpper.verdict).toBe("minor_typo");
+      expect(unexpectedUpper.recommendedRating).toBe(2);
+      expect(unexpectedUpper.explanation).toMatch(/регістр/i);
+      assertDiffInvariants(unexpectedUpper);
+    });
+
+    it("keeps strict capitalization and article rules for nouns and words with articles", () => {
+      const lowerNounWithArticle = checkGermanSpelling("der zug", "der Zug", {
+        partOfSpeech: "noun",
+        partizipII: null,
+        requirePartizipII: true,
+      });
+      expect(lowerNounWithArticle.verdict).toBe("minor_typo");
+      expect(lowerNounWithArticle.recommendedRating).toBe(2);
+      assertDiffInvariants(lowerNounWithArticle);
+
+      const wrongArticle = checkGermanSpelling("die Zug", "der Zug", {
+        partOfSpeech: "noun",
+        partizipII: null,
+        requirePartizipII: true,
+      });
+      expect(wrongArticle.verdict).toBe("article_error");
+      expect(wrongArticle.recommendedRating).toBe(2);
+      assertDiffInvariants(wrongArticle);
+
+      const missingArticle = checkGermanSpelling("Zug", "der Zug", {
+        partOfSpeech: "noun",
+        partizipII: null,
+        requirePartizipII: true,
+      });
+      expect(missingArticle.verdict).toBe("article_error");
+      expect(missingArticle.recommendedRating).toBe(2);
+      assertDiffInvariants(missingArticle);
+
+      const bareNounLower = checkGermanSpelling("haus", "Haus", {
+        partOfSpeech: "noun",
+      });
+      expect(bareNounLower.verdict).toBe("minor_typo");
+      expect(bareNounLower.recommendedRating).toBe(2);
+      assertDiffInvariants(bareNounLower);
+    });
+
+    it("accepts flexible single-field Partizip II formats (with comma, without space, without comma, reflexive)", () => {
+      const cases: Array<{
+        user: string;
+        target: string;
+        partizip: string;
+      }> = [
+        { user: "geben, hat gegeben", target: "geben", partizip: "hat gegeben" },
+        { user: "geben,hat gegeben", target: "geben", partizip: "hat gegeben" },
+        { user: "geben hat gegeben", target: "geben", partizip: "hat gegeben" },
+        {
+          user: "  geben ,   hat   gegeben ",
+          target: "geben",
+          partizip: "hat gegeben",
+        },
+        {
+          user: "beginnen, hat begonnen",
+          target: "Beginnen",
+          partizip: "hat begonnen",
+        },
+        {
+          user: "beginnen hat begonnen",
+          target: "Beginnen",
+          partizip: "hat begonnen",
+        },
+        {
+          user: "Beginnen, hat begonnen",
+          target: "Beginnen",
+          partizip: "hat begonnen",
+        },
+        {
+          user: "sich freuen, hat sich gefreut",
+          target: "sich freuen",
+          partizip: "hat sich gefreut",
+        },
+        {
+          user: "sich freuen,hat sich gefreut",
+          target: "sich freuen",
+          partizip: "hat sich gefreut",
+        },
+        {
+          user: "sich freuen hat sich gefreut",
+          target: "sich freuen",
+          partizip: "hat sich gefreut",
+        },
+      ];
+
+      for (const testCase of cases) {
+        const result = checkGermanSpelling(testCase.user, testCase.target, {
+          partOfSpeech: "verb",
+          partizipII: testCase.partizip,
+          requirePartizipII: true,
+        });
+        expect(result.verdict).toBe("exact");
+        expect(result.recommendedRating).toBe(3);
+        expect(result.normalizedTarget).toBe(
+          `${testCase.target}, ${testCase.partizip}`,
+        );
+        assertDiffInvariants(result);
+      }
+    });
+
+    it("classifies minor orthography issues (umlaut/ß/case) in infinitive or Partizip II as minor_typo", () => {
+      const eszettResult = checkGermanSpelling(
+        "geniessen, hat genossen",
+        "genießen",
+        {
+          partOfSpeech: "verb",
+          partizipII: "hat genossen",
+          requirePartizipII: true,
+        },
+      );
+      expect(eszettResult.verdict).toBe("minor_typo");
+      expect(eszettResult.recommendedRating).toBe(2);
+      expect(eszettResult.explanation).toContain("ß");
+      assertDiffInvariants(eszettResult);
+
+      const umlautPartizip = checkGermanSpelling(
+        "öffnen hat geoeffnet",
+        "öffnen",
+        {
+          partOfSpeech: "verb",
+          partizipII: "hat geöffnet",
+          requirePartizipII: true,
+        },
+      );
+      expect(umlautPartizip.verdict).toBe("minor_typo");
+      expect(umlautPartizip.recommendedRating).toBe(2);
+      expect(umlautPartizip.explanation).toMatch(/умляут/i);
+      assertDiffInvariants(umlautPartizip);
+
+      const casePartizip = checkGermanSpelling(
+        "geben, Hat gegeben",
+        "geben",
+        {
+          partOfSpeech: "verb",
+          partizipII: "hat gegeben",
+          requirePartizipII: true,
+        },
+      );
+      expect(casePartizip.verdict).toBe("minor_typo");
+      expect(casePartizip.recommendedRating).toBe(2);
+      expect(casePartizip.explanation).toMatch(/регістр/i);
+      assertDiffInvariants(casePartizip);
+    });
+
+    it("classifies wrong auxiliary (hat vs ist) as auxiliary_error recommending Hard (2)", () => {
+      const wrongHat = checkGermanSpelling("kommen, hat gekommen", "kommen", {
+        partOfSpeech: "verb",
+        partizipII: "ist gekommen",
+        requirePartizipII: true,
+      });
+      expect(wrongHat.verdict).toBe("auxiliary_error");
+      expect(wrongHat.recommendedRating).toBe(2);
+      expect(wrongHat.explanation).toContain("ist");
+      assertDiffInvariants(wrongHat);
+
+      const wrongIstNoComma = checkGermanSpelling(
+        "sich freuen ist sich gefreut",
+        "sich freuen",
+        {
+          partOfSpeech: "verb",
+          partizipII: "hat sich gefreut",
+          requirePartizipII: true,
+        },
+      );
+      expect(wrongIstNoComma.verdict).toBe("auxiliary_error");
+      expect(wrongIstNoComma.recommendedRating).toBe(2);
+      expect(wrongIstNoComma.explanation).toContain("hat");
+      assertDiffInvariants(wrongIstNoComma);
+
+      const missingAux = checkGermanSpelling("kommen, gekommen", "kommen", {
+        partOfSpeech: "verb",
+        partizipII: "ist gekommen",
+        requirePartizipII: true,
+      });
+      expect(missingAux.verdict).toBe("auxiliary_error");
+      expect(missingAux.recommendedRating).toBe(2);
+      expect(missingAux.explanation).toContain("ist");
+      assertDiffInvariants(missingAux);
+    });
+
+    it("classifies infinitive-only answer in Partizip II mode as missing_partizip recommending Hard (2) with missing diff", () => {
+      const onlyInf = checkGermanSpelling("geben", "geben", {
+        partOfSpeech: "verb",
+        partizipII: "hat gegeben",
+        requirePartizipII: true,
+      });
+      expect(onlyInf.verdict).toBe("missing_partizip");
+      expect(onlyInf.recommendedRating).toBe(2);
+      expect(onlyInf.explanation).toContain("hat gegeben");
+      expect(
+        onlyInf.segments.some(
+          (segment) =>
+            segment.kind === "missing" && segment.text.includes("hat gegeben"),
+        ),
+      ).toBe(true);
+      assertDiffInvariants(onlyInf);
+
+      const lowerDbCap = checkGermanSpelling("beginnen", "Beginnen", {
+        partOfSpeech: "verb",
+        partizipII: "hat begonnen",
+        requirePartizipII: true,
+      });
+      expect(lowerDbCap.verdict).toBe("missing_partizip");
+      expect(lowerDbCap.recommendedRating).toBe(2);
+      assertDiffInvariants(lowerDbCap);
+
+      const trailingComma = checkGermanSpelling("geben,", "geben", {
+        partOfSpeech: "verb",
+        partizipII: "hat gegeben",
+        requirePartizipII: true,
+      });
+      expect(trailingComma.verdict).toBe("missing_partizip");
+      expect(trailingComma.recommendedRating).toBe(2);
+      assertDiffInvariants(trailingComma);
+    });
+
+    it("classifies substantive errors in infinitive or Partizip II as mismatch recommending Again (1)", () => {
+      const wrongParticiple = checkGermanSpelling(
+        "geben, hat gegebt",
+        "geben",
+        {
+          partOfSpeech: "verb",
+          partizipII: "hat gegeben",
+          requirePartizipII: true,
+        },
+      );
+      expect(wrongParticiple.verdict).toBe("mismatch");
+      expect(wrongParticiple.recommendedRating).toBe(1);
+      assertDiffInvariants(wrongParticiple);
+
+      const wrongInfinitive = checkGermanSpelling(
+        "fahren, hat gegeben",
+        "geben",
+        {
+          partOfSpeech: "verb",
+          partizipII: "hat gegeben",
+          requirePartizipII: true,
+        },
+      );
+      expect(wrongInfinitive.verdict).toBe("mismatch");
+      expect(wrongInfinitive.recommendedRating).toBe(1);
+      assertDiffInvariants(wrongInfinitive);
+    });
+
+    it("shows full target '<word_de>, <partizip_ii>' on empty answer (reveal) in Partizip II mode", () => {
+      const result = checkGermanSpelling("", "geben", {
+        partOfSpeech: "verb",
+        partizipII: "hat gegeben",
+        requirePartizipII: true,
+      });
+
+      expect(result.verdict).toBe("mismatch");
+      expect(result.recommendedRating).toBe(1);
+      expect(result.normalizedTarget).toBe("geben, hat gegeben");
+      expect(result.segments).toEqual([
+        { text: "geben, hat gegeben", kind: "missing" },
+      ]);
+      assertDiffInvariants(result);
+    });
+
+    it("falls back to single-word mode when requirePartizipII is true but partizipII is empty or null", () => {
+      const result = checkGermanSpelling("beginnen", "Beginnen", {
+        partOfSpeech: "verb",
+        partizipII: "   ",
+        requirePartizipII: true,
+      });
+
+      expect(result.verdict).toBe("exact");
+      expect(result.recommendedRating).toBe(3);
+      expect(result.normalizedTarget).toBe("Beginnen");
+      assertDiffInvariants(result);
+    });
+  });
 });

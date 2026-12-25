@@ -3,6 +3,7 @@ import type {
   CardRating,
   CardReviewRequest,
   CardReviewResponse,
+  EnrichPartizipResponse,
   GetNextCardParams,
   GetWordsParams,
   NextCardResponse,
@@ -52,6 +53,7 @@ export interface ApiClient {
   getWords: (params?: GetWordsParams) => Promise<WordListResponse>;
   importWordsText: (text: string) => Promise<WordImportResponse>;
   syncSheets: (sheetsUrl?: string) => Promise<WordImportResponse>;
+  enrichPartizip: (limit?: number) => Promise<EnrichPartizipResponse>;
   deleteWord: (wordId: number) => Promise<void>;
   getNextCard: (params?: GetNextCardParams) => Promise<NextCardResponse>;
   reviewCard: (
@@ -219,6 +221,20 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       });
     },
 
+    enrichPartizip: (limit?: number) => {
+      const query = new URLSearchParams();
+      if (limit !== undefined) {
+        query.set("limit", String(limit));
+      }
+      const suffix = query.toString();
+      return request<EnrichPartizipResponse>(
+        suffix ? `/words/enrich-partizip?${suffix}` : "/words/enrich-partizip",
+        {
+          method: "POST",
+        },
+      );
+    },
+
     deleteWord: (wordId: number) =>
       request<void>(`/words/${encodeURIComponent(String(wordId))}`, {
         method: "DELETE",
@@ -260,6 +276,7 @@ export const getRadarStats = () => apiClient.getRadarStats();
 export const getWords = (params?: GetWordsParams) => apiClient.getWords(params);
 export const importWordsText = (text: string) => apiClient.importWordsText(text);
 export const syncSheets = (sheetsUrl?: string) => apiClient.syncSheets(sheetsUrl);
+export const enrichPartizip = (limit?: number) => apiClient.enrichPartizip(limit);
 export const deleteWord = (wordId: number) => apiClient.deleteWord(wordId);
 export const getNextCard = (params?: GetNextCardParams) =>
   apiClient.getNextCard(params);

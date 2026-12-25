@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -25,6 +26,27 @@ type LoadStatus = "loading" | "error" | "ready";
 type CardSide = "front" | "back";
 
 const GERMAN_QUICK_CHARS = ["ä", "ö", "ü", "ß"] as const;
+
+export const PARTIZIP_MODE_STORAGE_KEY = "deutsch_cards_partizip_ii";
+
+function readStoredPartizipMode(): boolean {
+  try {
+    return window.localStorage.getItem(PARTIZIP_MODE_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredPartizipMode(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(
+      PARTIZIP_MODE_STORAGE_KEY,
+      enabled ? "true" : "false",
+    );
+  } catch {
+    // Ignore storage errors (e.g., SecurityError or QuotaExceededError).
+  }
+}
 
 const ANKI_RATINGS: ReadonlyArray<{
   rating: CardRating;
@@ -73,6 +95,29 @@ function DiffSegmentText({
   );
 }
 
+function PartizipSwitch({
+  checked,
+  onToggle,
+}: {
+  checked: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      className="ios-switch-control"
+      onClick={onToggle}
+    >
+      <span className="ios-switch-label">Partizip II</span>
+      <span className="ios-switch-track" aria-hidden="true">
+        <span className="ios-switch-thumb" />
+      </span>
+    </button>
+  );
+}
+
 export function CardsPage({
   onNavigateToDictionary,
   loadNextCard,
@@ -82,13 +127,14 @@ export function CardsPage({
   const [response, setResponse] = useState<NextCardResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [practiceAheadMode, setPracticeAheadMode] = useState(false);
+  const [partizipMode, setPartizipMode] = useState<boolean>(() =>
+    readStoredPartizipMode(),
+  );
 
   const [side, setSide] = useState<CardSide>("front");
   const [answer, setAnswer] = useState("");
+  const [submittedAnswer, setSubmittedAnswer] = useState<string | null>(null);
   const [inputHint, setInputHint] = useState<string | null>(null);
-  const [checkResult, setCheckResult] = useState<SpellingCheckResult | null>(
-    null,
-  );
 
   const [isSubmittingReview, setIsSubmittingReview] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
@@ -125,8 +171,8 @@ export function CardsPage({
         }
         setSide("front");
         setAnswer("");
+        setSubmittedAnswer(null);
         setInputHint(null);
-        setCheckResult(null);
         setReviewError(null);
         setStatus("ready");
       } catch (error: unknown) {
@@ -174,6 +220,27 @@ export function CardsPage({
   }, [answer]);
 
   const card = response?.card ?? null;
+  const trimmedPartizip = card?.partizip_ii?.trim() ?? "";
+  const isPartizipActiveForCard = partizipMode && trimmedPartizip.length > 0;
+
+  const checkResult: SpellingCheckResult | null = useMemo(() => {
+    if (side !== "back" || !card || submittedAnswer === null) {
+      return null;
+    }
+    return checkGermanSpelling(submittedAnswer, card.word_de, {
+      partOfSpeech: card.part_of_speech,
+      partizipII: card.partizip_ii,
+      requirePartizipII: isPartizipActiveForCard,
+    });
+  }, [card, isPartizipActiveForCard, side, submittedAnswer]);
+
+  const handleTogglePartizipMode = useCallback(() => {
+    setPartizipMode((prev) => {
+      const next = !prev;
+      writeStoredPartizipMode(next);
+      return next;
+    });
+  }, []);
 
   const handleInsertChar = (char: string) => {
     const input = inputRef.current;
@@ -197,7 +264,7 @@ export function CardsPage({
     }
     setInputHint(null);
     setReviewError(null);
-    setCheckResult(checkGermanSpelling(answer, card.word_de));
+    setSubmittedAnswer(answer);
     setSide("back");
   };
 
@@ -207,7 +274,7 @@ export function CardsPage({
     }
     setInputHint(null);
     setReviewError(null);
-    setCheckResult(checkGermanSpelling("", card.word_de));
+    setSubmittedAnswer("");
     setSide("back");
   };
 
@@ -333,9 +400,13 @@ export function CardsPage({
     return (
       <div className="cards-page">
         <section className="surface-card" aria-labelledby="cards-done-title">
-          <div className="cards-queue-bar">
+          <div className="cards-queue-bar" aria-label="Стан черги карток">
             <span className="count-pill">Дозріло: {response.due_count}</span>
             <span className="count-pill">Нових: {response.new_count}</span>
+            <PartizipSwitch
+              checked={partizipMode}
+              onToggle={handleTogglePartizipMode}
+            />
           </div>
 
           <div className="empty-state">
@@ -361,6 +432,9 @@ export function CardsPage({
 
   const hasPartOfSpeech =
     card.part_of_speech !== null && card.part_of_speech.trim().length > 0;
+  const expectedAnswerDisplay = isPartizipActiveForCard
+    ? `${card.word_de}, ${trimmedPartizip}`
+    : card.word_de;
 
   return (
     <div className="cards-page">
@@ -372,14 +446,29 @@ export function CardsPage({
             Повторення наперед
           </span>
         ) : null}
+        <PartizipSwitch
+          checked={partizipMode}
+          onToggle={handleTogglePartizipMode}
+        />
       </div>
 
       <section className="surface-card flashcard" aria-label="Картка слова">
         <div className="flashcard-prompt">
           <span className="flashcard-eyebrow">Переклад українською</span>
           <h2 className="flashcard-translation">{card.translation_ua}</h2>
-          {hasPartOfSpeech ? (
-            <span className="flashcard-pos-badge">{card.part_of_speech}</span>
+          {hasPartOfSpeech || isPartizipActiveForCard ? (
+            <div className="flashcard-badges">
+              {hasPartOfSpeech ? (
+                <span className="flashcard-pos-badge">
+                  {card.part_of_speech}
+                </span>
+              ) : null}
+              {isPartizipActiveForCard ? (
+                <span className="flashcard-pos-badge flashcard-partizip-badge">
+                  + Partizip II
+                </span>
+              ) : null}
+            </div>
           ) : null}
         </div>
 
@@ -405,7 +494,11 @@ export function CardsPage({
                     setInputHint(null);
                   }
                 }}
-                placeholder="Наприклад: der Zug"
+                placeholder={
+                  isPartizipActiveForCard
+                    ? "Наприклад: geben, hat gegeben"
+                    : "Наприклад: der Zug"
+                }
                 autoCapitalize="off"
                 autoCorrect="off"
                 autoComplete="off"
@@ -468,7 +561,7 @@ export function CardsPage({
 
             <div className="flashcard-answer-box">
               <span className="flashcard-eyebrow">Правильний варіант</span>
-              <p className="flashcard-answer-word">{card.word_de}</p>
+              <p className="flashcard-answer-word">{expectedAnswerDisplay}</p>
 
               {checkResult && checkResult.normalizedAnswer.length > 0 ? (
                 <div className="diff-comparison">

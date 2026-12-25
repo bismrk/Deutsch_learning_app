@@ -8,9 +8,15 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { WordItem, WordListResponse } from "../api/types";
+import { ApiError } from "../api/client";
+import type {
+  EnrichPartizipResponse,
+  WordItem,
+  WordListResponse,
+} from "../api/types";
 import {
   DictionaryPage,
+  formatEnrichPartizipSummary,
   formatWordsCount,
   getFsrsBadge,
 } from "./DictionaryPage";
@@ -32,6 +38,7 @@ const SAMPLE_WORDS: WordItem[] = [
     word_de: "der Zug",
     translation_ua: "потяг",
     part_of_speech: "noun",
+    partizip_ii: null,
     source: "text",
     state: 0,
     stability: 0,
@@ -45,6 +52,7 @@ const SAMPLE_WORDS: WordItem[] = [
     word_de: "die Verspätung",
     translation_ua: "затримка",
     part_of_speech: "noun",
+    partizip_ii: null,
     source: "sheets",
     state: 2,
     stability: 5.5,
@@ -58,6 +66,7 @@ const SAMPLE_WORDS: WordItem[] = [
     word_de: "das Treffen",
     translation_ua: "зустріч",
     part_of_speech: "noun",
+    partizip_ii: null,
     source: "text",
     state: 2,
     stability: 30,
@@ -71,6 +80,7 @@ const SAMPLE_WORDS: WordItem[] = [
     word_de: "sich beeilen",
     translation_ua: "поспішати",
     part_of_speech: "verb",
+    partizip_ii: "hat sich beeilt",
     source: "text",
     state: 1,
     stability: 1.2,
@@ -158,6 +168,12 @@ describe("DictionaryPage", () => {
     expect(within(items[1]!).getByText("Дозріло")).toBeTruthy();
     expect(within(items[2]!).getByText("Закріплене")).toBeTruthy();
     expect(within(items[3]!).getByText("Вивчається")).toBeTruthy();
+
+    // Partizip II shown for verbs that have it, and omitted for null entries
+    expect(items[0]!.querySelector(".word-partizip")).toBeNull();
+    expect(items[1]!.querySelector(".word-partizip")).toBeNull();
+    expect(items[2]!.querySelector(".word-partizip")).toBeNull();
+    expect(within(items[3]!).getByText("hat sich beeilt")).toBeTruthy();
   });
 
   it("renders API error state with retry button and recovers on retry", async () => {
@@ -496,5 +512,218 @@ describe("DictionaryPage", () => {
     expect(
       screen.getByText("Слово «die Verspätung» видалено зі словника."),
     ).toBeTruthy();
+  });
+
+  it("formats Ukrainian Partizip II enrichment summaries for remaining > 0, remaining === 0, and nothing left", () => {
+    expect(
+      formatEnrichPartizipSummary({
+        processed: 0,
+        verbs_updated: 0,
+        remaining: 0,
+      }),
+    ).toMatch(/вже перевірено/i);
+
+    const withRemaining = formatEnrichPartizipSummary({
+      processed: 30,
+      verbs_updated: 14,
+      remaining: 25,
+    });
+    expect(withRemaining).toContain("30");
+    expect(withRemaining).toContain("14");
+    expect(withRemaining).toContain("25");
+    expect(withRemaining).toMatch(/ще раз/i);
+
+    const finished = formatEnrichPartizipSummary({
+      processed: 25,
+      verbs_updated: 9,
+      remaining: 0,
+    });
+    expect(finished).toContain("25");
+    expect(finished).toContain("9");
+    expect(finished).toContain("0");
+  });
+
+  it("runs Partizip II enrichment with double-click guard, reloads preserving appliedSearch, and shows remaining > 0 and 0 states", async () => {
+    let resolveFirstEnrich!: (value: EnrichPartizipResponse) => void;
+    const enrichPartizip = vi
+      .fn<(limit?: number) => Promise<EnrichPartizipResponse>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<EnrichPartizipResponse>((resolve) => {
+            resolveFirstEnrich = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({ processed: 5, verbs_updated: 2, remaining: 0 })
+      .mockResolvedValueOnce({ processed: 0, verbs_updated: 0, remaining: 0 });
+
+    const loadWords = vi
+      .fn()
+      .mockResolvedValue(SAMPLE_LIST);
+
+    render(
+      <DictionaryPage
+        loadWords={loadWords}
+        enrichPartizip={enrichPartizip}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("der Zug")).toBeTruthy();
+    });
+
+    // Apply search filter before enriching
+    const searchInput = screen.getByLabelText("Пошук у словнику");
+    fireEvent.change(searchInput, { target: { value: "beeilen" } });
+    fireEvent.submit(searchInput.closest("form")!);
+
+    await waitFor(() => {
+      expect(loadWords).toHaveBeenCalledWith({ search: "beeilen" });
+    });
+
+    const enrichBtn = screen.getByRole("button", {
+      name: "Заповнити Partizip II",
+    }) as HTMLButtonElement;
+
+    // Rapid double click while request is in flight -> only 1 call
+    fireEvent.click(enrichBtn);
+    fireEvent.click(enrichBtn);
+    expect(enrichPartizip).toHaveBeenCalledTimes(1);
+    expect(enrichBtn.disabled).toBe(true);
+    expect(enrichBtn.textContent).toBe("Заповнюємо…");
+
+    // Resolve with remaining > 0
+    resolveFirstEnrich({ processed: 30, verbs_updated: 12, remaining: 5 });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Перевірено слів: 30.*оновлено дієслів із Partizip II: 12.*залишилося: 5.*ще раз/i),
+      ).toBeTruthy();
+    });
+    // Reloaded word list preserving active appliedSearch
+    expect(loadWords).toHaveBeenLastCalledWith({ search: "beeilen" });
+    expect(enrichBtn.disabled).toBe(false);
+
+    // Second run -> remaining === 0 (processed > 0)
+    fireEvent.click(enrichBtn);
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Перевірено слів: 5.*оновлено дієслів із Partizip II: 2.*залишилося: 0/i),
+      ).toBeTruthy();
+    });
+
+    // Third run -> processed === 0 && remaining === 0
+    fireEvent.click(enrichBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/вже перевірено/i)).toBeTruthy();
+    });
+  });
+
+  it("shows Ukrainian error alert on enrich 401/429/502/503/network failures without clearing word list and stays safe on unmount", async () => {
+    const loadWords = vi.fn().mockResolvedValue(SAMPLE_LIST);
+    let rejectPending!: (reason?: unknown) => void;
+    const enrichPartizip = vi
+      .fn<(limit?: number) => Promise<EnrichPartizipResponse>>()
+      .mockRejectedValueOnce(
+        new ApiError(
+          "Помилка авторизації Telegram. Відкрийте застосунок повторно з бота.",
+          { status: 401, code: "unauthorized" },
+        ),
+      )
+      .mockRejectedValueOnce(
+        new ApiError("Перевищено ліміт запитів.", {
+          status: 429,
+          code: "rate_limit",
+          detail: "Денний ліміт AI-запитів вичерпано. Спробуйте завтра.",
+        }),
+      )
+      .mockRejectedValueOnce(
+        new ApiError("Помилка сервера.", {
+          status: 502,
+          code: "server",
+          detail: "AI-сервіс повернув некоректну відповідь. Спробуйте ще раз.",
+        }),
+      )
+      .mockRejectedValueOnce(
+        new ApiError("Помилка сервера.", {
+          status: 503,
+          code: "server",
+          detail: "AI-сервіс тимчасово недоступний. Спробуйте пізніше.",
+        }),
+      )
+      .mockRejectedValueOnce(
+        new ApiError(
+          "Немає з'єднання із сервером. Перевірте інтернет і спробуйте ще раз.",
+          { status: 0, code: "network" },
+        ),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<EnrichPartizipResponse>((_resolve, reject) => {
+            rejectPending = reject;
+          }),
+      );
+
+    const { unmount } = render(
+      <DictionaryPage
+        loadWords={loadWords}
+        enrichPartizip={enrichPartizip}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("der Zug")).toBeTruthy();
+    });
+
+    const enrichBtn = screen.getByRole("button", {
+      name: "Заповнити Partizip II",
+    });
+
+    // 401 error
+    fireEvent.click(enrichBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/авторизації/i);
+    });
+    expect(screen.getByText("der Zug")).toBeTruthy();
+
+    // 429 error
+    fireEvent.click(enrichBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Денний ліміт AI-запитів вичерпано.",
+      );
+    });
+    expect(screen.getByText("der Zug")).toBeTruthy();
+    expect(screen.getByText("sich beeilen")).toBeTruthy();
+
+    // 502 error
+    fireEvent.click(enrichBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "AI-сервіс повернув некоректну відповідь.",
+      );
+    });
+    expect(screen.getByText("der Zug")).toBeTruthy();
+
+    // 503 error
+    fireEvent.click(enrichBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain(
+        "AI-сервіс тимчасово недоступний.",
+      );
+    });
+    expect(screen.getByText("der Zug")).toBeTruthy();
+
+    // Network error
+    fireEvent.click(enrichBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/Немає з'єднання/i);
+    });
+    expect(screen.getByText("der Zug")).toBeTruthy();
+
+    // Unmount while pending -> must not throw
+    fireEvent.click(enrichBtn);
+    unmount();
+    rejectPending(new Error("aborted"));
+    await Promise.resolve();
   });
 });

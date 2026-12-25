@@ -160,6 +160,7 @@ describe("api/client", () => {
         word_de: "der Zug",
         translation_ua: "потяг",
         part_of_speech: "іменник",
+        partizip_ii: null,
         state: 0,
         stability: 0,
         difficulty: 0,
@@ -314,5 +315,95 @@ describe("api/client", () => {
       expect(apiError.message).toMatch(/з'єднання/i);
       return true;
     });
+  });
+
+  it("calls POST /api/words/enrich-partizip with optional limit, Authorization header, and no body", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        makeJsonResponse({ processed: 30, verbs_updated: 12, remaining: 45 }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({ processed: 45, verbs_updated: 18, remaining: 0 }),
+      );
+
+    const client = createApiClient({
+      getInitData: () => "enrich_init_data",
+      fetchImpl: fetchMock,
+    });
+
+    const first = await client.enrichPartizip();
+    const second = await client.enrichPartizip(100);
+
+    expect(first).toEqual({ processed: 30, verbs_updated: 12, remaining: 45 });
+    expect(second).toEqual({ processed: 45, verbs_updated: 18, remaining: 0 });
+
+    const [firstUrl, firstInit] = fetchMock.mock.calls[0]!;
+    expect(firstUrl).toBe("/api/words/enrich-partizip");
+    expect(firstInit?.method).toBe("POST");
+    expect(firstInit?.body).toBeUndefined();
+    const firstHeaders = new Headers(firstInit?.headers);
+    expect(firstHeaders.get("Authorization")).toBe("tma enrich_init_data");
+    expect(firstHeaders.has("Content-Type")).toBe(false);
+
+    const [secondUrl, secondInit] = fetchMock.mock.calls[1]!;
+    expect(secondUrl).toBe("/api/words/enrich-partizip?limit=100");
+    expect(secondInit?.method).toBe("POST");
+    expect(secondInit?.body).toBeUndefined();
+    expect(new Headers(secondInit?.headers).get("Authorization")).toBe(
+      "tma enrich_init_data",
+    );
+  });
+
+  it("maps 401, 429, 502, 503, and network errors from enrichPartizip to typed ApiError", async () => {
+    const httpCases: Array<{
+      status: number;
+      detail: string;
+      code: ApiError["code"];
+    }> = [
+      { status: 401, detail: "Invalid initData", code: "unauthorized" },
+      { status: 429, detail: "Денний ліміт AI-запитів вичерпано.", code: "rate_limit" },
+      { status: 502, detail: "AI-сервіс повернув некоректну відповідь.", code: "server" },
+      { status: 503, detail: "AI-сервіс тимчасово недоступний.", code: "server" },
+    ];
+
+    for (const testCase of httpCases) {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          makeJsonResponse({ detail: testCase.detail }, testCase.status),
+        );
+      const client = createApiClient({
+        getInitData: () => "tok",
+        fetchImpl: fetchMock,
+      });
+
+      await expect(client.enrichPartizip()).rejects.toSatisfy((error: unknown) => {
+        expect(error).toBeInstanceOf(ApiError);
+        const apiError = error as ApiError;
+        expect(apiError.status).toBe(testCase.status);
+        expect(apiError.code).toBe(testCase.code);
+        expect(apiError.detail).toBe(testCase.detail);
+        return true;
+      });
+    }
+
+    const networkFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new TypeError("Offline"));
+    const networkClient = createApiClient({
+      getInitData: () => "tok",
+      fetchImpl: networkFetch,
+    });
+
+    await expect(networkClient.enrichPartizip()).rejects.toSatisfy(
+      (error: unknown) => {
+        expect(error).toBeInstanceOf(ApiError);
+        const apiError = error as ApiError;
+        expect(apiError.status).toBe(0);
+        expect(apiError.code).toBe("network");
+        return true;
+      },
+    );
   });
 });
