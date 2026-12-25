@@ -98,6 +98,21 @@ export interface EnrichPartizipResponse {
 
 export type CardRating = 1 | 2 | 3 | 4;
 
+export type CardCategory = "noun" | "verb" | "adjective" | "other";
+
+export interface CardCategorySummary {
+  category: CardCategory;
+  label_ua: string;
+  total_words: number;
+  due_count: number;
+  new_count: number;
+}
+
+export interface CardCategoriesResponse {
+  categories: CardCategorySummary[];
+  total_words: number;
+}
+
 export interface CardIntervalPreview {
   rating: CardRating;
   interval_seconds: number;
@@ -129,6 +144,7 @@ export interface NextCardResponse {
 }
 
 export interface GetNextCardParams {
+  category?: CardCategory;
   practiceAhead?: boolean;
   excludeWordId?: number;
 }

@@ -1,5 +1,6 @@
 import { getTelegramInitData } from "../telegram";
 import type {
+  CardCategoriesResponse,
   CardRating,
   CardReviewRequest,
   CardReviewResponse,
@@ -55,6 +56,7 @@ export interface ApiClient {
   syncSheets: (sheetsUrl?: string) => Promise<WordImportResponse>;
   enrichPartizip: (limit?: number) => Promise<EnrichPartizipResponse>;
   deleteWord: (wordId: number) => Promise<void>;
+  getCardCategories: () => Promise<CardCategoriesResponse>;
   getNextCard: (params?: GetNextCardParams) => Promise<NextCardResponse>;
   reviewCard: (
     wordId: number,
@@ -240,8 +242,14 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         method: "DELETE",
       }),
 
+    getCardCategories: () =>
+      request<CardCategoriesResponse>("/cards/categories"),
+
     getNextCard: (params?: GetNextCardParams) => {
       const query = new URLSearchParams();
+      if (params?.category !== undefined) {
+        query.set("category", params.category);
+      }
       if (params?.practiceAhead === true) {
         query.set("practice_ahead", "true");
       }
@@ -278,6 +286,7 @@ export const importWordsText = (text: string) => apiClient.importWordsText(text)
 export const syncSheets = (sheetsUrl?: string) => apiClient.syncSheets(sheetsUrl);
 export const enrichPartizip = (limit?: number) => apiClient.enrichPartizip(limit);
 export const deleteWord = (wordId: number) => apiClient.deleteWord(wordId);
+export const getCardCategories = () => apiClient.getCardCategories();
 export const getNextCard = (params?: GetNextCardParams) =>
   apiClient.getNextCard(params);
 export const reviewCard = (wordId: number, rating: CardRating) =>

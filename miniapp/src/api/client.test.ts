@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, createApiClient } from "./client";
+import { ApiError, createApiClient, getCardCategories } from "./client";
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -196,6 +196,8 @@ describe("api/client", () => {
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(makeJsonResponse(sampleNext))
+      .mockResolvedValueOnce(makeJsonResponse(sampleNext))
+      .mockResolvedValueOnce(makeJsonResponse({ ...sampleNext, is_practice_ahead: true }))
       .mockResolvedValueOnce(makeJsonResponse({ ...sampleNext, is_practice_ahead: true }))
       .mockResolvedValueOnce(makeJsonResponse({ ...sampleNext, is_practice_ahead: true }))
       .mockResolvedValueOnce(makeJsonResponse(sampleReview));
@@ -206,8 +208,14 @@ describe("api/client", () => {
     });
 
     await client.getNextCard();
+    await client.getNextCard({ category: "verb" });
     await client.getNextCard({ practiceAhead: true });
     await client.getNextCard({ practiceAhead: true, excludeWordId: 77 });
+    await client.getNextCard({
+      category: "noun",
+      practiceAhead: true,
+      excludeWordId: 77,
+    });
     const review = await client.reviewCard(77, 3);
 
     expect(review.next_interval_label_ua).toBe("10 хв");
@@ -218,21 +226,157 @@ describe("api/client", () => {
       new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get("Authorization"),
     ).toBe("tma card_init_data");
 
-    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/cards/next?category=verb");
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(
       "/api/cards/next?practice_ahead=true",
     );
-    expect(fetchMock.mock.calls[2]?.[0]).toBe(
+    expect(fetchMock.mock.calls[3]?.[0]).toBe(
       "/api/cards/next?practice_ahead=true&exclude_word_id=77",
     );
+    expect(fetchMock.mock.calls[4]?.[0]).toBe(
+      "/api/cards/next?category=noun&practice_ahead=true&exclude_word_id=77",
+    );
 
-    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/cards/77/review");
-    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe("POST");
-    expect(fetchMock.mock.calls[3]?.[1]?.body).toBe(
+    expect(fetchMock.mock.calls[5]?.[0]).toBe("/api/cards/77/review");
+    expect(fetchMock.mock.calls[5]?.[1]?.method).toBe("POST");
+    expect(fetchMock.mock.calls[5]?.[1]?.body).toBe(
       JSON.stringify({ rating: 3 }),
     );
     expect(
-      new Headers(fetchMock.mock.calls[3]?.[1]?.headers).get("Authorization"),
+      new Headers(fetchMock.mock.calls[5]?.[1]?.headers).get("Authorization"),
     ).toBe("tma card_init_data");
+  });
+
+  it("fetches GET /api/cards/categories with optional Authorization header and named export", async () => {
+    const sampleCategories = {
+      categories: [
+        {
+          category: "noun" as const,
+          label_ua: "Іменники",
+          total_words: 10,
+          due_count: 3,
+          new_count: 2,
+        },
+        {
+          category: "verb" as const,
+          label_ua: "Дієслова",
+          total_words: 5,
+          due_count: 1,
+          new_count: 4,
+        },
+        {
+          category: "adjective" as const,
+          label_ua: "Прикметники",
+          total_words: 0,
+          due_count: 0,
+          new_count: 0,
+        },
+        {
+          category: "other" as const,
+          label_ua: "Інше",
+          total_words: 2,
+          due_count: 0,
+          new_count: 1,
+        },
+      ],
+      total_words: 17,
+    };
+
+    const fetchWithAuth = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeJsonResponse(sampleCategories));
+    const authClient = createApiClient({
+      getInitData: () => "cat_init_data",
+      fetchImpl: fetchWithAuth,
+    });
+
+    const result = await authClient.getCardCategories();
+    expect(result).toEqual(sampleCategories);
+    expect(fetchWithAuth.mock.calls[0]?.[0]).toBe("/api/cards/categories");
+    expect(fetchWithAuth.mock.calls[0]?.[1]?.method).toBe("GET");
+    expect(
+      new Headers(fetchWithAuth.mock.calls[0]?.[1]?.headers).get("Authorization"),
+    ).toBe("tma cat_init_data");
+
+    const fetchWithoutAuth = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeJsonResponse(sampleCategories));
+    const anonClient = createApiClient({
+      getInitData: () => "   ",
+      fetchImpl: fetchWithoutAuth,
+    });
+
+    await anonClient.getCardCategories();
+    expect(
+      new Headers(fetchWithoutAuth.mock.calls[0]?.[1]?.headers).has(
+        "Authorization",
+      ),
+    ).toBe(false);
+
+    // Named export delegates to default apiClient
+    const globalFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeJsonResponse(sampleCategories));
+    vi.stubGlobal("fetch", globalFetch);
+    const viaExport = await getCardCategories();
+    expect(viaExport).toEqual(sampleCategories);
+    expect(globalFetch.mock.calls[0]?.[0]).toBe("/api/cards/categories");
+    vi.unstubAllGlobals();
+  });
+
+  it("maps 401, 422, 429, 5xx, and network errors from getCardCategories to typed ApiError", async () => {
+    const httpCases: Array<{
+      status: number;
+      detail: string;
+      code: ApiError["code"];
+    }> = [
+      { status: 401, detail: "Invalid initData", code: "unauthorized" },
+      { status: 422, detail: "Некоректний запит", code: "validation" },
+      { status: 429, detail: "Rate limit", code: "rate_limit" },
+      { status: 500, detail: "Internal error", code: "server" },
+      { status: 503, detail: "Unavailable", code: "server" },
+    ];
+
+    for (const testCase of httpCases) {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          makeJsonResponse({ detail: testCase.detail }, testCase.status),
+        );
+      const client = createApiClient({
+        getInitData: () => "tok",
+        fetchImpl: fetchMock,
+      });
+
+      await expect(client.getCardCategories()).rejects.toSatisfy(
+        (error: unknown) => {
+          expect(error).toBeInstanceOf(ApiError);
+          const apiError = error as ApiError;
+          expect(apiError.status).toBe(testCase.status);
+          expect(apiError.code).toBe(testCase.code);
+          expect(apiError.detail).toBe(testCase.detail);
+          return true;
+        },
+      );
+    }
+
+    const networkFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new TypeError("Offline"));
+    const networkClient = createApiClient({
+      getInitData: () => "tok",
+      fetchImpl: networkFetch,
+    });
+
+    await expect(networkClient.getCardCategories()).rejects.toSatisfy(
+      (error: unknown) => {
+        expect(error).toBeInstanceOf(ApiError);
+        const apiError = error as ApiError;
+        expect(apiError.status).toBe(0);
+        expect(apiError.code).toBe("network");
+        return true;
+      },
+    );
   });
 
   it("throws typed ApiError with Ukrainian messages for 401, 422, 429, 500, and network failures", async () => {

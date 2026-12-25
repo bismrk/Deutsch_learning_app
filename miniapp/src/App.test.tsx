@@ -74,6 +74,74 @@ const SAMPLE_PROFILE = {
   created_at: "2026-11-24T10:00:00Z",
 };
 
+const SAMPLE_CARD_CATEGORIES = {
+  categories: [
+    {
+      category: "noun",
+      label_ua: "Іменники",
+      total_words: 1,
+      due_count: 1,
+      new_count: 1,
+    },
+    {
+      category: "verb",
+      label_ua: "Дієслова",
+      total_words: 0,
+      due_count: 0,
+      new_count: 0,
+    },
+    {
+      category: "adjective",
+      label_ua: "Прикметники",
+      total_words: 0,
+      due_count: 0,
+      new_count: 0,
+    },
+    {
+      category: "other",
+      label_ua: "Інше",
+      total_words: 0,
+      due_count: 0,
+      new_count: 0,
+    },
+  ],
+  total_words: 1,
+};
+
+const EMPTY_CARD_CATEGORIES = {
+  categories: [
+    {
+      category: "noun",
+      label_ua: "Іменники",
+      total_words: 0,
+      due_count: 0,
+      new_count: 0,
+    },
+    {
+      category: "verb",
+      label_ua: "Дієслова",
+      total_words: 0,
+      due_count: 0,
+      new_count: 0,
+    },
+    {
+      category: "adjective",
+      label_ua: "Прикметники",
+      total_words: 0,
+      due_count: 0,
+      new_count: 0,
+    },
+    {
+      category: "other",
+      label_ua: "Інше",
+      total_words: 0,
+      due_count: 0,
+      new_count: 0,
+    },
+  ],
+  total_words: 0,
+};
+
 const SAMPLE_NEXT_CARD = {
   card: {
     word_id: 10,
@@ -131,7 +199,10 @@ describe("App", () => {
       if (url === "/api/stats/radar") {
         return makeJsonResponse(SAMPLE_RADAR_STATS);
       }
-      if (url === "/api/cards/next") {
+      if (url === "/api/cards/categories") {
+        return makeJsonResponse(SAMPLE_CARD_CATEGORIES);
+      }
+      if (url === "/api/cards/next?category=noun") {
         return makeJsonResponse(SAMPLE_NEXT_CARD);
       }
       if (url === "/api/words") {
@@ -187,9 +258,16 @@ describe("App", () => {
     ).toBeTruthy();
 
     await waitFor(() => {
-      expect(screen.getByText("вокзал")).toBeTruthy();
+      expect(screen.getByText("Оберіть частину мови")).toBeTruthy();
     });
     expect(screen.queryByTestId("radar-canvas")).toBeNull();
+
+    // Select a category and load the card
+    fireEvent.click(screen.getByRole("button", { name: /Іменники/ }));
+    await waitFor(() => {
+      expect(screen.getByText("вокзал")).toBeTruthy();
+    });
+    expect(screen.getByRole("button", { name: "← Категорії" })).toBeTruthy();
 
     // Switch to Словник
     fireEvent.click(dictionaryTab);
@@ -240,14 +318,8 @@ describe("App", () => {
       if (url === "/api/stats/radar") {
         return makeJsonResponse(SAMPLE_RADAR_STATS);
       }
-      if (url === "/api/cards/next") {
-        return makeJsonResponse({
-          card: null,
-          due_count: 0,
-          new_count: 0,
-          total_words: 0,
-          is_practice_ahead: false,
-        });
+      if (url === "/api/cards/categories") {
+        return makeJsonResponse(EMPTY_CARD_CATEGORIES);
       }
       if (url === "/api/words") {
         return makeJsonResponse({ items: [], total: 0 });

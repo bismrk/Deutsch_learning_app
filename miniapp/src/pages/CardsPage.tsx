@@ -10,6 +10,9 @@ import {
 
 import { apiClient, ApiError } from "../api/client";
 import type {
+  CardCategoriesResponse,
+  CardCategory,
+  CardCategorySummary,
   CardItem,
   CardRating,
   CardReviewResponse,
@@ -28,6 +31,13 @@ type CardSide = "front" | "back";
 const GERMAN_QUICK_CHARS = ["ä", "ö", "ü", "ß"] as const;
 
 export const PARTIZIP_MODE_STORAGE_KEY = "deutsch_cards_partizip_ii";
+
+const CATEGORY_LABELS_UA: Record<CardCategory, string> = {
+  noun: "Іменники",
+  verb: "Дієслова",
+  adjective: "Прикметники",
+  other: "Інше",
+};
 
 function readStoredPartizipMode(): boolean {
   try {
@@ -61,6 +71,7 @@ const ANKI_RATINGS: ReadonlyArray<{
 
 export interface CardsPageProps {
   onNavigateToDictionary?: () => void;
+  loadCategories?: () => Promise<CardCategoriesResponse>;
   loadNextCard?: (params?: GetNextCardParams) => Promise<NextCardResponse>;
   submitReview?: (
     wordId: number,
@@ -118,12 +129,43 @@ function PartizipSwitch({
   );
 }
 
+function TrainingNavBar({
+  categoryLabel,
+  onBack,
+}: {
+  categoryLabel: string;
+  onBack: () => void;
+}) {
+  return (
+    <div className="cards-nav-bar" aria-label="Навігація тренування">
+      <button type="button" className="cards-back-btn" onClick={onBack}>
+        ← Категорії
+      </button>
+      <span className="cards-active-category">{categoryLabel}</span>
+    </div>
+  );
+}
+
 export function CardsPage({
   onNavigateToDictionary,
+  loadCategories,
   loadNextCard,
   submitReview,
 }: CardsPageProps) {
-  const [status, setStatus] = useState<LoadStatus>("loading");
+  const [categoriesStatus, setCategoriesStatus] =
+    useState<LoadStatus>("loading");
+  const [categoriesResponse, setCategoriesResponse] =
+    useState<CardCategoriesResponse | null>(null);
+  const [categoriesError, setCategoriesError] = useState<string | null>(null);
+
+  const [selectedCategory, setSelectedCategory] = useState<CardCategory | null>(
+    null,
+  );
+  const [selectedCategoryLabel, setSelectedCategoryLabel] = useState<
+    string | null
+  >(null);
+
+  const [cardStatus, setCardStatus] = useState<LoadStatus>("loading");
   const [response, setResponse] = useState<NextCardResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [practiceAheadMode, setPracticeAheadMode] = useState(false);
@@ -140,17 +182,51 @@ export function CardsPage({
   const [reviewError, setReviewError] = useState<string | null>(null);
 
   const isMountedRef = useRef(true);
-  const requestIdRef = useRef(0);
+  const categoriesRequestIdRef = useRef(0);
+  const cardRequestIdRef = useRef(0);
+  const trainingSessionIdRef = useRef(0);
   const isSubmittingReviewRef = useRef(false);
   const lastLoadParamsRef = useRef<GetNextCardParams | undefined>(undefined);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const pendingCaretRef = useRef<number | null>(null);
 
+  const fetchCategories = useCallback(async () => {
+    const currentRequestId = ++categoriesRequestIdRef.current;
+    setCategoriesStatus("loading");
+    setCategoriesError(null);
+
+    try {
+      const fetcher = loadCategories ?? (() => apiClient.getCardCategories());
+      const data = await fetcher();
+      if (
+        !isMountedRef.current ||
+        categoriesRequestIdRef.current !== currentRequestId
+      ) {
+        return;
+      }
+      setCategoriesResponse(data);
+      setCategoriesStatus("ready");
+    } catch (error: unknown) {
+      if (
+        !isMountedRef.current ||
+        categoriesRequestIdRef.current !== currentRequestId
+      ) {
+        return;
+      }
+      const message =
+        error instanceof ApiError
+          ? error.message
+          : "Не вдалося завантажити категорії слів. Перевірте з'єднання і спробуйте ще раз.";
+      setCategoriesError(message);
+      setCategoriesStatus("error");
+    }
+  }, [loadCategories]);
+
   const fetchCard = useCallback(
-    async (params?: GetNextCardParams) => {
-      const currentRequestId = ++requestIdRef.current;
+    async (params: GetNextCardParams) => {
+      const currentRequestId = ++cardRequestIdRef.current;
       lastLoadParamsRef.current = params;
-      setStatus("loading");
+      setCardStatus("loading");
       setLoadError(null);
 
       try {
@@ -161,7 +237,7 @@ export function CardsPage({
         const data = await fetcher(params);
         if (
           !isMountedRef.current ||
-          requestIdRef.current !== currentRequestId
+          cardRequestIdRef.current !== currentRequestId
         ) {
           return;
         }
@@ -174,11 +250,11 @@ export function CardsPage({
         setSubmittedAnswer(null);
         setInputHint(null);
         setReviewError(null);
-        setStatus("ready");
+        setCardStatus("ready");
       } catch (error: unknown) {
         if (
           !isMountedRef.current ||
-          requestIdRef.current !== currentRequestId
+          cardRequestIdRef.current !== currentRequestId
         ) {
           return;
         }
@@ -187,7 +263,7 @@ export function CardsPage({
             ? error.message
             : "Не вдалося завантажити картку. Перевірте з'єднання і спробуйте ще раз.";
         setLoadError(message);
-        setStatus("error");
+        setCardStatus("error");
       }
     },
     [loadNextCard],
@@ -195,12 +271,14 @@ export function CardsPage({
 
   useEffect(() => {
     isMountedRef.current = true;
-    void fetchCard();
+    void fetchCategories();
     return () => {
       isMountedRef.current = false;
-      requestIdRef.current += 1;
+      categoriesRequestIdRef.current += 1;
+      cardRequestIdRef.current += 1;
+      trainingSessionIdRef.current += 1;
     };
-  }, [fetchCard]);
+  }, [fetchCategories]);
 
   useLayoutEffect(() => {
     if (pendingCaretRef.current === null) {
@@ -221,7 +299,9 @@ export function CardsPage({
 
   const card = response?.card ?? null;
   const trimmedPartizip = card?.partizip_ii?.trim() ?? "";
-  const isPartizipActiveForCard = partizipMode && trimmedPartizip.length > 0;
+  const showPartizipSwitch = selectedCategory === "verb";
+  const isPartizipActiveForCard =
+    selectedCategory === "verb" && partizipMode && trimmedPartizip.length > 0;
 
   const checkResult: SpellingCheckResult | null = useMemo(() => {
     if (side !== "back" || !card || submittedAnswer === null) {
@@ -241,6 +321,48 @@ export function CardsPage({
       return next;
     });
   }, []);
+
+  const handleSelectCategory = useCallback(
+    (item: CardCategorySummary) => {
+      if (item.total_words === 0) {
+        return;
+      }
+      categoriesRequestIdRef.current += 1;
+      trainingSessionIdRef.current += 1;
+      isSubmittingReviewRef.current = false;
+      setIsSubmittingReview(false);
+      setSelectedCategory(item.category);
+      setSelectedCategoryLabel(item.label_ua);
+      setPracticeAheadMode(false);
+      setResponse(null);
+      setLoadError(null);
+      setReviewError(null);
+      setSide("front");
+      setAnswer("");
+      setSubmittedAnswer(null);
+      setInputHint(null);
+      void fetchCard({ category: item.category });
+    },
+    [fetchCard],
+  );
+
+  const handleBackToCategories = useCallback(() => {
+    cardRequestIdRef.current += 1;
+    trainingSessionIdRef.current += 1;
+    isSubmittingReviewRef.current = false;
+    setIsSubmittingReview(false);
+    setSelectedCategory(null);
+    setSelectedCategoryLabel(null);
+    setPracticeAheadMode(false);
+    setResponse(null);
+    setLoadError(null);
+    setReviewError(null);
+    setSide("front");
+    setAnswer("");
+    setSubmittedAnswer(null);
+    setInputHint(null);
+    void fetchCategories();
+  }, [fetchCategories]);
 
   const handleInsertChar = (char: string) => {
     const input = inputRef.current;
@@ -279,15 +401,20 @@ export function CardsPage({
   };
 
   const handleStartPracticeAhead = () => {
+    if (!selectedCategory) {
+      return;
+    }
     setPracticeAheadMode(true);
-    void fetchCard({ practiceAhead: true });
+    void fetchCard({ category: selectedCategory, practiceAhead: true });
   };
 
   const handleSelectRating = async (rating: CardRating) => {
-    if (!card || isSubmittingReviewRef.current) {
+    if (!card || !selectedCategory || isSubmittingReviewRef.current) {
       return;
     }
 
+    const activeCategory = selectedCategory;
+    const sessionId = trainingSessionIdRef.current;
     isSubmittingReviewRef.current = true;
     setIsSubmittingReview(true);
     setReviewError(null);
@@ -299,19 +426,29 @@ export function CardsPage({
           apiClient.reviewCard(wordId, selectedRating));
       await reviewer(card.word_id, rating);
 
-      if (!isMountedRef.current) {
+      if (
+        !isMountedRef.current ||
+        trainingSessionIdRef.current !== sessionId
+      ) {
         return;
       }
 
       const stayInPracticeAhead =
         practiceAheadMode || Boolean(response?.is_practice_ahead);
-      const nextParams: GetNextCardParams | undefined = stayInPracticeAhead
-        ? { practiceAhead: true, excludeWordId: card.word_id }
-        : undefined;
+      const nextParams: GetNextCardParams = stayInPracticeAhead
+        ? {
+            category: activeCategory,
+            practiceAhead: true,
+            excludeWordId: card.word_id,
+          }
+        : { category: activeCategory };
 
       await fetchCard(nextParams);
     } catch (error: unknown) {
-      if (!isMountedRef.current) {
+      if (
+        !isMountedRef.current ||
+        trainingSessionIdRef.current !== sessionId
+      ) {
         return;
       }
       const message =
@@ -320,16 +457,168 @@ export function CardsPage({
           : "Не вдалося зберегти оцінку. Спробуйте ще раз.";
       setReviewError(message);
     } finally {
-      isSubmittingReviewRef.current = false;
-      if (isMountedRef.current) {
-        setIsSubmittingReview(false);
+      if (trainingSessionIdRef.current === sessionId) {
+        isSubmittingReviewRef.current = false;
+        if (isMountedRef.current) {
+          setIsSubmittingReview(false);
+        }
       }
     }
   };
 
-  if (status === "loading") {
+  if (selectedCategory === null) {
+    if (categoriesStatus === "loading") {
+      return (
+        <div className="cards-page">
+          <section
+            className="surface-card"
+            aria-label="Завантаження категорій"
+          >
+            <div
+              className="loading-state"
+              role="status"
+              aria-live="polite"
+              aria-busy="true"
+            >
+              <p className="card-description">Завантажуємо категорії слів…</p>
+              <div className="cards-categories-grid" aria-hidden="true">
+                <div className="skeleton-card category-skeleton-card" />
+                <div className="skeleton-card category-skeleton-card" />
+                <div className="skeleton-card category-skeleton-card" />
+                <div className="skeleton-card category-skeleton-card" />
+              </div>
+            </div>
+          </section>
+        </div>
+      );
+    }
+
+    if (categoriesStatus === "error") {
+      return (
+        <div className="cards-page">
+          <section
+            className="surface-card"
+            aria-label="Помилка завантаження категорій"
+          >
+            <div className="error-state" role="alert">
+              <h2 className="card-title">Не вдалося завантажити категорії</h2>
+              <p className="card-description">
+                {categoriesError ??
+                  "Сталася помилка під час звернення до сервера. Спробуйте ще раз."}
+              </p>
+              <button
+                type="button"
+                className="retry-button"
+                onClick={() => void fetchCategories()}
+              >
+                Спробувати ще раз
+              </button>
+            </div>
+          </section>
+        </div>
+      );
+    }
+
+    if (!categoriesResponse || categoriesResponse.total_words === 0) {
+      return (
+        <div className="cards-page">
+          <section
+            className="surface-card"
+            aria-labelledby="cards-empty-title"
+          >
+            <div className="empty-state">
+              <h2 id="cards-empty-title" className="card-title">
+                Словник поки що порожній
+              </h2>
+              <p className="card-description">
+                Додайте перші німецькі слова у вкладці «Словник», щоб тренувати
+                правопис та повторювати їх за картками.
+              </p>
+              <button
+                type="button"
+                className="btn-primary submit-full-width"
+                onClick={() => onNavigateToDictionary?.()}
+              >
+                Перейти до словника
+              </button>
+            </div>
+          </section>
+        </div>
+      );
+    }
+
     return (
       <div className="cards-page">
+        <section
+          className="surface-card"
+          aria-labelledby="cards-categories-title"
+        >
+          <div className="cards-categories-header">
+            <h2 id="cards-categories-title" className="card-title">
+              Оберіть частину мови
+            </h2>
+            <p className="card-description">
+              Повторюйте слова окремо за категоріями — інтервали FSRS рахуються
+              для кожного слова.
+            </p>
+          </div>
+
+          <div
+            className="cards-categories-grid"
+            role="group"
+            aria-label="Категорії частин мови"
+          >
+            {categoriesResponse.categories.map((item) => {
+              const isEmpty = item.total_words === 0;
+              return (
+                <button
+                  key={item.category}
+                  type="button"
+                  className={`category-card${
+                    isEmpty ? " category-card--empty" : ""
+                  }`}
+                  data-category={item.category}
+                  disabled={isEmpty}
+                  onClick={() => handleSelectCategory(item)}
+                >
+                  <div className="category-card-header">
+                    <span className="category-card-title">{item.label_ua}</span>
+                    {isEmpty ? (
+                      <span className="category-empty-badge">Немає слів</span>
+                    ) : null}
+                  </div>
+                  <div className="category-card-counters">
+                    <span
+                      className={`count-pill${
+                        item.due_count > 0 ? " count-pill--accent" : ""
+                      }`}
+                    >
+                      Дозріло: {item.due_count}
+                    </span>
+                    <span className="count-pill">Нових: {item.new_count}</span>
+                  </div>
+                  <span className="category-card-total">
+                    Усього: {item.total_words}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  const activeCategoryLabel =
+    selectedCategoryLabel ?? CATEGORY_LABELS_UA[selectedCategory];
+
+  if (cardStatus === "loading") {
+    return (
+      <div className="cards-page">
+        <TrainingNavBar
+          categoryLabel={activeCategoryLabel}
+          onBack={handleBackToCategories}
+        />
         <section className="surface-card" aria-label="Завантаження картки">
           <div
             className="loading-state"
@@ -348,9 +637,13 @@ export function CardsPage({
     );
   }
 
-  if (status === "error") {
+  if (cardStatus === "error") {
     return (
       <div className="cards-page">
+        <TrainingNavBar
+          categoryLabel={activeCategoryLabel}
+          onBack={handleBackToCategories}
+        />
         <section className="surface-card" aria-label="Помилка завантаження">
           <div className="error-state" role="alert">
             <h2 className="card-title">Не вдалося завантажити картку</h2>
@@ -361,7 +654,11 @@ export function CardsPage({
             <button
               type="button"
               className="retry-button"
-              onClick={() => void fetchCard(lastLoadParamsRef.current)}
+              onClick={() =>
+                void fetchCard(
+                  lastLoadParamsRef.current ?? { category: selectedCategory },
+                )
+              }
             >
               Спробувати ще раз
             </button>
@@ -374,14 +671,22 @@ export function CardsPage({
   if (!response || response.total_words === 0) {
     return (
       <div className="cards-page">
-        <section className="surface-card" aria-labelledby="cards-empty-title">
+        <TrainingNavBar
+          categoryLabel={activeCategoryLabel}
+          onBack={handleBackToCategories}
+        />
+        <section
+          className="surface-card"
+          aria-labelledby="cards-category-empty-title"
+        >
           <div className="empty-state">
-            <h2 id="cards-empty-title" className="card-title">
-              Словник поки що порожній
+            <h2 id="cards-category-empty-title" className="card-title">
+              У цій категорії поки немає слів
             </h2>
             <p className="card-description">
-              Додайте перші німецькі слова у вкладці «Словник», щоб тренувати
-              правопис та повторювати їх за картками.
+              Слова категорії «{activeCategoryLabel}» відсутні у словнику.
+              Поверніться до списку категорій або додайте нові слова у вкладці
+              «Словник».
             </p>
             <button
               type="button"
@@ -399,14 +704,20 @@ export function CardsPage({
   if (card === null) {
     return (
       <div className="cards-page">
+        <TrainingNavBar
+          categoryLabel={activeCategoryLabel}
+          onBack={handleBackToCategories}
+        />
         <section className="surface-card" aria-labelledby="cards-done-title">
           <div className="cards-queue-bar" aria-label="Стан черги карток">
+            {showPartizipSwitch ? (
+              <PartizipSwitch
+                checked={partizipMode}
+                onToggle={handleTogglePartizipMode}
+              />
+            ) : null}
             <span className="count-pill">Дозріло: {response.due_count}</span>
             <span className="count-pill">Нових: {response.new_count}</span>
-            <PartizipSwitch
-              checked={partizipMode}
-              onToggle={handleTogglePartizipMode}
-            />
           </div>
 
           <div className="empty-state">
@@ -438,7 +749,18 @@ export function CardsPage({
 
   return (
     <div className="cards-page">
+      <TrainingNavBar
+        categoryLabel={activeCategoryLabel}
+        onBack={handleBackToCategories}
+      />
+
       <div className="cards-queue-bar" aria-label="Стан черги карток">
+        {showPartizipSwitch ? (
+          <PartizipSwitch
+            checked={partizipMode}
+            onToggle={handleTogglePartizipMode}
+          />
+        ) : null}
         <span className="count-pill">Дозріло: {response.due_count}</span>
         <span className="count-pill">Нових: {response.new_count}</span>
         {response.is_practice_ahead ? (
@@ -446,10 +768,6 @@ export function CardsPage({
             Повторення наперед
           </span>
         ) : null}
-        <PartizipSwitch
-          checked={partizipMode}
-          onToggle={handleTogglePartizipMode}
-        />
       </div>
 
       <section className="surface-card flashcard" aria-label="Картка слова">
