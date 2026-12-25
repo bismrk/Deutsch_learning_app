@@ -48,6 +48,7 @@ EXPECTED_CARD_ITEM_KEYS = frozenset(
         "word_de",
         "translation_ua",
         "part_of_speech",
+        "partizip_ii",
         "state",
         "stability",
         "difficulty",
@@ -168,6 +169,7 @@ async def _add_word_card(
     word_de: str,
     translation_ua: str,
     part_of_speech: str | None = "noun",
+    partizip_ii: str | None = None,
     state: int = 0,
     stability: float = 0.0,
     difficulty: float = 0.0,
@@ -181,6 +183,7 @@ async def _add_word_card(
         word_de=word_de,
         translation_ua=translation_ua,
         part_of_speech=part_of_speech,
+        partizip_ii=partizip_ii,
         source="text",
     )
     db_session.add(word)
@@ -1161,4 +1164,61 @@ async def test_exclude_word_id_falls_back_for_single_due_card_and_tiebreaks_by_w
     assert resp_tie.status_code == 200
     assert resp_tie.json()["is_practice_ahead"] is True
     assert resp_tie.json()["card"]["word_id"] == up_1_id
+
+
+async def test_get_next_card_returns_partizip_ii_alongside_part_of_speech(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_with_deck(db_session, USER_A_ID)
+    w_verb, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="geben",
+        translation_ua="давати",
+        part_of_speech="verb",
+        partizip_ii="hat gegeben",
+        state=0,
+        reps=0,
+    )
+    w_noun, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="der Zug",
+        translation_ua="потяг",
+        part_of_speech="noun",
+        partizip_ii=None,
+        state=0,
+        reps=0,
+    )
+    await db_session.commit()
+    assert w_verb.id < w_noun.id
+
+    headers = build_tma_headers(USER_A_ID)
+
+    # First card is the verb -> returns partizip_ii="hat gegeben"
+    resp_verb = await cards_client.get("/api/cards/next", headers=headers)
+    assert resp_verb.status_code == 200
+    verb_card = resp_verb.json()["card"]
+    assert set(verb_card.keys()) == EXPECTED_CARD_ITEM_KEYS
+    assert verb_card["word_de"] == "geben"
+    assert verb_card["translation_ua"] == "давати"
+    assert verb_card["part_of_speech"] == "verb"
+    assert verb_card["partizip_ii"] == "hat gegeben"
+
+    # Excluding verb returns the noun -> partizip_ii is None
+    resp_noun = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={"exclude_word_id": w_verb.id},
+    )
+    assert resp_noun.status_code == 200
+    noun_card = resp_noun.json()["card"]
+    assert set(noun_card.keys()) == EXPECTED_CARD_ITEM_KEYS
+    assert noun_card["word_de"] == "der Zug"
+    assert noun_card["part_of_speech"] == "noun"
+    assert noun_card["partizip_ii"] is None
+
 

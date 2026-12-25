@@ -27,6 +27,7 @@ class CardItem(BaseModel):
     word_de: str
     translation_ua: str
     part_of_speech: str | None
+    partizip_ii: str | None = None
     state: int
     stability: float
     difficulty: float

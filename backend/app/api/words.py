@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from pathlib import Path as FilePath
 from typing import Annotated, Literal, NoReturn
@@ -16,7 +17,23 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 
-from app.api.deps import get_current_user_id, get_utc_now
+from app.api.deps import (
+    _resolve_active_settings,
+    get_current_user_id,
+    get_llm_service,
+    get_utc_now,
+)
+from app.config import Settings, get_settings
+from app.core.llm_service import (
+    LLMAuthenticationError,
+    LLMConfigurationError,
+    LLMError,
+    LLMInvalidResponseError,
+    LLMRequestError,
+    LLMService,
+    LLMUnavailableError,
+)
+from app.core.rate_limit import DailyLLMLimitExceededError
 from app.core.sheets_sync import (
     MAX_IMPORT_BYTES,
     InvalidImportEncodingError,
@@ -36,16 +53,23 @@ from app.core.sheets_sync import (
     parse_xlsx_bytes,
     sync_google_sheet,
 )
+from app.core.vocab_enrichment import (
+    AUTO_ENRICH_MAX_WORDS,
+    enrich_user_vocabulary,
+)
 from app.db.base import get_db
 from app.db.models import Deck, UserWordFSRS, Word
 from app.db.users import DEFAULT_DECK_TITLE, ensure_user_initialized
 from app.schemas.words import (
     SheetsSyncRequest,
+    WordEnrichResponse,
     WordImportJsonRequest,
     WordImportResponse,
     WordItemResponse,
     WordListResponse,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/words", tags=["words"])
 
@@ -86,6 +110,76 @@ def _raise_http_for_sync_error(exc: SheetsSyncError) -> NoReturn:
         status_code=status.HTTP_400_BAD_REQUEST,
         detail=str(exc),
     ) from exc
+
+
+def _raise_http_for_llm_error(exc: LLMError) -> NoReturn:
+    if isinstance(exc, LLMUnavailableError):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI-сервіс тимчасово недоступний. Спробуйте ще раз трохи пізніше.",
+        ) from exc
+    if isinstance(exc, LLMConfigurationError):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI-сервіс тимчасово не налаштований.",
+        ) from exc
+    if isinstance(exc, LLMInvalidResponseError):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI-сервіс повернув некоректну відповідь. Спробуйте ще раз.",
+        ) from exc
+    if isinstance(exc, (LLMAuthenticationError, LLMRequestError)):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Помилка звернення до AI-сервісу. Спробуйте ще раз.",
+        ) from exc
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail="Помилка звернення до AI-сервісу. Спробуйте ще раз.",
+    ) from exc
+
+
+def _is_llm_service_configured(llm_service: LLMService, settings: Settings) -> bool:
+    if isinstance(llm_service, LLMService):
+        return llm_service.client is not None
+    return bool((settings.llm_api_key or "").strip())
+
+
+async def _best_effort_auto_enrich(
+    db: AsyncSession,
+    llm_service: LLMService,
+    *,
+    user_id: int,
+    inserted_word_ids: list[int],
+    settings: Settings,
+    now: datetime,
+) -> None:
+    """Run best-effort enrichment (up to 1 batch) for newly imported words safely."""
+    if not inserted_word_ids or not _is_llm_service_configured(llm_service, settings):
+        return
+
+    try:
+        await enrich_user_vocabulary(
+            db,
+            llm_service,
+            user_id=user_id,
+            word_ids=inserted_word_ids,
+            limit=AUTO_ENRICH_MAX_WORDS,
+            batch_size=AUTO_ENRICH_MAX_WORDS,
+            enforce_quota=True,
+            settings=settings,
+            now=now,
+        )
+    except (DailyLLMLimitExceededError, LLMError, Exception) as exc:
+        logger.warning(
+            "Best-effort auto-enrichment skipped/failed for user_id=%s: %s",
+            user_id,
+            type(exc).__name__,
+        )
+        try:
+            await db.rollback()
+        except Exception:  # pragma: no cover - defensive cleanup
+            logger.warning("Rollback after failed best-effort auto-enrichment raised an error")
 
 
 async def _get_personal_deck(db: AsyncSession, user_id: int) -> Deck:
@@ -133,7 +227,7 @@ async def _persist_parsed_words(
     parse_result: ParseResult,
     source: Literal["text", "file", "sheets"],
     now: datetime,
-) -> WordImportResponse:
+) -> tuple[WordImportResponse, list[int]]:
     seen_keys: set[str] = set()
     unique_entries: list[ParsedWordEntry] = []
     intra_batch_duplicates = 0
@@ -155,6 +249,7 @@ async def _persist_parsed_words(
                 "word_de": entry.word_de,
                 "translation_ua": entry.translation_ua,
                 "part_of_speech": entry.part_of_speech,
+                "partizip_ii": entry.partizip_ii,
                 "source": source,
             }
             for entry in batch
@@ -198,10 +293,13 @@ async def _persist_parsed_words(
 
     imported = len(inserted_word_ids)
     db_duplicates = len(unique_entries) - imported
-    return WordImportResponse(
-        imported=imported,
-        duplicates=intra_batch_duplicates + db_duplicates,
-        skipped=parse_result.skipped,
+    return (
+        WordImportResponse(
+            imported=imported,
+            duplicates=intra_batch_duplicates + db_duplicates,
+            skipped=parse_result.skipped,
+        ),
+        inserted_word_ids,
     )
 
 
@@ -404,6 +502,7 @@ async def list_words(
             word_de=word.word_de,
             translation_ua=word.translation_ua,
             part_of_speech=word.part_of_speech,
+            partizip_ii=word.partizip_ii,
             source=word.source,  # type: ignore[arg-type]
             state=card.state if card is not None else 0,
             stability=card.stability if card is not None else 0.0,
@@ -444,6 +543,8 @@ async def import_words(
     request: Request,
     user_id: Annotated[int, Depends(get_current_user_id)],
     db: Annotated[AsyncSession, Depends(get_db)],
+    llm_service: Annotated[LLMService, Depends(get_llm_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
     now: Annotated[datetime, Depends(get_utc_now)],
 ) -> WordImportResponse:
     """Import vocabulary words from JSON/form text or an uploaded ``.txt``/``.csv``/``.xlsx``."""
@@ -457,7 +558,7 @@ async def import_words(
         _raise_http_for_sync_error(exc)
 
     deck = await _get_personal_deck(db, user_id)
-    return await _persist_parsed_words(
+    import_response, inserted_word_ids = await _persist_parsed_words(
         db,
         user_id=user_id,
         deck_id=deck.id,
@@ -465,12 +566,25 @@ async def import_words(
         source=source,
         now=now,
     )
+    resolved_settings = _resolve_active_settings(request, settings)
+    await _best_effort_auto_enrich(
+        db,
+        llm_service,
+        user_id=user_id,
+        inserted_word_ids=inserted_word_ids,
+        settings=resolved_settings,
+        now=now,
+    )
+    return import_response
 
 
 @router.post("/sync-sheets", response_model=WordImportResponse)
 async def sync_sheets_words(
+    request: Request,
     user_id: Annotated[int, Depends(get_current_user_id)],
     db: Annotated[AsyncSession, Depends(get_db)],
+    llm_service: Annotated[LLMService, Depends(get_llm_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
     now: Annotated[datetime, Depends(get_utc_now)],
     payload: Annotated[SheetsSyncRequest | None, Body()] = None,
 ) -> WordImportResponse:
@@ -505,13 +619,61 @@ async def sync_sheets_words(
         _raise_http_for_sync_error(exc)
 
     deck = await _get_personal_deck(db, user_id)
-    return await _persist_parsed_words(
+    import_response, inserted_word_ids = await _persist_parsed_words(
         db,
         user_id=user_id,
         deck_id=deck.id,
         parse_result=parse_result,
         source="sheets",
         now=now,
+    )
+    resolved_settings = _resolve_active_settings(request, settings)
+    await _best_effort_auto_enrich(
+        db,
+        llm_service,
+        user_id=user_id,
+        inserted_word_ids=inserted_word_ids,
+        settings=resolved_settings,
+        now=now,
+    )
+    return import_response
+
+
+@router.post("/enrich-partizip", response_model=WordEnrichResponse)
+async def enrich_words_partizip(
+    request: Request,
+    user_id: Annotated[int, Depends(get_current_user_id)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    llm_service: Annotated[LLMService, Depends(get_llm_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    now: Annotated[datetime, Depends(get_utc_now)],
+    limit: Annotated[int, Query(ge=1, le=500)] = 150,
+) -> WordEnrichResponse:
+    """Enrich uncategorized user words and verbs lacking Partizip II via batched LLM calls."""
+    _, changed = await ensure_user_initialized(db, user_id)
+    if changed:
+        await db.commit()
+
+    resolved_settings = _resolve_active_settings(request, settings)
+    try:
+        result = await enrich_user_vocabulary(
+            db,
+            llm_service,
+            user_id=user_id,
+            limit=limit,
+            enforce_quota=True,
+            settings=resolved_settings,
+            now=now,
+        )
+    except DailyLLMLimitExceededError:
+        raise
+    except LLMError as exc:
+        _raise_http_for_llm_error(exc)
+
+    return WordEnrichResponse(
+        processed=result.processed,
+        verbs_updated=result.verbs_updated,
+        remaining=result.remaining,
     )
 
 

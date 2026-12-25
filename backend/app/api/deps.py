@@ -1,5 +1,6 @@
-"""FastAPI authentication dependencies for protected API routes."""
+"""FastAPI authentication and shared service dependencies for protected API routes."""
 
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -12,6 +13,7 @@ from app.core.auth import (
     verify_internal_bot_auth,
     verify_telegram_init_data,
 )
+from app.core.llm_service import LLMService
 
 
 def get_utc_now() -> datetime:
@@ -73,10 +75,21 @@ def get_current_user_id(
         ) from exc
 
 
+async def get_llm_service(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> AsyncIterator[LLMService]:
+    """Provide a request-scoped ``LLMService`` dependency (overridable in tests)."""
+    resolved_settings = _resolve_active_settings(request, settings)
+    async with LLMService(settings=resolved_settings) as service:
+        yield service
+
+
 CurrentUserId = Annotated[int, Depends(get_current_user_id)]
 
 __all__ = [
     "CurrentUserId",
     "get_current_user_id",
+    "get_llm_service",
     "get_utc_now",
 ]

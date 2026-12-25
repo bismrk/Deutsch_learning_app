@@ -17,6 +17,7 @@ class WordItemResponse(BaseModel):
     word_de: str
     translation_ua: str
     part_of_speech: str | None
+    partizip_ii: str | None = None
     source: WordSource
     state: int
     stability: float
@@ -49,6 +50,14 @@ class WordImportResponse(BaseModel):
     skipped: int
 
 
+class WordEnrichResponse(BaseModel):
+    """Summary returned by ``POST /api/words/enrich-partizip``."""
+
+    processed: int
+    verbs_updated: int
+    remaining: int
+
+
 class SheetsSyncRequest(BaseModel):
     """Optional JSON body for ``POST /api/words/sync-sheets``."""
 
@@ -59,6 +68,7 @@ class SheetsSyncRequest(BaseModel):
 
 __all__ = [
     "SheetsSyncRequest",
+    "WordEnrichResponse",
     "WordImportJsonRequest",
     "WordImportResponse",
     "WordItemResponse",

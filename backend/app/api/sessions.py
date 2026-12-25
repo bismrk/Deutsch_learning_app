@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated, Any, NoReturn
 
@@ -10,7 +10,12 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Path, Request, stat
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user_id, get_utc_now
+from app.api.deps import (
+    _resolve_active_settings,
+    get_current_user_id,
+    get_llm_service,
+    get_utc_now,
+)
 from app.config import Settings, get_settings
 from app.core.fsrs_engine import apply_word_ratings
 from app.core.llm_service import (
@@ -53,26 +58,6 @@ from app.schemas.sessions import (
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
 _PG_INT32_MAX = 2_147_483_647
-
-
-def _resolve_active_settings(request: Request, injected_settings: Settings) -> Settings:
-    """Resolve active Settings from overrides or ``create_app(settings=...)``."""
-    if get_settings in request.app.dependency_overrides:
-        return injected_settings
-    app_settings = getattr(request.app.state, "settings", None)
-    if isinstance(app_settings, Settings):
-        return app_settings
-    return injected_settings
-
-
-async def get_llm_service(
-    request: Request,
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> AsyncIterator[LLMService]:
-    """Provide a request-scoped ``LLMService`` dependency (overridable in tests)."""
-    resolved_settings = _resolve_active_settings(request, settings)
-    async with LLMService(settings=resolved_settings) as service:
-        yield service
 
 
 def _validate_session_id_or_404(session_id: int) -> None:

@@ -164,3 +164,129 @@ async def test_required_indexes_exist_in_pg_indexes(db_session: AsyncSession) ->
     assert snap_table == "weekly_snapshots"
     assert snap_def.startswith("CREATE UNIQUE INDEX ")
     assert "(user_id, week_start)" in snap_def
+
+
+async def _fetch_words_columns(database_url: str) -> dict[str, tuple[str, str]]:
+    engine = create_async_db_engine(database_url, poolclass=NullPool)
+    try:
+        async with engine.connect() as conn:
+            result = await conn.execute(
+                text(
+                    """
+                    SELECT column_name, data_type, is_nullable
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'words'
+                    """,
+                ),
+            )
+            return {row.column_name: (row.data_type, row.is_nullable) for row in result}
+    finally:
+        await engine.dispose()
+
+
+async def test_partizip_ii_migration_cycle_preserves_existing_words_and_passes_alembic_check(
+    test_database_url: str,
+    alembic_runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    migration_user_id = 9_880_000_001
+    engine = create_async_db_engine(test_database_url, poolclass=NullPool)
+    try:
+        # 1. Start at previous revision 0451ffe8fdd8 (before words.partizip_ii)
+        down_prev = alembic_runner(test_database_url, "downgrade", "0451ffe8fdd8")
+        assert down_prev.returncode == 0, (
+            f"STDERR:\n{down_prev.stderr}\nSTDOUT:\n{down_prev.stdout}"
+        )
+
+        cols_before = await _fetch_words_columns(test_database_url)
+        assert "partizip_ii" not in cols_before
+
+        # Seed a real row in words prior to applying the migration
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
+            )
+            await conn.execute(
+                text("INSERT INTO users (telegram_id) VALUES (:uid)"),
+                {"uid": migration_user_id},
+            )
+            deck_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO decks (owner_id, title, level) "
+                        "VALUES (:uid, 'Migration Deck', 'A1') RETURNING id",
+                    ),
+                    {"uid": migration_user_id},
+                )
+            ).scalar_one()
+            word_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO words (deck_id, word_de, translation_ua, part_of_speech) "
+                        "VALUES (:deck_id, 'geben', 'давати', 'verb') RETURNING id",
+                    ),
+                    {"deck_id": deck_id},
+                )
+            ).scalar_one()
+
+        # 2. Upgrade to head -> words.partizip_ii added (TEXT NULL), existing row preserved
+        up_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert up_head.returncode == 0, f"STDERR:\n{up_head.stderr}\nSTDOUT:\n{up_head.stdout}"
+
+        cols_after_up = await _fetch_words_columns(test_database_url)
+        assert cols_after_up["partizip_ii"] == ("text", "YES")
+
+        async with engine.begin() as conn:
+            row = (
+                await conn.execute(
+                    text("SELECT word_de, translation_ua, partizip_ii FROM words WHERE id = :wid"),
+                    {"wid": word_id},
+                )
+            ).one()
+            assert row.word_de == "geben"
+            assert row.translation_ua == "давати"
+            assert row.partizip_ii is None
+
+            await conn.execute(
+                text("UPDATE words SET partizip_ii = 'hat gegeben' WHERE id = :wid"),
+                {"wid": word_id},
+            )
+
+        # 3. Downgrade -1 -> words.partizip_ii dropped, existing row preserved
+        down_one = alembic_runner(test_database_url, "downgrade", "-1")
+        assert down_one.returncode == 0, f"STDERR:\n{down_one.stderr}\nSTDOUT:\n{down_one.stdout}"
+
+        cols_after_down = await _fetch_words_columns(test_database_url)
+        assert "partizip_ii" not in cols_after_down
+
+        async with engine.connect() as conn:
+            preserved = (
+                await conn.execute(
+                    text("SELECT word_de, translation_ua FROM words WHERE id = :wid"),
+                    {"wid": word_id},
+                )
+            ).one()
+            assert preserved.word_de == "geben"
+            assert preserved.translation_ua == "давати"
+
+        # 4. Re-upgrade to head and run `alembic check`
+        reup_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert reup_head.returncode == 0, (
+            f"STDERR:\n{reup_head.stderr}\nSTDOUT:\n{reup_head.stdout}"
+        )
+
+        cols_after_reup = await _fetch_words_columns(test_database_url)
+        assert cols_after_reup["partizip_ii"] == ("text", "YES")
+
+        check_res = alembic_runner(test_database_url, "check")
+        assert check_res.returncode == 0, (
+            f"STDERR:\n{check_res.stderr}\nSTDOUT:\n{check_res.stdout}"
+        )
+    finally:
+        alembic_runner(test_database_url, "upgrade", "head")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
+            )
+        await engine.dispose()

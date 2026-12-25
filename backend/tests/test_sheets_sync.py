@@ -190,21 +190,69 @@ def test_parse_semicolon_csv_and_quoted_commas_and_dashes() -> None:
 
 def test_parse_sheets_csv_supports_quoted_multiline_and_extra_columns() -> None:
     sheets_csv = (
-        "Word,Translation,Part of speech,Notes\r\n"
-        '"der ""Chef""","начальник, ""бос""",noun,extra note\r\n'
-        '"das Buch","книга\r\n(роман)",noun,ignored\r\n'
-        "E-Mail,електронна пошта,,\r\n"
-        "only_word,,,\r\n"
-        ",,,\r\n"
+        "Word,Translation,Part of speech,Partizip II,Notes\r\n"
+        '"der ""Chef""","начальник, ""бос""",noun,,extra note\r\n'
+        '"geben","давати\r\n(передавати)",verb,hat gegeben,ignored col 5\r\n'
+        "kommen,приходити,,ist gekommen,ignored\r\n"
+        "E-Mail,електронна пошта, ,   ,ignored\r\n"
+        "only_word,,,,\r\n"
+        ",,,,\r\n"
     )
     result = parse_vocabulary_text(sheets_csv, format_hint="sheets")
 
     assert result.entries == [
-        ParsedWordEntry('der "Chef"', 'начальник, "бос"', "noun"),
-        ParsedWordEntry("das Buch", "книга\n(роман)", "noun"),
-        ParsedWordEntry("E-Mail", "електронна пошта", None),
+        ParsedWordEntry('der "Chef"', 'начальник, "бос"', "noun", None),
+        ParsedWordEntry("geben", "давати\n(передавати)", "verb", "hat gegeben"),
+        ParsedWordEntry("kommen", "приходити", None, "ist gekommen"),
+        ParsedWordEntry("E-Mail", "електронна пошта", None, None),
     ]
     assert result.skipped == 1
+
+
+def test_parse_four_column_formats_across_csv_tsv_semicolon_and_delimited_text() -> None:
+    csv_text = (
+        "word_de,translation_ua,part_of_speech,partizip_ii,notes\n"
+        "geben,давати,verb,hat gegeben,extra5\n"
+        "kommen,приходити,,ist gekommen,extra5\n"
+        "der Zug,потяг,noun,   ,extra5\n"
+        "schnell,швидкий,adjective\n"
+    )
+    csv_res = parse_vocabulary_text(csv_text, format_hint="csv")
+    assert csv_res.skipped == 0
+    assert csv_res.entries == [
+        ParsedWordEntry("geben", "давати", "verb", "hat gegeben"),
+        ParsedWordEntry("kommen", "приходити", None, "ist gekommen"),
+        ParsedWordEntry("der Zug", "потяг", "noun", None),
+        ParsedWordEntry("schnell", "швидкий", "adjective", None),
+    ]
+
+    semicolon_text = (
+        "geben;давати;verb;hat gegeben;ignored\n"
+        "gehen;іти;;ist gegangen;ignored\n"
+        "das Haus;будинок;noun;   \n"
+    )
+    semi_res = parse_vocabulary_text(semicolon_text, format_hint="csv")
+    assert semi_res.skipped == 0
+    assert semi_res.entries == [
+        ParsedWordEntry("geben", "давати", "verb", "hat gegeben"),
+        ParsedWordEntry("gehen", "іти", None, "ist gegangen"),
+        ParsedWordEntry("das Haus", "будинок", "noun", None),
+    ]
+
+    delimited_text = (
+        "geben - давати - verb - hat gegeben - ignored\n"
+        "kommen – приходити – verb – ist gekommen\n"
+        "Beginnen\tпочинати\t\that begonnen\tignored\n"
+        "der Tisch; стіл; noun;   \n"
+    )
+    text_res = parse_vocabulary_text(delimited_text, format_hint="text")
+    assert text_res.skipped == 0
+    assert text_res.entries == [
+        ParsedWordEntry("geben", "давати", "verb", "hat gegeben"),
+        ParsedWordEntry("kommen", "приходити", "verb", "ist gekommen"),
+        ParsedWordEntry("Beginnen", "починати", None, "hat begonnen"),
+        ParsedWordEntry("der Tisch", "стіл", "noun", None),
+    ]
 
 
 def test_decode_utf8_bytes_handles_bom_and_rejects_binary_or_non_utf8() -> None:
@@ -658,16 +706,17 @@ def _build_xlsx_bytes(
     return buffer.getvalue()
 
 
-def test_parse_xlsx_reads_2_and_3_columns_ignores_4th_plus_and_trims_whitespace() -> None:
+def test_parse_xlsx_reads_2_to_4_columns_ignores_5th_plus_and_trims_whitespace() -> None:
     xlsx = _build_xlsx_bytes(
         [
             (
                 "Vocabulary",
                 [
-                    ["  word_de  ", "  translation_ua  ", "part_of_speech", "Notes", "Extra"],
-                    ["  der Zug  ", "  потяг  ", "  noun  ", "ignored col 4", "ignored col 5"],
+                    ["  word_de  ", "  translation_ua  ", "part_of_speech", "partizip_ii", "Extra"],
+                    ["  geben  ", "  давати  ", "  verb  ", "  hat gegeben  ", "ignored col 5"],
                     ["die Verspätung", "затримка"],
-                    ["  E-Mail  ", "  електронна пошта  ", "   ", "note"],
+                    ["  kommen  ", "  приходити  ", "   ", "  ist gekommen  ", "ignored"],
+                    ["  E-Mail  ", "  електронна пошта  ", "noun", "   ", "trailing"],
                     ["das Treffen", "зустріч", "noun", None, "trailing"],
                 ],
             ),
@@ -678,10 +727,11 @@ def test_parse_xlsx_reads_2_and_3_columns_ignores_4th_plus_and_trims_whitespace(
 
     assert result.skipped == 0
     assert result.entries == [
-        ParsedWordEntry("der Zug", "потяг", "noun"),
-        ParsedWordEntry("die Verspätung", "затримка", None),
-        ParsedWordEntry("E-Mail", "електронна пошта", None),
-        ParsedWordEntry("das Treffen", "зустріч", "noun"),
+        ParsedWordEntry("geben", "давати", "verb", "hat gegeben"),
+        ParsedWordEntry("die Verspätung", "затримка", None, None),
+        ParsedWordEntry("kommen", "приходити", None, "ist gekommen"),
+        ParsedWordEntry("E-Mail", "електронна пошта", "noun", None),
+        ParsedWordEntry("das Treffen", "зустріч", "noun", None),
     ]
 
 

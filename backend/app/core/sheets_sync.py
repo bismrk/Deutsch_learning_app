@@ -132,6 +132,7 @@ class ParsedWordEntry:
     word_de: str
     translation_ua: str
     part_of_speech: str | None = None
+    partizip_ii: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,10 +188,16 @@ def _extract_entry_from_columns(columns: list[str]) -> ParsedWordEntry | None:
         candidate = columns[2].strip()
         if candidate:
             part_of_speech = candidate
+    partizip_ii: str | None = None
+    if len(columns) >= 4:
+        partizip_candidate = columns[3].strip()
+        if partizip_candidate:
+            partizip_ii = partizip_candidate
     return ParsedWordEntry(
         word_de=word_de,
         translation_ua=translation_ua,
         part_of_speech=part_of_speech,
+        partizip_ii=partizip_ii,
     )
 
 
@@ -235,13 +242,13 @@ def _parse_single_text_line(raw_line: str) -> ParsedWordEntry | None:
         return _parse_csv_line(stripped, ";")
 
     if dash_match is not None:
-        parts = _SPACED_DASH_RE.split(stripped, maxsplit=2)
+        parts = _SPACED_DASH_RE.split(stripped, maxsplit=4)
         return _extract_entry_from_columns(parts)
 
     # 5. Unspaced Unicode en-dash (–) or em-dash (—); never split on ASCII hyphen '-'
     #    so hyphenated German words like E-Mail or U-Bahn remain intact.
     if "\u2013" in stripped or "\u2014" in stripped:
-        parts = _UNICODE_DASH_RE.split(stripped, maxsplit=2)
+        parts = _UNICODE_DASH_RE.split(stripped, maxsplit=4)
         return _extract_entry_from_columns(parts)
 
     # 6. Plain comma-separated values
@@ -358,8 +365,9 @@ def parse_vocabulary_text(
     """Parse vocabulary entries from plain text, ``.txt``/``.csv`` content, or Sheets CSV.
 
     Supports UTF-8 BOM, ``\\r\\n``/``\\n`` line endings, `` - ``/`` – ``/`` — ``/``;``/``\\t``
-    delimiters, quoted CSV fields, optional 3rd ``part_of_speech`` column, German hyphenated
-    words (e.g. ``E-Mail``, ``U-Bahn``), header row skipping, and per-line ``skipped`` counts.
+    delimiters, quoted CSV fields, optional 3rd ``part_of_speech`` and 4th ``partizip_ii``
+    columns, German hyphenated words (e.g. ``E-Mail``, ``U-Bahn``), header row skipping,
+    and per-line ``skipped`` counts.
     """
     if "\x00" in text:
         raise InvalidImportEncodingError(
@@ -491,8 +499,8 @@ def _validate_xlsx_zip_bytes(
 
 
 def _parse_xlsx_sheet(sheet: Any) -> ParseResult:
-    """Parse rows from a single openpyxl worksheet (2-3 columns or 1-column text pairs)."""
-    non_empty_rows: list[tuple[str, str, str]] = []
+    """Parse rows from a single openpyxl worksheet (2-4 columns or 1-column text pairs)."""
+    non_empty_rows: list[tuple[str, str, str, str]] = []
     has_multi_col = False
 
     for raw_row in sheet.iter_rows(values_only=True):
@@ -501,18 +509,19 @@ def _parse_xlsx_sheet(sheet: Any) -> ParseResult:
         c0 = _xlsx_cell_to_str(raw_row[0]) if len(raw_row) >= 1 else ""
         c1 = _xlsx_cell_to_str(raw_row[1]) if len(raw_row) >= 2 else ""
         c2 = _xlsx_cell_to_str(raw_row[2]) if len(raw_row) >= 3 else ""
-        if not (c0 or c1 or c2) and not any(_xlsx_cell_to_str(cell) for cell in raw_row[3:]):
+        c3 = _xlsx_cell_to_str(raw_row[3]) if len(raw_row) >= 4 else ""
+        if not (c0 or c1 or c2 or c3) and not any(_xlsx_cell_to_str(cell) for cell in raw_row[4:]):
             continue
-        if c1 or c2:
+        if c1 or c2 or c3:
             has_multi_col = True
-        non_empty_rows.append((c0, c1, c2))
+        non_empty_rows.append((c0, c1, c2, c3))
 
     entries: list[ParsedWordEntry] = []
     skipped = 0
 
-    for index, (c0, c1, c2) in enumerate(non_empty_rows):
+    for index, (c0, c1, c2, c3) in enumerate(non_empty_rows):
         if has_multi_col:
-            entry = _extract_entry_from_columns([c0, c1, c2])
+            entry = _extract_entry_from_columns([c0, c1, c2, c3])
         else:
             entry = _parse_single_text_line(c0)
 

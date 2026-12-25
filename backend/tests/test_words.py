@@ -50,6 +50,7 @@ EXPECTED_WORD_ITEM_KEYS = frozenset(
         "word_de",
         "translation_ua",
         "part_of_speech",
+        "partizip_ii",
         "source",
         "state",
         "stability",
@@ -149,6 +150,8 @@ async def test_openapi_schema_mounts_words_routes_under_api_prefix(client: Async
     assert "post" in paths["/api/words/import"]
     assert "/api/words/sync-sheets" in paths
     assert "post" in paths["/api/words/sync-sheets"]
+    assert "/api/words/enrich-partizip" in paths
+    assert "post" in paths["/api/words/enrich-partizip"]
 
     assert "/words" not in paths
     assert "/words/import" not in paths
@@ -165,6 +168,7 @@ async def test_openapi_schema_mounts_words_routes_under_api_prefix(client: Async
             "/api/words/sync-sheets",
             {"sheets_url": f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit"},
         ),
+        ("POST", "/api/words/enrich-partizip", None),
     ],
 )
 @pytest.mark.parametrize(
@@ -1452,3 +1456,95 @@ async def test_import_xlsx_enforces_401_auth_and_strict_user_id_isolation(
     words_b = (await words_client.get("/api/words", headers=headers_b)).json()
     assert {w["word_de"] for w in words_a["items"]} == {"der Zug", "das Buch"}
     assert {w["word_de"] for w in words_b["items"]} == {"die Katze"}
+
+
+async def test_four_column_import_persists_partizip_ii_across_xlsx_csv_and_sheets(
+    words_client: AsyncClient,
+) -> None:
+    headers = build_tma_headers(USER_A_ID)
+
+    # 1. 4-column .xlsx import (verb + empty 3rd/filled 4th + whitespace 4th + ignored 5th)
+    xlsx_bytes = _make_xlsx_bytes(
+        [
+            (
+                "Vocab",
+                [
+                    ["word_de", "translation_ua", "part_of_speech", "partizip_ii", "Notes"],
+                    ["geben", "давати", "verb", "  hat gegeben  ", "ignored col 5"],
+                    ["kommen", "приходити", None, "ist gekommen", "ignored"],
+                    ["der Zug", "потяг", "noun", "   ", "ignored"],
+                ],
+            ),
+        ],
+    )
+    xlsx_resp = await words_client.post(
+        "/api/words/import",
+        headers=headers,
+        files={"file": ("vocab4.xlsx", xlsx_bytes, XLSX_MIME)},
+    )
+    assert xlsx_resp.status_code == 200
+    assert xlsx_resp.json() == {"imported": 3, "duplicates": 0, "skipped": 0}
+
+    # 2. 4-column .csv import
+    csv_bytes = (
+        "word_de,translation_ua,part_of_speech,partizip_ii,extra\n"
+        "Beginnen,починати,verb,hat begonnen,ignored5\n"
+        "schnell,швидкий,adjective,  ,ignored5\n"
+    ).encode()
+    csv_resp = await words_client.post(
+        "/api/words/import",
+        headers=headers,
+        files={"file": ("vocab4.csv", csv_bytes, "text/csv")},
+    )
+    assert csv_resp.status_code == 200
+    assert csv_resp.json() == {"imported": 2, "duplicates": 0, "skipped": 0}
+
+    # 3. 4-column Google Sheets sync (respx-mocked, zero real network calls)
+    sheets_url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit"
+    export_url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv"
+    sheets_csv = (
+        "Word,Translation,Part of speech,Partizip II,Extra\r\n"
+        "fahren,їхати,verb,ist gefahren,ignored\r\n"
+        "das Haus,будинок,noun,,ignored\r\n"
+    )
+    with respx.mock(assert_all_called=True) as mock_http:
+        mock_http.get(export_url).mock(
+            return_value=httpx.Response(
+                200,
+                text=sheets_csv,
+                headers={"content-type": "text/csv; charset=utf-8"},
+            ),
+        )
+        sync_resp = await words_client.post(
+            "/api/words/sync-sheets",
+            headers=headers,
+            json={"sheets_url": sheets_url},
+        )
+    assert sync_resp.status_code == 200
+    assert sync_resp.json() == {"imported": 2, "duplicates": 0, "skipped": 0}
+
+    # Verify GET /api/words returns partizip_ii alongside part_of_speech for every word
+    list_resp = await words_client.get("/api/words", headers=headers)
+    assert list_resp.status_code == 200
+    items = list_resp.json()["items"]
+    assert list_resp.json()["total"] == 7
+    by_word = {item["word_de"]: item for item in items}
+
+    for item in items:
+        assert set(item.keys()) == EXPECTED_WORD_ITEM_KEYS
+
+    assert by_word["geben"]["part_of_speech"] == "verb"
+    assert by_word["geben"]["partizip_ii"] == "hat gegeben"
+    assert by_word["kommen"]["part_of_speech"] is None
+    assert by_word["kommen"]["partizip_ii"] == "ist gekommen"
+    assert by_word["der Zug"]["part_of_speech"] == "noun"
+    assert by_word["der Zug"]["partizip_ii"] is None
+    assert by_word["Beginnen"]["part_of_speech"] == "verb"
+    assert by_word["Beginnen"]["partizip_ii"] == "hat begonnen"
+    assert by_word["schnell"]["part_of_speech"] == "adjective"
+    assert by_word["schnell"]["partizip_ii"] is None
+    assert by_word["fahren"]["part_of_speech"] == "verb"
+    assert by_word["fahren"]["partizip_ii"] == "ist gefahren"
+    assert by_word["das Haus"]["part_of_speech"] == "noun"
+    assert by_word["das Haus"]["partizip_ii"] is None
+
