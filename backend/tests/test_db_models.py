@@ -294,6 +294,9 @@ async def test_postgres_column_types_match_specification(db_session: AsyncSessio
     # Required nullable fields
     assert columns[("decks", "owner_id")][1] == "YES"
     assert columns[("words", "part_of_speech")][1] == "YES"
+    assert columns[("words", "partizip_ii")] == ("text", "YES")
+    assert columns[("words", "cefr_level")] == ("character varying", "YES")
+    assert columns[("words", "example_de")] == ("text", "YES")
     assert columns[("user_word_fsrs", "last_review")][1] == "YES"
     assert columns[("sessions", "target_topic")][1] == "YES"
     for col_name in (
@@ -804,6 +807,39 @@ async def test_check_constraints_reject_invalid_values(db_session: AsyncSession)
     with pytest.raises(IntegrityError):
         await db_session.flush()
     await db_session.rollback()
+
+    # Invalid word cefr_level values rejected by ck_words_cefr_level_valid
+    for idx, bad_cefr in enumerate(("A3", "a1", "", "B1+", "A0", "   ")):
+        db_session.add(
+            Word(
+                deck_id=deck_id,
+                word_de=f"das BadCefr{idx}",
+                translation_ua="невалідний рівень",
+                cefr_level=bad_cefr,
+                source="text",
+            ),
+        )
+        with pytest.raises(IntegrityError):
+            await db_session.flush()
+        await db_session.rollback()
+
+    # Valid word cefr_level values (NULL and A1..C2) and example_de are accepted
+    for idx, valid_cefr in enumerate((None, "A1", "A2", "B1", "B2", "C1", "C2")):
+        db_session.add(
+            Word(
+                deck_id=deck_id,
+                word_de=f"das ValidCefr{idx}",
+                translation_ua="валідний рівень",
+                cefr_level=valid_cefr,
+                example_de=(
+                    f"Das ist ein **ValidCefr{idx}** mit Umlauten äöüß."
+                    if valid_cefr is not None
+                    else None
+                ),
+                source="text",
+            ),
+        )
+    await db_session.commit()
 
     # Invalid session mode / status / total_exercises
     for invalid_session in (

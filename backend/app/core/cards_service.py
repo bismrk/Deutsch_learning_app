@@ -283,6 +283,8 @@ def _build_card_item(card: UserWordFSRS, word: Word, *, now_utc: datetime) -> Ca
         translation_ua=word.translation_ua,
         part_of_speech=word.part_of_speech,
         partizip_ii=word.partizip_ii,
+        cefr_level=word.cefr_level,
+        example_de=word.example_de,
         state=card.state,
         stability=card.stability,
         difficulty=card.difficulty,

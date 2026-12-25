@@ -403,9 +403,7 @@ async def _extract_and_parse_import(
                     detail="Завантажений файл порожній.",
                 )
             suffix = FilePath(upload.filename or "").suffix.lower()
-            upload_content_type = (
-                (upload.content_type or "").split(";", 1)[0].strip().lower()
-            )
+            upload_content_type = (upload.content_type or "").split(";", 1)[0].strip().lower()
             if suffix == ".xls" or (not suffix and upload_content_type == _XLS_MIME_TYPE):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -472,11 +470,7 @@ async def list_words(
             ),
         )
 
-    count_stmt = (
-        select(func.count(Word.id))
-        .join(Deck, Word.deck_id == Deck.id)
-        .where(*filters)
-    )
+    count_stmt = select(func.count(Word.id)).join(Deck, Word.deck_id == Deck.id).where(*filters)
     total = int((await db.execute(count_stmt)).scalar_one())
 
     if total == 0:
@@ -503,6 +497,8 @@ async def list_words(
             translation_ua=word.translation_ua,
             part_of_speech=word.part_of_speech,
             partizip_ii=word.partizip_ii,
+            cefr_level=word.cefr_level,
+            example_de=word.example_de,
             source=word.source,  # type: ignore[arg-type]
             state=card.state if card is not None else 0,
             stability=card.stability if card is not None else 0.0,
@@ -649,7 +645,7 @@ async def enrich_words_partizip(
     now: Annotated[datetime, Depends(get_utc_now)],
     limit: Annotated[int, Query(ge=1, le=500)] = 150,
 ) -> WordEnrichResponse:
-    """Enrich uncategorized user words and verbs lacking Partizip II via batched LLM calls."""
+    """Enrich user words missing POS, Partizip II (verbs), CEFR level, or German example."""
     _, changed = await ensure_user_initialized(db, user_id)
     if changed:
         await db.commit()

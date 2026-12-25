@@ -33,16 +33,21 @@ from app.core.llm_service import (
     LLMUnavailableError,
 )
 from app.core.vocab_enrichment import (
+    ALLOWED_CEFR_LEVELS,
     AUTO_ENRICH_MAX_WORDS,
     DEFAULT_ENRICH_BATCH_SIZE,
+    MAX_EXAMPLE_DE_LENGTH,
     EnrichmentResult,
     WordEnrichmentBatchResponse,
     WordEnrichmentLLMItem,
     build_enrichment_prompts,
     count_words_needing_enrichment,
     enrich_user_vocabulary,
+    normalize_cefr_level,
     normalize_part_of_speech,
+    sanitize_example_de,
     sanitize_partizip_ii,
+    select_word_ids_for_enrichment,
 )
 from app.core.vocab_enrichment import main as cli_main
 from app.db.base import get_db
@@ -175,6 +180,8 @@ async def _add_word(
     translation_ua: str,
     part_of_speech: str | None = None,
     partizip_ii: str | None = None,
+    cefr_level: str | None = None,
+    example_de: str | None = None,
 ) -> Word:
     word = Word(
         deck_id=deck_id,
@@ -182,6 +189,8 @@ async def _add_word(
         translation_ua=translation_ua,
         part_of_speech=part_of_speech,
         partizip_ii=partizip_ii,
+        cefr_level=cefr_level,
+        example_de=example_de,
         source="text",
     )
     db_session.add(word)
@@ -275,16 +284,93 @@ def test_sanitize_partizip_ii(raw: str | None, pos: str | None, expected: str | 
     assert sanitize_partizip_ii(raw, part_of_speech=pos) == expected
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("A1", "A1"),
+        ("A2", "A2"),
+        ("B1", "B1"),
+        ("B2", "B2"),
+        ("C1", "C1"),
+        ("C2", "C2"),
+        ("  b1  ", "B1"),
+        ("a2", "A2"),
+        ("\tc1\n", "C1"),
+        ("c2 ", "C2"),
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("A0", None),
+        ("A3", None),
+        ("B1+", None),
+        ("A1/A2", None),
+        ("intermediate", None),
+        ("B 1", None),
+    ],
+)
+def test_normalize_cefr_level(raw: str | None, expected: str | None) -> None:
+    assert normalize_cefr_level(raw) == expected
+    assert set(ALLOWED_CEFR_LEVELS) == {"A1", "A2", "B1", "B2", "C1", "C2"}
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "Der **Zug** fährt pünktlich ab.",
+            "Der **Zug** fährt pünktlich ab.",
+        ),
+        (
+            "  Ich gehe\n\tzur   großen **Straße**  für eine Übung.\r\n ",
+            "Ich gehe zur großen **Straße** für eine Übung.",
+        ),
+        (
+            "Ärger mit **Öl** und **Übung** auf der Straße.",
+            "Ärger mit **Öl** und **Übung** auf der Straße.",
+        ),
+        ("a" * MAX_EXAMPLE_DE_LENGTH, "a" * MAX_EXAMPLE_DE_LENGTH),
+        ("a" * (MAX_EXAMPLE_DE_LENGTH + 1), None),
+        (None, None),
+        ("", None),
+        ("   \n\t  ", None),
+        ("...", None),
+        ("123", None),
+        ("**123**", None),
+        ("Привіт світ", None),
+    ],
+)
+def test_sanitize_example_de(raw: str | None, expected: str | None) -> None:
+    assert MAX_EXAMPLE_DE_LENGTH == 500
+    assert sanitize_example_de(raw) == expected
+
+
 def test_enrichment_pydantic_schemas_are_strict() -> None:
     valid = WordEnrichmentBatchResponse.model_validate(
         {
             "items": [
-                {"word_id": 1, "part_of_speech": "verb", "partizip_ii": "hat gegeben"},
-                {"word_id": 2, "part_of_speech": "noun", "partizip_ii": None},
+                {
+                    "word_id": 1,
+                    "part_of_speech": "verb",
+                    "partizip_ii": "hat gegeben",
+                    "cefr_level": "A1",
+                    "example_de": "Ich **gebe** dir das Buch.",
+                },
+                {
+                    "word_id": 2,
+                    "part_of_speech": "noun",
+                    "partizip_ii": None,
+                    "cefr_level": "A2",
+                    "example_de": "Der **Zug** kommt gleich.",
+                },
+                {"word_id": 3, "part_of_speech": "other"},
             ],
         },
     )
-    assert len(valid.items) == 2
+    assert len(valid.items) == 3
+    assert valid.items[0].cefr_level == "A1"
+    assert valid.items[0].example_de == "Ich **gebe** dir das Buch."
+    assert valid.items[2].cefr_level is None
+    assert valid.items[2].example_de is None
 
     with pytest.raises(ValidationError):
         WordEnrichmentBatchResponse.model_validate({"items": [], "unexpected": 1})
@@ -300,19 +386,52 @@ def test_enrichment_pydantic_schemas_are_strict() -> None:
     with pytest.raises(ValidationError):
         WordEnrichmentLLMItem.model_validate({"word_id": 1, "part_of_speech": "   "})
 
+    with pytest.raises(ValidationError):
+        WordEnrichmentLLMItem.model_validate(
+            {"word_id": 1, "part_of_speech": "verb", "cefr_level": 1},
+        )
 
-def test_build_enrichment_prompts_instructs_ukrainian_perfekt_and_capitalized_verbs() -> None:
+    with pytest.raises(ValidationError):
+        WordEnrichmentLLMItem.model_validate(
+            {"word_id": 1, "part_of_speech": "verb", "example_de": ["not a string"]},
+        )
+
+
+def test_build_enrichment_prompts_instructs_ukrainian_perfekt_cefr_and_examples() -> None:
     words = [
-        Word(id=10, deck_id=1, word_de="Beginnen", translation_ua="починати", part_of_speech=None),
-        Word(id=11, deck_id=1, word_de="der Zug", translation_ua="потяг", part_of_speech=None),
+        Word(
+            id=10,
+            deck_id=1,
+            word_de="Beginnen",
+            translation_ua="починати",
+            part_of_speech=None,
+            partizip_ii=None,
+            cefr_level=None,
+            example_de=None,
+        ),
+        Word(
+            id=11,
+            deck_id=1,
+            word_de="der Zug",
+            translation_ua="потяг",
+            part_of_speech="noun",
+            partizip_ii=None,
+            cefr_level="A2",
+            example_de=None,
+        ),
     ]
     system_prompt, user_prompt = build_enrichment_prompts(words)
 
     assert "Beginnen" in system_prompt
     assert "hat <Partizip II>" in system_prompt
     assert "ist <Partizip II>" in system_prompt
+    assert "cefr_level" in system_prompt
+    assert "example_de" in system_prompt
+    assert "**...**" in system_prompt
     for pos in ("verb", "noun", "adjective", "adverb", "phrase", "other"):
         assert pos in system_prompt
+    for cefr in ("A1", "A2", "B1", "B2", "C1", "C2"):
+        assert cefr in system_prompt
 
     parsed_words = _extract_prompt_words(user_prompt)
     assert parsed_words == [
@@ -321,12 +440,18 @@ def test_build_enrichment_prompts_instructs_ukrainian_perfekt_and_capitalized_ve
             "word_de": "Beginnen",
             "translation_ua": "починати",
             "part_of_speech": None,
+            "partizip_ii": None,
+            "cefr_level": None,
+            "example_de": None,
         },
         {
             "word_id": 11,
             "word_de": "der Zug",
             "translation_ua": "потяг",
-            "part_of_speech": None,
+            "part_of_speech": "noun",
+            "partizip_ii": None,
+            "cefr_level": "A2",
+            "example_de": None,
         },
     ]
 
@@ -391,9 +516,27 @@ async def test_enrich_service_with_real_llm_service_via_respx_mock(
 
     llm_payload = {
         "items": [
-            {"word_id": w_beginnen.id, "part_of_speech": "VERB", "partizip_ii": "hat begonnen"},
-            {"word_id": w_kommen.id, "part_of_speech": "verb", "partizip_ii": "ist gekommen"},
-            {"word_id": w_zug.id, "part_of_speech": "Noun", "partizip_ii": "hat Zug"},
+            {
+                "word_id": w_beginnen.id,
+                "part_of_speech": "VERB",
+                "partizip_ii": "hat begonnen",
+                "cefr_level": " a1 ",
+                "example_de": "Der Kurs **beginnt** heute um neun Uhr.",
+            },
+            {
+                "word_id": w_kommen.id,
+                "part_of_speech": "verb",
+                "partizip_ii": "ist gekommen",
+                "cefr_level": "A1",
+                "example_de": "Er ist pünktlich **gekommen**.",
+            },
+            {
+                "word_id": w_zug.id,
+                "part_of_speech": "Noun",
+                "partizip_ii": "hat Zug",
+                "cefr_level": "A2",
+                "example_de": "Der **Zug** fährt gleich ab.",
+            },
         ],
     }
 
@@ -446,21 +589,28 @@ async def test_enrich_service_with_real_llm_service_via_respx_mock(
     assert w_beginnen.translation_ua == "починати"
     assert w_beginnen.part_of_speech == "verb"
     assert w_beginnen.partizip_ii == "hat begonnen"
+    assert w_beginnen.cefr_level == "A1"
+    assert w_beginnen.example_de == "Der Kurs **beginnt** heute um neun Uhr."
 
+    # Already non-empty part_of_speech ("  Verb  ") is NOT overwritten while still treated as verb
     assert w_kommen.word_de == "Kommen"
-    assert w_kommen.part_of_speech == "verb"
+    assert w_kommen.part_of_speech == "  Verb  "
     assert w_kommen.partizip_ii == "ist gekommen"
+    assert w_kommen.cefr_level == "A1"
+    assert w_kommen.example_de == "Er ist pünktlich **gekommen**."
 
     assert w_zug.word_de == "der Zug"
     assert w_zug.part_of_speech == "noun"
     assert w_zug.partizip_ii is None
+    assert w_zug.cefr_level == "A2"
+    assert w_zug.example_de == "Der **Zug** fährt gleich ab."
 
 
 async def test_enrich_service_idempotent_zero_calls_when_nothing_to_enrich(
     db_session: AsyncSession,
 ) -> None:
     _, deck = await _seed_user_and_deck(db_session, USER_A_ID)
-    # Already-classified non-verb (partizip_ii is NULL) + already-enriched verb
+    # Already-complete non-verb (partizip_ii is NULL) + already-complete verb (all 4 fields)
     await _add_word(
         db_session,
         deck_id=deck.id,
@@ -468,6 +618,8 @@ async def test_enrich_service_idempotent_zero_calls_when_nothing_to_enrich(
         translation_ua="стіл",
         part_of_speech="noun",
         partizip_ii=None,
+        cefr_level="A1",
+        example_de="Der **Tisch** ist aus Holz.",
     )
     await _add_word(
         db_session,
@@ -476,6 +628,8 @@ async def test_enrich_service_idempotent_zero_calls_when_nothing_to_enrich(
         translation_ua="давати",
         part_of_speech="verb",
         partizip_ii="hat gegeben",
+        cefr_level="A1",
+        example_de="Ich **gebe** dir das Buch.",
     )
     await db_session.commit()
 
@@ -490,6 +644,204 @@ async def test_enrich_service_idempotent_zero_calls_when_nothing_to_enrich(
     )
     assert result == EnrichmentResult(processed=0, verbs_updated=0, remaining=0)
     assert fake_llm.calls == []
+
+
+async def test_enrich_service_never_overwrites_existing_fields_and_backfills_only_missing(
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_and_deck(db_session, USER_A_ID)
+
+    # 1. Existing verb with POS + Partizip II already filled -> only cefr_level & example_de filled
+    w_legacy_verb = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="geben",
+        translation_ua="давати",
+        part_of_speech="verb",
+        partizip_ii="hat gegeben",
+        cefr_level=None,
+        example_de=None,
+    )
+    # 2. Existing noun with POS + cefr_level already filled -> only example_de filled, no partizip
+    w_legacy_noun = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="der Zug",
+        translation_ua="потяг",
+        part_of_speech="noun",
+        partizip_ii=None,
+        cefr_level="A2",
+        example_de=None,
+    )
+    # 3. Existing adjective with POS + example_de filled -> only cefr_level filled
+    w_legacy_adj = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="schnell",
+        translation_ua="швидкий",
+        part_of_speech="adjective",
+        partizip_ii=None,
+        cefr_level=None,
+        example_de="Das Auto ist **schnell**.",
+    )
+    # 4. Word with whitespace-only fields -> treated as missing and filled completely
+    w_blank_fields = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="laufen",
+        translation_ua="бігати",
+        part_of_speech="   ",
+        partizip_ii=" \t ",
+        cefr_level=None,
+        example_de=" \n ",
+    )
+    await db_session.commit()
+
+    selected = await select_word_ids_for_enrichment(db_session, user_id=USER_A_ID)
+    assert selected == [w_legacy_verb.id, w_legacy_noun.id, w_legacy_adj.id, w_blank_fields.id]
+
+    def _conflicting_llm(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        # Verify existing fields are sent in user prompt as context
+        by_id = {entry["word_id"]: entry for entry in batch}
+        assert by_id[w_legacy_verb.id]["part_of_speech"] == "verb"
+        assert by_id[w_legacy_verb.id]["partizip_ii"] == "hat gegeben"
+        assert by_id[w_legacy_noun.id]["cefr_level"] == "A2"
+        assert by_id[w_legacy_adj.id]["example_de"] == "Das Auto ist **schnell**."
+
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=w_legacy_verb.id,
+                    part_of_speech="noun",  # conflicting -> MUST NOT overwrite
+                    partizip_ii="ist gegeben",  # conflicting -> MUST NOT overwrite
+                    cefr_level="a1",
+                    example_de="Ich **gebe** dir heute ein Buch.",
+                ),
+                # Duplicate word_id for w_legacy_verb -> MUST be ignored
+                WordEnrichmentLLMItem(
+                    word_id=w_legacy_verb.id,
+                    part_of_speech="other",
+                    partizip_ii="hat falsch",
+                    cefr_level="C2",
+                    example_de="Zweiter Versuch.",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_legacy_noun.id,
+                    part_of_speech="verb",  # conflicting -> MUST NOT overwrite
+                    partizip_ii="hat gezogen",  # MUST NOT be written for existing noun
+                    cefr_level="C1",  # conflicting -> MUST NOT overwrite existing A2
+                    example_de="Der **Zug** nach Berlin fährt gleich ab.",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_legacy_adj.id,
+                    part_of_speech="adverb",  # conflicting -> MUST NOT overwrite
+                    partizip_ii=None,
+                    cefr_level="  a1 ",
+                    example_de="Er läuft sehr **schnell**.",  # conflicting -> MUST NOT overwrite
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_blank_fields.id,
+                    part_of_speech="verb",
+                    partizip_ii="ist gelaufen",
+                    cefr_level="A2",
+                    example_de="Sie ist im Park **gelaufen**.",
+                ),
+            ],
+        )
+
+    fake_llm = FakeEnrichmentLLM(handler=_conflicting_llm)
+    result = await enrich_user_vocabulary(
+        db_session,
+        fake_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    # Only w_blank_fields received a newly filled partizip_ii -> verbs_updated == 1 (NOT 2!)
+    assert result == EnrichmentResult(processed=4, verbs_updated=1, remaining=0)
+
+    for w in (w_legacy_verb, w_legacy_noun, w_legacy_adj, w_blank_fields):
+        await db_session.refresh(w)
+
+    assert w_legacy_verb.word_de == "geben"
+    assert w_legacy_verb.translation_ua == "давати"
+    assert w_legacy_verb.part_of_speech == "verb"
+    assert w_legacy_verb.partizip_ii == "hat gegeben"
+    assert w_legacy_verb.cefr_level == "A1"
+    assert w_legacy_verb.example_de == "Ich **gebe** dir heute ein Buch."
+
+    assert w_legacy_noun.part_of_speech == "noun"
+    assert w_legacy_noun.partizip_ii is None
+    assert w_legacy_noun.cefr_level == "A2"
+    assert w_legacy_noun.example_de == "Der **Zug** nach Berlin fährt gleich ab."
+
+    assert w_legacy_adj.part_of_speech == "adjective"
+    assert w_legacy_adj.partizip_ii is None
+    assert w_legacy_adj.cefr_level == "A1"
+    assert w_legacy_adj.example_de == "Das Auto ist **schnell**."
+
+    assert w_blank_fields.part_of_speech == "verb"
+    assert w_blank_fields.partizip_ii == "ist gelaufen"
+    assert w_blank_fields.cefr_level == "A2"
+    assert w_blank_fields.example_de == "Sie ist im Park **gelaufen**."
+
+
+async def test_enrich_service_sanitizes_invalid_cefr_and_example_without_db_error(
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_and_deck(db_session, USER_A_ID)
+    w_bad_cefr = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="das Haus",
+        translation_ua="будинок",
+    )
+    w_bad_example = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="die Straße",
+        translation_ua="вулиця",
+    )
+    await db_session.commit()
+
+    def _invalid_metadata_llm(
+        _batch: list[dict[str, Any]],
+        _idx: int,
+    ) -> WordEnrichmentBatchResponse:
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=w_bad_cefr.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="A3",  # invalid CEFR -> sanitized to None
+                    example_de="Das **Haus** ist groß.",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_bad_example.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de="12345...",  # no Latin/German letters -> sanitized to None
+                ),
+            ],
+        )
+
+    fake_llm = FakeEnrichmentLLM(handler=_invalid_metadata_llm)
+    result = await enrich_user_vocabulary(
+        db_session,
+        fake_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    # Both still miss one field (cefr_level / example_de) -> remaining == 2
+    assert result == EnrichmentResult(processed=2, verbs_updated=0, remaining=2)
+
+    await db_session.refresh(w_bad_cefr)
+    await db_session.refresh(w_bad_example)
+    assert w_bad_cefr.part_of_speech == "noun"
+    assert w_bad_cefr.cefr_level is None
+    assert w_bad_cefr.example_de == "Das **Haus** ist groß."
+    assert w_bad_example.part_of_speech == "noun"
+    assert w_bad_example.cefr_level == "A1"
+    assert w_bad_example.example_de is None
 
 
 async def test_enrich_service_batching_and_partial_commit_on_mid_run_llm_failure(
@@ -520,6 +872,8 @@ async def test_enrich_service_batching_and_partial_commit_on_mid_run_llm_failure
                     word_id=item["word_id"],
                     part_of_speech="verb" if item["word_id"] % 2 == 0 else "noun",
                     partizip_ii="hat getestet" if item["word_id"] % 2 == 0 else None,
+                    cefr_level="A2",
+                    example_de=f"Das ist **{item['word_de']}** im Satz.",
                 )
                 for item in batch
             ],
@@ -571,10 +925,10 @@ async def test_enrich_endpoint_success_idempotency_limit_and_auth_modes(
 
     def _classify(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
         mapping = {
-            "Beginnen": ("verb", "hat begonnen"),
-            "Kommen": ("verb", "ist gekommen"),
-            "der Zug": ("noun", None),
-            "schnell": ("adjective", None),
+            "Beginnen": ("verb", "hat begonnen", "A1", "Der Kurs **beginnt** morgen."),
+            "Kommen": ("verb", "ist gekommen", "A1", "Sie ist spät **gekommen**."),
+            "der Zug": ("noun", None, "A2", "Der **Zug** hat Verspätung."),
+            "schnell": ("adjective", None, "A1", "Das Fahrrad ist **schnell**."),
         }
         return WordEnrichmentBatchResponse(
             items=[
@@ -582,6 +936,8 @@ async def test_enrich_endpoint_success_idempotency_limit_and_auth_modes(
                     word_id=item["word_id"],
                     part_of_speech=mapping[item["word_de"]][0],
                     partizip_ii=mapping[item["word_de"]][1],
+                    cefr_level=mapping[item["word_de"]][2],
+                    example_de=mapping[item["word_de"]][3],
                 )
                 for item in batch
             ],
@@ -638,18 +994,26 @@ async def test_enrich_endpoint_success_idempotency_limit_and_auth_modes(
         assert resp_3.json() == {"processed": 0, "verbs_updated": 0, "remaining": 0}
         assert len(fake_llm.calls) == 2
 
-        # Verify GET /api/words reflects updated partizip_ii and untouched word_de/translation_ua
+        # Verify GET /api/words reflects updated metadata and untouched word_de/translation_ua
         list_resp = await client.get("/api/words", headers=build_tma_headers(USER_A_ID))
         assert list_resp.status_code == 200
         by_word = {item["word_de"]: item for item in list_resp.json()["items"]}
         assert by_word["Beginnen"]["part_of_speech"] == "verb"
         assert by_word["Beginnen"]["partizip_ii"] == "hat begonnen"
+        assert by_word["Beginnen"]["cefr_level"] == "A1"
+        assert by_word["Beginnen"]["example_de"] == "Der Kurs **beginnt** morgen."
         assert by_word["Kommen"]["part_of_speech"] == "verb"
         assert by_word["Kommen"]["partizip_ii"] == "ist gekommen"
+        assert by_word["Kommen"]["cefr_level"] == "A1"
+        assert by_word["Kommen"]["example_de"] == "Sie ist spät **gekommen**."
         assert by_word["der Zug"]["part_of_speech"] == "noun"
         assert by_word["der Zug"]["partizip_ii"] is None
+        assert by_word["der Zug"]["cefr_level"] == "A2"
+        assert by_word["der Zug"]["example_de"] == "Der **Zug** hat Verspätung."
         assert by_word["schnell"]["part_of_speech"] == "adjective"
         assert by_word["schnell"]["partizip_ii"] is None
+        assert by_word["schnell"]["cefr_level"] == "A1"
+        assert by_word["schnell"]["example_de"] == "Das Fahrrad ist **schnell**."
 
     user_a = await db_session.get(User, USER_A_ID)
     assert user_a is not None
@@ -693,27 +1057,37 @@ async def test_enrich_endpoint_user_isolation_shared_decks_and_foreign_word_id_d
                     word_id=w_a.id,
                     part_of_speech="verb",
                     partizip_ii="hat gegeben",
+                    cefr_level="A1",
+                    example_de="Ich **gebe** dir das Buch.",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_a_bad_fmt.id,
                     part_of_speech="verb",
                     partizip_ii="gelesen",  # invalid: missing hat/ist -> must sanitize to None
+                    cefr_level="A1",
+                    example_de="Ich **lese** ein Buch.",
                 ),
                 # Foreign / shared / nonexistent word_ids injected by LLM MUST be ignored
                 WordEnrichmentLLMItem(
                     word_id=w_b.id,
                     part_of_speech="verb",
                     partizip_ii="ist gegangen",
+                    cefr_level="A1",
+                    example_de="Er **geht** nach Hause.",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_shared.id,
                     part_of_speech="verb",
                     partizip_ii="hat gemacht",
+                    cefr_level="A1",
+                    example_de="Sie **macht** Sport.",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=999_999_999,
                     part_of_speech="verb",
                     partizip_ii="hat erfunden",
+                    cefr_level="C1",
+                    example_de="Das ist **erfunden**.",
                 ),
             ],
         )
@@ -747,8 +1121,38 @@ async def test_enrich_endpoint_user_isolation_shared_decks_and_foreign_word_id_d
     # User B and shared deck rows are completely untouched
     assert w_b.part_of_speech is None
     assert w_b.partizip_ii is None
+    assert w_b.cefr_level is None
+    assert w_b.example_de is None
     assert w_shared.part_of_speech is None
     assert w_shared.partizip_ii is None
+    assert w_shared.cefr_level is None
+    assert w_shared.example_de is None
+
+
+async def test_enrich_endpoint_empty_user_makes_zero_llm_calls_and_keeps_quota_untouched(
+    db_session: AsyncSession,
+) -> None:
+    def _forbid(_batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        raise AssertionError("LLM must not be called for a user with no words")
+
+    fake_llm = FakeEnrichmentLLM(handler=_forbid)
+    test_app = _build_test_client_app(db_session, llm_override=fake_llm)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=test_app),
+        base_url="http://testserver",
+    ) as client:
+        resp = await client.post(
+            "/api/words/enrich-partizip",
+            headers=build_tma_headers(USER_A_ID),
+        )
+
+    assert resp.status_code == 200
+    assert resp.json() == {"processed": 0, "verbs_updated": 0, "remaining": 0}
+    assert fake_llm.calls == []
+    user_a = await db_session.get(User, USER_A_ID)
+    assert user_a is not None
+    assert user_a.daily_llm_calls == 0
 
 
 async def test_enrich_endpoint_quota_429_preserves_already_committed_batch(
@@ -779,6 +1183,8 @@ async def test_enrich_endpoint_quota_429_preserves_already_committed_batch(
                     word_id=item["word_id"],
                     part_of_speech="verb",
                     partizip_ii="hat gemacht",
+                    cefr_level="A1",
+                    example_de=f"Ich **mache** {item['word_de']}.",
                 )
                 for item in batch
             ],
@@ -868,6 +1274,8 @@ async def test_import_auto_enriches_up_to_one_batch_when_llm_configured(
                     word_id=item["word_id"],
                     part_of_speech="verb",
                     partizip_ii="hat geübt",
+                    cefr_level="A2",
+                    example_de=f"Ich habe **{item['word_de']}** geübt.",
                 )
                 for item in batch
             ],
@@ -897,6 +1305,30 @@ async def test_import_auto_enriches_up_to_one_batch_when_llm_configured(
     assert len(fake_llm.calls) == 1
     assert len(fake_llm.calls[0]) == AUTO_ENRICH_MAX_WORDS
     assert await count_words_needing_enrichment(db_session, user_id=USER_A_ID) == 5
+
+    all_words = (
+        (
+            await db_session.execute(
+                select(Word)
+                .join(Deck, Word.deck_id == Deck.id)
+                .where(Deck.owner_id == USER_A_ID)
+                .order_by(Word.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(all_words) == 35
+    for enriched in all_words[:30]:
+        assert enriched.part_of_speech == "verb"
+        assert enriched.partizip_ii == "hat geübt"
+        assert enriched.cefr_level == "A2"
+        assert enriched.example_de == f"Ich habe **{enriched.word_de}** geübt."
+    for pending in all_words[30:]:
+        assert pending.part_of_speech is None
+        assert pending.partizip_ii is None
+        assert pending.cefr_level is None
+        assert pending.example_de is None
 
 
 async def test_import_and_sync_sheets_never_fail_when_llm_fails_or_unconfigured_or_quota_hit(
@@ -988,29 +1420,44 @@ async def test_import_and_sync_sheets_never_fail_when_llm_fails_or_unconfigured_
 
     # Verify all 3 imported/synced words and their FSRS cards are intact in DB
     words = (
-        await db_session.execute(
-            select(Word).join(Deck, Word.deck_id == Deck.id).where(Deck.owner_id == USER_A_ID),
+        (
+            await db_session.execute(
+                select(Word).join(Deck, Word.deck_id == Deck.id).where(Deck.owner_id == USER_A_ID),
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert {w.word_de for w in words} == {"geben", "kommen", "fahren"}
     fsrs_cards = (
-        await db_session.execute(
-            select(UserWordFSRS).where(UserWordFSRS.user_id == USER_A_ID),
+        (
+            await db_session.execute(
+                select(UserWordFSRS).where(UserWordFSRS.user_id == USER_A_ID),
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert len(fsrs_cards) == 3
 
 
-async def test_sync_sheets_auto_enriches_new_words_and_skips_already_complete_4col_rows(
+async def test_sync_sheets_auto_enriches_all_four_fields_without_overwriting_4col_rows(
     db_session: AsyncSession,
 ) -> None:
     def _classify(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        mapping = {
+            "geben": ("noun", "ist gegeben", "A1", "Ich **gebe** dir das Buch."),
+            "der Zug": ("verb", "hat gezogen", "A2", "Der **Zug** kommt pünktlich."),
+            "lesen": ("verb", "hat gelesen", "A1", "Ich **lese** eine Zeitung."),
+        }
         return WordEnrichmentBatchResponse(
             items=[
                 WordEnrichmentLLMItem(
                     word_id=item["word_id"],
-                    part_of_speech="verb",
-                    partizip_ii="hat gelesen",
+                    part_of_speech=mapping[item["word_de"]][0],
+                    partizip_ii=mapping[item["word_de"]][1],
+                    cefr_level=mapping[item["word_de"]][2],
+                    example_de=mapping[item["word_de"]][3],
                 )
                 for item in batch
             ],
@@ -1051,14 +1498,24 @@ async def test_sync_sheets_auto_enriches_new_words_and_skips_already_complete_4c
             assert sync_resp.status_code == 200
             assert sync_resp.json() == {"imported": 3, "duplicates": 0, "skipped": 0}
 
-            # Only "lesen" needed enrichment — "geben" and "der Zug" were NOT sent to LLM!
+            # All 3 newly synced words need cefr_level & example_de, sent in 1 batch
             assert len(fake_llm.calls) == 1
-            assert [w["word_de"] for w in fake_llm.calls[0]] == ["lesen"]
+            assert [w["word_de"] for w in fake_llm.calls[0]] == ["geben", "der Zug", "lesen"]
 
             list_resp = await client.get("/api/words", headers=build_tma_headers(USER_A_ID))
             by_word = {item["word_de"]: item for item in list_resp.json()["items"]}
+            # Already-imported POS & Partizip II preserved, cefr_level & example_de filled!
+            assert by_word["geben"]["part_of_speech"] == "verb"
             assert by_word["geben"]["partizip_ii"] == "hat gegeben"
+            assert by_word["geben"]["cefr_level"] == "A1"
+            assert by_word["geben"]["example_de"] == "Ich **gebe** dir das Buch."
+
             assert by_word["der Zug"]["part_of_speech"] == "noun"
             assert by_word["der Zug"]["partizip_ii"] is None
+            assert by_word["der Zug"]["cefr_level"] == "A2"
+            assert by_word["der Zug"]["example_de"] == "Der **Zug** kommt pünktlich."
+
             assert by_word["lesen"]["part_of_speech"] == "verb"
             assert by_word["lesen"]["partizip_ii"] == "hat gelesen"
+            assert by_word["lesen"]["cefr_level"] == "A1"
+            assert by_word["lesen"]["example_de"] == "Ich **lese** eine Zeitung."

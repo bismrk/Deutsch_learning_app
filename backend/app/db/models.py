@@ -123,9 +123,7 @@ class Deck(Base):
     """Vocabulary deck belonging to a user or shared globally (owner_id IS NULL)."""
 
     __tablename__ = "decks"
-    __table_args__ = (
-        CheckConstraint("level IN ('A1', 'A2', 'B1', 'mixed')", name="level_valid"),
-    )
+    __table_args__ = (CheckConstraint("level IN ('A1', 'A2', 'B1', 'mixed')", name="level_valid"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     owner_id: Mapped[int | None] = mapped_column(
@@ -158,6 +156,10 @@ class Word(Base):
             "source IN ('text', 'file', 'sheets', 'system')",
             name="source_valid",
         ),
+        CheckConstraint(
+            "cefr_level IS NULL OR cefr_level IN ('A1', 'A2', 'B1', 'B2', 'C1', 'C2')",
+            name="cefr_level_valid",
+        ),
         Index(
             "uq_words_deck_id_word_de_normalized",
             "deck_id",
@@ -176,6 +178,8 @@ class Word(Base):
     translation_ua: Mapped[str] = mapped_column(Text, nullable=False)
     part_of_speech: Mapped[str | None] = mapped_column(Text, nullable=True)
     partizip_ii: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cefr_level: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    example_de: Mapped[str | None] = mapped_column(Text, nullable=True)
     source: Mapped[str] = mapped_column(
         String(16),
         nullable=False,

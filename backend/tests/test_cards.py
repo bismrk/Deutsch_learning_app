@@ -53,6 +53,8 @@ EXPECTED_CARD_ITEM_KEYS = frozenset(
         "translation_ua",
         "part_of_speech",
         "partizip_ii",
+        "cefr_level",
+        "example_de",
         "state",
         "stability",
         "difficulty",
@@ -174,6 +176,8 @@ async def _add_word_card(
     translation_ua: str,
     part_of_speech: str | None = "noun",
     partizip_ii: str | None = None,
+    cefr_level: str | None = None,
+    example_de: str | None = None,
     state: int = 0,
     stability: float = 0.0,
     difficulty: float = 0.0,
@@ -188,6 +192,8 @@ async def _add_word_card(
         translation_ua=translation_ua,
         part_of_speech=part_of_speech,
         partizip_ii=partizip_ii,
+        cefr_level=cefr_level,
+        example_de=example_de,
         source="text",
     )
     db_session.add(word)
@@ -1231,6 +1237,94 @@ async def test_get_next_card_returns_partizip_ii_alongside_part_of_speech(
     assert noun_card["word_de"] == "der Zug"
     assert noun_card["part_of_speech"] == "noun"
     assert noun_card["partizip_ii"] is None
+    assert noun_card["cefr_level"] is None
+    assert noun_card["example_de"] is None
+
+
+async def test_get_next_card_returns_cefr_level_and_example_de_preserving_bold_markers(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_with_deck(db_session, USER_A_ID)
+    _, deck_b = await _seed_user_with_deck(db_session, USER_B_ID)
+
+    example_text = "Ich habe dir das **Buch** über die große Straße gegeben."
+    w_enriched, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="das Buch",
+        translation_ua="книга",
+        part_of_speech="noun",
+        partizip_ii=None,
+        cefr_level="A2",
+        example_de=example_text,
+        state=0,
+        reps=0,
+    )
+    w_plain, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="die Lampe",
+        translation_ua="лампа",
+        part_of_speech="noun",
+        partizip_ii=None,
+        cefr_level=None,
+        example_de=None,
+        state=0,
+        reps=0,
+    )
+    await _add_word_card(
+        db_session,
+        user_id=USER_B_ID,
+        deck_id=deck_b.id,
+        word_de="der Schlüssel",
+        translation_ua="ключ",
+        part_of_speech="noun",
+        cefr_level="B2",
+        example_de="Wo ist mein **Schlüssel**?",
+        state=0,
+        reps=0,
+    )
+    await db_session.commit()
+    assert w_enriched.id < w_plain.id
+
+    # TMA auth returns populated cefr_level & example_de verbatim (with **...** and umlauts/ß)
+    resp_enriched = await cards_client.get(
+        "/api/cards/next",
+        headers=build_tma_headers(USER_A_ID),
+    )
+    assert resp_enriched.status_code == 200
+    card_1 = resp_enriched.json()["card"]
+    assert set(card_1.keys()) == EXPECTED_CARD_ITEM_KEYS
+    assert card_1["word_id"] == w_enriched.id
+    assert card_1["cefr_level"] == "A2"
+    assert card_1["example_de"] == example_text
+
+    # Bot auth returns null cefr_level & example_de when absent
+    resp_plain = await cards_client.get(
+        "/api/cards/next",
+        headers=build_bot_headers(USER_A_ID),
+        params={"exclude_word_id": w_enriched.id},
+    )
+    assert resp_plain.status_code == 200
+    card_2 = resp_plain.json()["card"]
+    assert set(card_2.keys()) == EXPECTED_CARD_ITEM_KEYS
+    assert card_2["word_id"] == w_plain.id
+    assert card_2["cefr_level"] is None
+    assert card_2["example_de"] is None
+
+    # User B sees only their own card metadata
+    resp_b = await cards_client.get(
+        "/api/cards/next",
+        headers=build_tma_headers(USER_B_ID),
+    )
+    assert resp_b.status_code == 200
+    card_b = resp_b.json()["card"]
+    assert card_b["word_de"] == "der Schlüssel"
+    assert card_b["cefr_level"] == "B2"
+    assert card_b["example_de"] == "Wo ist mein **Schlüssel**?"
 
 
 # ---------------------------------------------------------------------------

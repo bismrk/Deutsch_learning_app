@@ -51,6 +51,8 @@ EXPECTED_WORD_ITEM_KEYS = frozenset(
         "translation_ua",
         "part_of_speech",
         "partizip_ii",
+        "cefr_level",
+        "example_de",
         "source",
         "state",
         "stability",
@@ -222,9 +224,7 @@ async def test_get_words_empty_state_and_auto_initializes_profile_and_deck(
     auth_mode: str,
 ) -> None:
     user_id = USER_A_ID if auth_mode == "tma" else USER_B_ID
-    headers = (
-        build_tma_headers(user_id) if auth_mode == "tma" else build_bot_headers(user_id)
-    )
+    headers = build_tma_headers(user_id) if auth_mode == "tma" else build_bot_headers(user_id)
 
     response = await words_client.get("/api/words", headers=headers)
     assert response.status_code == 200
@@ -233,9 +233,7 @@ async def test_get_words_empty_state_and_auto_initializes_profile_and_deck(
     user = await db_session.get(User, user_id)
     assert user is not None
 
-    decks = (
-        await db_session.execute(select(Deck).where(Deck.owner_id == user_id))
-    ).scalars().all()
+    decks = (await db_session.execute(select(Deck).where(Deck.owner_id == user_id))).scalars().all()
     assert len(decks) == 1
     assert decks[0].title == DEFAULT_DECK_TITLE
     assert decks[0].level == DEFAULT_DECK_LEVEL
@@ -251,8 +249,8 @@ async def test_delete_import_and_sync_auto_initialize_on_first_access(
     assert del_resp.status_code == 404
     assert await db_session.get(User, user_1) is not None
     decks_1 = (
-        await db_session.execute(select(Deck).where(Deck.owner_id == user_1))
-    ).scalars().all()
+        (await db_session.execute(select(Deck).where(Deck.owner_id == user_1))).scalars().all()
+    )
     assert len(decks_1) == 1
     assert decks_1[0].title == DEFAULT_DECK_TITLE
 
@@ -276,8 +274,8 @@ async def test_delete_import_and_sync_auto_initialize_on_first_access(
     assert sync_resp.status_code == 400
     assert await db_session.get(User, user_3) is not None
     decks_3 = (
-        await db_session.execute(select(Deck).where(Deck.owner_id == user_3))
-    ).scalars().all()
+        (await db_session.execute(select(Deck).where(Deck.owner_id == user_3))).scalars().all()
+    )
     assert len(decks_3) == 1
     assert decks_3[0].title == DEFAULT_DECK_TITLE
 
@@ -1064,7 +1062,7 @@ async def test_import_form_text_allows_1_2_mib_rejects_over_2_mib_with_413_and_m
     bad_boundary = await words_client.post(
         "/api/words/import",
         headers={**headers, "Content-Type": "multipart/form-data; boundary=broken"},
-        content=b"--not-the-boundary\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nhi",
+        content=b'--not-the-boundary\r\nContent-Disposition: form-data; name="text"\r\n\r\nhi',
     )
     assert bad_boundary.status_code == 400
     assert "multipart" in bad_boundary.json()["detail"].lower()
@@ -1173,9 +1171,7 @@ async def test_import_xlsx_persists_words_dedup_fsrs_and_skips_utf8_decode(
     filename: str,
 ) -> None:
     user_id = USER_A_ID if auth_mode == "tma" else USER_B_ID
-    headers = (
-        build_tma_headers(user_id) if auth_mode == "tma" else build_bot_headers(user_id)
-    )
+    headers = build_tma_headers(user_id) if auth_mode == "tma" else build_bot_headers(user_id)
 
     # Ensure decode_utf8_bytes is NEVER called when uploading .xlsx
     def fail_decode(_data: bytes) -> str:
@@ -1532,6 +1528,8 @@ async def test_four_column_import_persists_partizip_ii_across_xlsx_csv_and_sheet
 
     for item in items:
         assert set(item.keys()) == EXPECTED_WORD_ITEM_KEYS
+        assert item["cefr_level"] is None
+        assert item["example_de"] is None
 
     assert by_word["geben"]["part_of_speech"] == "verb"
     assert by_word["geben"]["partizip_ii"] == "hat gegeben"
@@ -1548,3 +1546,71 @@ async def test_four_column_import_persists_partizip_ii_across_xlsx_csv_and_sheet
     assert by_word["das Haus"]["part_of_speech"] == "noun"
     assert by_word["das Haus"]["partizip_ii"] is None
 
+
+async def test_get_words_returns_cefr_level_and_example_de_with_user_isolation(
+    words_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    user_a = User(telegram_id=USER_A_ID)
+    user_b = User(telegram_id=USER_B_ID)
+    db_session.add_all([user_a, user_b])
+    await db_session.flush()
+
+    deck_a = Deck(owner_id=USER_A_ID, title=DEFAULT_DECK_TITLE, level=DEFAULT_DECK_LEVEL)
+    deck_b = Deck(owner_id=USER_B_ID, title=DEFAULT_DECK_TITLE, level=DEFAULT_DECK_LEVEL)
+    db_session.add_all([deck_a, deck_b])
+    await db_session.flush()
+
+    w_a_enriched = Word(
+        deck_id=deck_a.id,
+        word_de="die Entscheidung",
+        translation_ua="рішення",
+        part_of_speech="noun",
+        cefr_level="B1",
+        example_de="Das war eine wichtige **Entscheidung** für uns.",
+        source="text",
+    )
+    w_a_plain = Word(
+        deck_id=deck_a.id,
+        word_de="der Tisch",
+        translation_ua="стіл",
+        part_of_speech="noun",
+        cefr_level=None,
+        example_de=None,
+        source="text",
+    )
+    w_b_only = Word(
+        deck_id=deck_b.id,
+        word_de="der Fortschritt",
+        translation_ua="прогрес",
+        part_of_speech="noun",
+        cefr_level="B2",
+        example_de="Der **Fortschritt** ist deutlich sichtbar.",
+        source="text",
+    )
+    db_session.add_all([w_a_enriched, w_a_plain, w_b_only])
+    await db_session.commit()
+
+    # TMA auth for User A
+    resp_tma = await words_client.get("/api/words", headers=build_tma_headers(USER_A_ID))
+    assert resp_tma.status_code == 200
+    payload = resp_tma.json()
+    assert payload["total"] == 2
+    by_word = {item["word_de"]: item for item in payload["items"]}
+    assert set(by_word.keys()) == {"die Entscheidung", "der Tisch"}
+    assert by_word["die Entscheidung"]["cefr_level"] == "B1"
+    assert (
+        by_word["die Entscheidung"]["example_de"]
+        == "Das war eine wichtige **Entscheidung** für uns."
+    )
+    assert by_word["der Tisch"]["cefr_level"] is None
+    assert by_word["der Tisch"]["example_de"] is None
+
+    # Bot auth for User B sees only User B's word
+    resp_bot = await words_client.get("/api/words", headers=build_bot_headers(USER_B_ID))
+    assert resp_bot.status_code == 200
+    payload_b = resp_bot.json()
+    assert payload_b["total"] == 1
+    assert payload_b["items"][0]["word_de"] == "der Fortschritt"
+    assert payload_b["items"][0]["cefr_level"] == "B2"
+    assert payload_b["items"][0]["example_de"] == "Der **Fortschritt** ist deutlich sichtbar."

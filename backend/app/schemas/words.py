@@ -18,6 +18,8 @@ class WordItemResponse(BaseModel):
     translation_ua: str
     part_of_speech: str | None
     partizip_ii: str | None = None
+    cefr_level: str | None = None
+    example_de: str | None = None
     source: WordSource
     state: int
     stability: float

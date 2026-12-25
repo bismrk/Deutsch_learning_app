@@ -1,4 +1,4 @@
-"""Batch LLM vocabulary enrichment service for part_of_speech and German Partizip II."""
+"""Batch LLM vocabulary enrichment service for POS, Partizip II, CEFR level, and examples."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ENRICH_BATCH_SIZE = 30
 AUTO_ENRICH_MAX_WORDS = 30
+MAX_EXAMPLE_DE_LENGTH = 500
 
 ALLOWED_PARTS_OF_SPEECH = frozenset(
     {
@@ -38,42 +39,64 @@ ALLOWED_PARTS_OF_SPEECH = frozenset(
         "other",
     },
 )
+ALLOWED_CEFR_LEVELS = frozenset({"A1", "A2", "B1", "B2", "C1", "C2"})
 
+_WHITESPACE_CHARS = " \t\r\n"
 _PARTIZIP_II_RE = re.compile(r"^(hat|ist)\s+(.+)$", re.IGNORECASE)
 _HAS_LETTER_RE = re.compile(r"[A-Za-zÄÖÜäöüß]")
 
 _ENRICHMENT_SYSTEM_PROMPT = (
     "Ти — лінгвістичний асистент для українського тренажера німецької мови.\n"
-    "Твоє завдання — для кожного переданого слова зі словника визначити частину мови "
-    "(`part_of_speech`) та, лише для дієслів, форму Perfekt (`partizip_ii`).\n\n"
+    "Твоє завдання — за один пакетний запит для кожного переданого слова зі словника "
+    "визначити та повернути 4 поля метаданих: частину мови (`part_of_speech`), форму "
+    "Perfekt (`partizip_ii` лише для дієслів), рівень складності CEFR (`cefr_level`) і "
+    "природне речення-приклад німецькою мовою (`example_de`).\n\n"
     "Обов'язкові правила:\n"
     "1. Поле `part_of_speech` має бути одним із 6 значень у нижньому регістрі: "
     "`verb`, `noun`, `adjective`, `adverb`, `phrase`, `other`.\n"
     "2. У списках користувачів німецькі дієслова часто написані з великої літери "
     "(наприклад, `Beginnen`, `Kommen`, `Geben`). Визначай частину мови за граматикою "
     "німецької мови та українським перекладом, а не лише за регістром першої літери.\n"
-    "3. Поле `partizip_ii` заповнюй ЛИШЕ для `part_of_speech == \"verb\"` строго у німецькому "
+    '3. Поле `partizip_ii` заповнюй ЛИШЕ для `part_of_speech == "verb"` строго у німецькому '
     "форматі Perfekt: `hat <Partizip II>` або `ist <Partizip II>` "
     "(наприклад: `hat gegeben`, `ist gekommen`, `hat begonnen`, `ist aufgestanden`, "
     "`hat sich gefreut`).\n"
     "4. Для всіх недієслів (`noun`, `adjective`, `adverb`, `phrase`, `other`) завжди "
-    "повертай `\"partizip_ii\": null`.\n"
-    "5. Не змінюй `word_id` і повертай записи лише для переданих слів.\n"
-    "6. Повертай виключно валідний JSON об'єкт формату:\n"
-    '{"items": [{"word_id": 1, "part_of_speech": "verb", "partizip_ii": "hat begonnen"}, '
-    '{"word_id": 2, "part_of_speech": "verb", "partizip_ii": "ist gekommen"}, '
-    '{"word_id": 3, "part_of_speech": "noun", "partizip_ii": null}]}'
+    'повертай `"partizip_ii": null`.\n'
+    "5. Поле `cefr_level` має бути рівно одним зі значень: `A1`, `A2`, `B1`, `B2`, `C1`, `C2`.\n"
+    "6. Поле `example_de` — рівно одне природне речення німецькою мовою, у якому цільове "
+    "слово (у потрібній граматичній формі) виділено подвійними зірочками `**...**`. "
+    "Складність лексики та граматики речення має відповідати рівню слова `cefr_level`:\n"
+    "   - `A1` → дуже просте A1-речення;\n"
+    "   - `A2` → просте речення рівня A2;\n"
+    "   - `B1` → природне речення рівня A2–B1;\n"
+    "   - `B2` → природне речення рівня B1–B2;\n"
+    "   - `C1` або `C2` → природне речення рівня B2–C1.\n"
+    "7. У вхідних даних можуть бути вже заповнені поля (`part_of_speech`, `partizip_ii`, "
+    "`cefr_level`, `example_de`) — використовуй їх як контекст і зберігай узгодженість.\n"
+    "8. Не змінюй `word_id` і повертай записи лише для переданих слів.\n"
+    "9. Повертай виключно валідний JSON-об'єкт формату:\n"
+    '{"items": ['
+    '{"word_id": 1, "part_of_speech": "verb", "partizip_ii": "hat begonnen", '
+    '"cefr_level": "A1", "example_de": "Der Kurs **beginnt** heute um neun Uhr."}, '
+    '{"word_id": 2, "part_of_speech": "verb", "partizip_ii": "ist gekommen", '
+    '"cefr_level": "A1", "example_de": "Mein Freund ist pünktlich **gekommen**."}, '
+    '{"word_id": 3, "part_of_speech": "noun", "partizip_ii": null, '
+    '"cefr_level": "A2", "example_de": "Der **Zug** nach Berlin fährt gleich ab."}'
+    "]}"
 )
 
 
 class WordEnrichmentLLMItem(BaseModel):
-    """Single vocabulary classification item returned by the LLM."""
+    """Single vocabulary classification and metadata enrichment item returned by the LLM."""
 
     model_config = ConfigDict(extra="forbid")
 
     word_id: StrictInt = Field(gt=0)
     part_of_speech: StrictStr = Field(min_length=1)
     partizip_ii: StrictStr | None = None
+    cefr_level: StrictStr | None = None
+    example_de: StrictStr | None = None
 
     @field_validator("part_of_speech", mode="after")
     @classmethod
@@ -138,6 +161,34 @@ def sanitize_partizip_ii(
     return f"{auxiliary} {form}"
 
 
+def normalize_cefr_level(raw_value: str | None) -> str | None:
+    """Normalize a raw CEFR level string to ``A1``–``C2`` or ``None`` if invalid."""
+    if raw_value is None:
+        return None
+    cleaned = raw_value.strip().upper()
+    if cleaned in ALLOWED_CEFR_LEVELS:
+        return cleaned
+    return None
+
+
+def sanitize_example_de(raw_value: str | None) -> str | None:
+    """Collapse whitespace in a German example sentence and reject empty/non-Latin/overlong text."""
+    if raw_value is None:
+        return None
+    collapsed = " ".join(raw_value.split())
+    if not collapsed:
+        return None
+    if len(collapsed) > MAX_EXAMPLE_DE_LENGTH:
+        return None
+    if not _HAS_LETTER_RE.search(collapsed):
+        return None
+    return collapsed
+
+
+def _has_non_empty_value(value: str | None) -> bool:
+    return value is not None and bool(value.strip())
+
+
 def build_enrichment_prompts(words: Sequence[Word]) -> tuple[str, str]:
     """Build deterministic ``(system_prompt, user_prompt)`` for a batch of ``Word`` rows."""
     payload = [
@@ -146,23 +197,37 @@ def build_enrichment_prompts(words: Sequence[Word]) -> tuple[str, str]:
             "word_de": word.word_de,
             "translation_ua": word.translation_ua,
             "part_of_speech": word.part_of_speech,
+            "partizip_ii": word.partizip_ii,
+            "cefr_level": word.cefr_level,
+            "example_de": word.example_de,
         }
         for word in words
     ]
     user_prompt = (
-        "Класифікуй наведені слова та заповни `partizip_ii` лише для дієслів.\n"
+        "Доповни метадані наведених слів: визнач `part_of_speech`, `partizip_ii` "
+        "(лише для дієслів), `cefr_level` (`A1`–`C2`) та `example_de` із виділенням "
+        "цільового слова у `**...**`.\n"
         f"{json.dumps({'words': payload}, ensure_ascii=False)}"
     )
     return _ENRICHMENT_SYSTEM_PROMPT, user_prompt
 
 
-def _needs_enrichment_filter() -> Any:
-    """SQL predicate matching words lacking POS or verbs lacking Partizip II."""
+def _is_blank_column(column: Any) -> Any:
     return or_(
-        Word.part_of_speech.is_(None),
+        column.is_(None),
+        func.btrim(column, _WHITESPACE_CHARS) == "",
+    )
+
+
+def _needs_enrichment_filter() -> Any:
+    """SQL predicate matching words lacking POS, CEFR, example_de, or Partizip II (for verbs)."""
+    return or_(
+        _is_blank_column(Word.part_of_speech),
+        _is_blank_column(Word.cefr_level),
+        _is_blank_column(Word.example_de),
         and_(
-            func.lower(func.trim(Word.part_of_speech)) == "verb",
-            Word.partizip_ii.is_(None),
+            func.lower(func.btrim(Word.part_of_speech, _WHITESPACE_CHARS)) == "verb",
+            _is_blank_column(Word.partizip_ii),
         ),
     )
 
@@ -199,10 +264,7 @@ async def select_word_ids_for_enrichment(
         filters.append(Word.id.in_(list(word_ids)))
 
     stmt = (
-        select(Word.id)
-        .join(Deck, Word.deck_id == Deck.id)
-        .where(*filters)
-        .order_by(Word.id.asc())
+        select(Word.id).join(Deck, Word.deck_id == Deck.id).where(*filters).order_by(Word.id.asc())
     )
     if limit is not None:
         stmt = stmt.limit(limit)
@@ -234,7 +296,7 @@ def _apply_batch_enrichment(
     batch_words: Sequence[Word],
     response: WordEnrichmentBatchResponse,
 ) -> tuple[int, int]:
-    """Sanitize LLM batch output and mutate only ``part_of_speech`` and ``partizip_ii``."""
+    """Sanitize LLM batch output and fill only missing metadata fields without overwriting."""
     batch_by_id = {word.id: word for word in batch_words}
     seen_ids: set[int] = set()
     processed = 0
@@ -245,20 +307,35 @@ def _apply_batch_enrichment(
             continue
         seen_ids.add(item.word_id)
 
-        normalized_pos = normalize_part_of_speech(item.part_of_speech)
-        if normalized_pos is None:
-            continue
-        sanitized_partizip = sanitize_partizip_ii(
-            item.partizip_ii,
-            part_of_speech=normalized_pos,
-        )
-
         word = batch_by_id[item.word_id]
-        word.part_of_speech = normalized_pos
-        word.partizip_ii = sanitized_partizip
+
+        if _has_non_empty_value(word.part_of_speech):
+            effective_pos = normalize_part_of_speech(word.part_of_speech)
+        else:
+            effective_pos = normalize_part_of_speech(item.part_of_speech)
+            if effective_pos is not None:
+                word.part_of_speech = effective_pos
+
+        if not _has_non_empty_value(word.partizip_ii):
+            sanitized_partizip = sanitize_partizip_ii(
+                item.partizip_ii,
+                part_of_speech=effective_pos,
+            )
+            if sanitized_partizip is not None:
+                word.partizip_ii = sanitized_partizip
+                verbs_updated += 1
+
+        if not _has_non_empty_value(word.cefr_level):
+            normalized_cefr = normalize_cefr_level(item.cefr_level)
+            if normalized_cefr is not None:
+                word.cefr_level = normalized_cefr
+
+        if not _has_non_empty_value(word.example_de):
+            sanitized_example = sanitize_example_de(item.example_de)
+            if sanitized_example is not None:
+                word.example_de = sanitized_example
+
         processed += 1
-        if normalized_pos == "verb" and sanitized_partizip is not None:
-            verbs_updated += 1
 
     return processed, verbs_updated
 
@@ -275,13 +352,14 @@ async def enrich_user_vocabulary(
     settings: Settings | None = None,
     now: datetime | None = None,
 ) -> EnrichmentResult:
-    """Enrich uncategorized words and verbs lacking ``partizip_ii`` in per-batch commits.
+    """Enrich words missing POS, Partizip II (verbs), CEFR level, or German example in batches.
 
     Strict invariants:
     - Operates exclusively on decks owned by ``user_id`` (``Deck.owner_id == user_id``).
     - Makes zero LLM calls when no candidate words need enrichment.
     - Commits after each successful batch so partial progress survives mid-run LLM/quota errors.
-    - Never alters ``word_de`` or ``translation_ua`` and ignores foreign/unknown ``word_id``s.
+    - Never alters ``word_de``, ``translation_ua``, or already non-empty metadata fields, and
+      ignores foreign/unknown or duplicate ``word_id``s.
     """
     if isinstance(batch_size, bool) or batch_size < 1:
         raise ValueError("batch_size must be a positive integer.")
@@ -296,9 +374,7 @@ async def enrich_user_vocabulary(
     )
     if not candidate_ids:
         remaining = (
-            0
-            if word_ids is None
-            else await count_words_needing_enrichment(db, user_id=user_id)
+            0 if word_ids is None else await count_words_needing_enrichment(db, user_id=user_id)
         )
         return EnrichmentResult(processed=0, verbs_updated=0, remaining=remaining)
 
@@ -351,7 +427,10 @@ async def enrich_user_vocabulary(
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m app.core.vocab_enrichment",
-        description="Batch LLM backfill of part_of_speech and Partizip II for a user's vocabulary.",
+        description=(
+            "Batch LLM backfill of part_of_speech, Partizip II, CEFR level, "
+            "and German example sentences for a user's vocabulary."
+        ),
     )
     parser.add_argument(
         "--user-id",
@@ -430,9 +509,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
+    "ALLOWED_CEFR_LEVELS",
     "ALLOWED_PARTS_OF_SPEECH",
     "AUTO_ENRICH_MAX_WORDS",
     "DEFAULT_ENRICH_BATCH_SIZE",
+    "MAX_EXAMPLE_DE_LENGTH",
     "EnrichmentResult",
     "WordEnrichmentBatchResponse",
     "WordEnrichmentLLMItem",
@@ -440,7 +521,9 @@ __all__ = [
     "count_words_needing_enrichment",
     "enrich_user_vocabulary",
     "main",
+    "normalize_cefr_level",
     "normalize_part_of_speech",
+    "sanitize_example_de",
     "sanitize_partizip_ii",
     "select_word_ids_for_enrichment",
 ]
