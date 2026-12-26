@@ -19,7 +19,11 @@ import type {
   GetNextCardParams,
   NextCardResponse,
 } from "../api/types";
-import { CardsPage, PARTIZIP_MODE_STORAGE_KEY } from "./CardsPage";
+import {
+  CardsPage,
+  ENGLISH_MODE_STORAGE_KEY,
+  PARTIZIP_MODE_STORAGE_KEY,
+} from "./CardsPage";
 
 function makeCategoriesResponse(
   overrides: Partial<CardCategoriesResponse> = {},
@@ -68,6 +72,7 @@ function makeCard(overrides: Partial<CardItem> = {}): CardItem {
     word_id: 101,
     word_de: "die Übung",
     translation_ua: "вправа",
+    translation_en: null,
     part_of_speech: "noun",
     partizip_ii: null,
     cefr_level: "A2",
@@ -797,10 +802,13 @@ describe("CardsPage", () => {
 
     const doneBar = screen.getByLabelText("Стан черги карток");
     const doneChildren = Array.from(doneBar.children);
+    expect(doneChildren).toHaveLength(4);
     expect(doneChildren[0]?.getAttribute("role")).toBe("switch");
     expect(doneChildren[0]?.textContent).toContain("Partizip II");
-    expect(doneChildren[1]?.textContent).toBe("Дозріло: 0");
-    expect(doneChildren[2]?.textContent).toBe("Нових: 0");
+    expect(doneChildren[1]?.getAttribute("role")).toBe("switch");
+    expect(doneChildren[1]?.textContent).toContain("English");
+    expect(doneChildren[2]?.textContent).toBe("Дозріло: 0");
+    expect(doneChildren[3]?.textContent).toBe("Нових: 0");
 
     // Toggle ON from all-caught-up screen and persist to localStorage
     const doneSwitch = screen.getByRole("switch", { name: "Partizip II" });
@@ -809,7 +817,7 @@ describe("CardsPage", () => {
     expect(doneSwitch.getAttribute("aria-checked")).toBe("true");
     expect(window.localStorage.getItem(PARTIZIP_MODE_STORAGE_KEY)).toBe("true");
 
-    // Enter practice-ahead -> active card queue bar order: [Switch, Дозріло, Нових, Повторення наперед]
+    // Enter practice-ahead -> active card queue bar order: [Partizip II, English, Дозріло, Нових, Повторення наперед]
     fireEvent.click(
       screen.getByRole("button", { name: "Потренувати наперед" }),
     );
@@ -819,12 +827,14 @@ describe("CardsPage", () => {
 
     const activeBar = screen.getByLabelText("Стан черги карток");
     const activeChildren = Array.from(activeBar.children);
-    expect(activeChildren).toHaveLength(4);
+    expect(activeChildren).toHaveLength(5);
     expect(activeChildren[0]?.getAttribute("role")).toBe("switch");
     expect(activeChildren[0]?.textContent).toContain("Partizip II");
-    expect(activeChildren[1]?.textContent).toBe("Дозріло: 1");
-    expect(activeChildren[2]?.textContent).toBe("Нових: 2");
-    expect(activeChildren[3]?.textContent).toBe("Повторення наперед");
+    expect(activeChildren[1]?.getAttribute("role")).toBe("switch");
+    expect(activeChildren[1]?.textContent).toContain("English");
+    expect(activeChildren[2]?.textContent).toBe("Дозріло: 1");
+    expect(activeChildren[3]?.textContent).toBe("Нових: 2");
+    expect(activeChildren[4]?.textContent).toBe("Повторення наперед");
     expect(screen.getByText("+ Partizip II")).toBeTruthy();
   });
 
@@ -2433,5 +2443,690 @@ describe("CardsPage", () => {
         .getAttribute("data-recommended"),
     ).toBeNull();
     unmountLowerStem();
+  });
+
+  it("renders iOS English switch with exact ARIA/markup and exact queue-bar order across all 4 categories on active card and all-caught-up states", async () => {
+    const categoryCases: Array<{
+      category: CardCategory;
+      label: string;
+      hasPartizip: boolean;
+      word: string;
+      translationUa: string;
+      translationEn: string;
+    }> = [
+      {
+        category: "verb",
+        label: "Дієслова",
+        hasPartizip: true,
+        word: "geben",
+        translationUa: "давати",
+        translationEn: "to give",
+      },
+      {
+        category: "noun",
+        label: "Іменники",
+        hasPartizip: false,
+        word: "die Spätschicht",
+        translationUa: "Вечірня зміна",
+        translationEn: "Late shift",
+      },
+      {
+        category: "adjective",
+        label: "Прикметники",
+        hasPartizip: false,
+        word: "schnell",
+        translationUa: "швидкий",
+        translationEn: "fast",
+      },
+      {
+        category: "other",
+        label: "Інше",
+        hasPartizip: false,
+        word: "immer",
+        translationUa: "завжди",
+        translationEn: "always",
+      },
+    ];
+
+    for (const tc of categoryCases) {
+      const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+      const loadNextCard = vi
+        .fn<(params?: GetNextCardParams) => Promise<NextCardResponse>>()
+        .mockResolvedValueOnce(
+          makeNextResponse({
+            card: null,
+            due_count: 0,
+            new_count: 0,
+            total_words: 3,
+            is_practice_ahead: false,
+          }),
+        )
+        .mockResolvedValueOnce(
+          makeNextResponse({
+            card: makeCard({
+              word_id: 950,
+              word_de: tc.word,
+              translation_ua: tc.translationUa,
+              translation_en: tc.translationEn,
+              part_of_speech: tc.category,
+              partizip_ii: tc.hasPartizip ? "hat gegeben" : null,
+            }),
+            due_count: 2,
+            new_count: 4,
+            total_words: 6,
+            is_practice_ahead: true,
+          }),
+        );
+
+      const { unmount } = render(
+        <CardsPage
+          loadCategories={loadCategories}
+          loadNextCard={loadNextCard}
+        />,
+      );
+
+      await openCategory(tc.label);
+
+      // 1. All-caught-up screen
+      await waitFor(() => {
+        expect(screen.getByText("Усе на сьогодні повторено!")).toBeTruthy();
+      });
+
+      const doneBar = screen.getByLabelText("Стан черги карток");
+      const doneChildren = Array.from(doneBar.children);
+      if (tc.hasPartizip) {
+        expect(doneChildren).toHaveLength(4);
+        expect(doneChildren[0]?.getAttribute("role")).toBe("switch");
+        expect(doneChildren[0]?.textContent).toBe("Partizip II");
+        expect(doneChildren[1]?.getAttribute("role")).toBe("switch");
+        expect(doneChildren[1]?.textContent).toBe("English");
+        expect(doneChildren[2]?.textContent).toBe("Дозріло: 0");
+        expect(doneChildren[3]?.textContent).toBe("Нових: 0");
+      } else {
+        expect(doneChildren).toHaveLength(3);
+        expect(doneChildren[0]?.getAttribute("role")).toBe("switch");
+        expect(doneChildren[0]?.textContent).toBe("English");
+        expect(doneChildren[1]?.textContent).toBe("Дозріло: 0");
+        expect(doneChildren[2]?.textContent).toBe("Нових: 0");
+        expect(screen.queryByRole("switch", { name: "Partizip II" })).toBeNull();
+      }
+
+      // Verify exact iOS switch markup and ARIA attributes
+      const englishSwitchDone = screen.getByRole("switch", { name: "English" });
+      expect(englishSwitchDone.tagName).toBe("BUTTON");
+      expect(englishSwitchDone.getAttribute("type")).toBe("button");
+      expect(englishSwitchDone.getAttribute("aria-checked")).toBe("false");
+      expect(englishSwitchDone.className).toContain("ios-switch-control");
+      expect(
+        englishSwitchDone.querySelector(".ios-switch-label")?.textContent,
+      ).toBe("English");
+      const track = englishSwitchDone.querySelector(".ios-switch-track");
+      expect(track?.getAttribute("aria-hidden")).toBe("true");
+      expect(track?.querySelector(".ios-switch-thumb")).toBeTruthy();
+
+      // 2. Active card (practice-ahead) -> front and back
+      fireEvent.click(
+        screen.getByRole("button", { name: "Потренувати наперед" }),
+      );
+      await waitFor(() => {
+        expect(screen.getByText(tc.translationUa)).toBeTruthy();
+      });
+
+      const assertActiveOrder = () => {
+        const activeBar = screen.getByLabelText("Стан черги карток");
+        const activeChildren = Array.from(activeBar.children);
+        if (tc.hasPartizip) {
+          expect(activeChildren).toHaveLength(5);
+          expect(activeChildren[0]?.getAttribute("role")).toBe("switch");
+          expect(activeChildren[0]?.textContent).toBe("Partizip II");
+          expect(activeChildren[1]?.getAttribute("role")).toBe("switch");
+          expect(activeChildren[1]?.textContent).toBe("English");
+          expect(activeChildren[2]?.textContent).toBe("Дозріло: 2");
+          expect(activeChildren[3]?.textContent).toBe("Нових: 4");
+          expect(activeChildren[4]?.textContent).toBe("Повторення наперед");
+        } else {
+          expect(activeChildren).toHaveLength(4);
+          expect(activeChildren[0]?.getAttribute("role")).toBe("switch");
+          expect(activeChildren[0]?.textContent).toBe("English");
+          expect(activeChildren[1]?.textContent).toBe("Дозріло: 2");
+          expect(activeChildren[2]?.textContent).toBe("Нових: 4");
+          expect(activeChildren[3]?.textContent).toBe("Повторення наперед");
+          expect(
+            screen.queryByRole("switch", { name: "Partizip II" }),
+          ).toBeNull();
+        }
+      };
+
+      assertActiveOrder();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Не знаю / Показати" }),
+      );
+      expect(screen.getByTestId("flashcard-back")).toBeTruthy();
+      assertActiveOrder();
+
+      unmount();
+    }
+  });
+
+  it("hides English switch on category selection, loading, error, empty dictionary, and empty category states", async () => {
+    // 1. Categories loading -> categories error -> empty dictionary
+    let resolveCatLoading!: (value: CardCategoriesResponse) => void;
+    const loadCategoriesFlow = vi
+      .fn<() => Promise<CardCategoriesResponse>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<CardCategoriesResponse>((resolve) => {
+            resolveCatLoading = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new TypeError("Offline"))
+      .mockResolvedValueOnce(
+        makeCategoriesResponse({
+          categories: [
+            {
+              category: "noun",
+              label_ua: "Іменники",
+              total_words: 0,
+              due_count: 0,
+              new_count: 0,
+            },
+            {
+              category: "verb",
+              label_ua: "Дієслова",
+              total_words: 0,
+              due_count: 0,
+              new_count: 0,
+            },
+            {
+              category: "adjective",
+              label_ua: "Прикметники",
+              total_words: 0,
+              due_count: 0,
+              new_count: 0,
+            },
+            {
+              category: "other",
+              label_ua: "Інше",
+              total_words: 0,
+              due_count: 0,
+              new_count: 0,
+            },
+          ],
+          total_words: 0,
+        }),
+      );
+
+    const { unmount: u1 } = render(
+      <CardsPage loadCategories={loadCategoriesFlow} loadNextCard={vi.fn()} />,
+    );
+
+    // Categories loading
+    expect(screen.queryByRole("switch", { name: "English" })).toBeNull();
+    resolveCatLoading(makeCategoriesResponse());
+
+    // Category selection screen
+    await waitFor(() => {
+      expect(screen.getByText("Оберіть частину мови")).toBeTruthy();
+    });
+    expect(screen.queryByRole("switch", { name: "English" })).toBeNull();
+    u1();
+
+    // Categories error & empty dictionary
+    const { unmount: u2 } = render(
+      <CardsPage loadCategories={loadCategoriesFlow} loadNextCard={vi.fn()} />,
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+    expect(screen.queryByRole("switch", { name: "English" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Спробувати ще раз" }));
+    await waitFor(() => {
+      expect(screen.getByText("Словник поки що порожній")).toBeTruthy();
+    });
+    expect(screen.queryByRole("switch", { name: "English" })).toBeNull();
+    u2();
+
+    // 2. Card loading -> card error -> empty category
+    let resolveCardLoading!: (value: NextCardResponse) => void;
+    const loadCategoriesReady = vi
+      .fn()
+      .mockResolvedValue(makeCategoriesResponse());
+    const loadNextCardFlow = vi
+      .fn<(params?: GetNextCardParams) => Promise<NextCardResponse>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<NextCardResponse>((resolve) => {
+            resolveCardLoading = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new TypeError("Failed"))
+      .mockResolvedValueOnce(
+        makeNextResponse({
+          card: null,
+          due_count: 0,
+          new_count: 0,
+          total_words: 0,
+        }),
+      );
+
+    render(
+      <CardsPage
+        loadCategories={loadCategoriesReady}
+        loadNextCard={loadNextCardFlow}
+      />,
+    );
+
+    await openCategory("Іменники");
+    // Card loading
+    expect(screen.getByRole("status").getAttribute("aria-busy")).toBe("true");
+    expect(screen.queryByRole("switch", { name: "English" })).toBeNull();
+
+    // Resolve and go back to test error & empty category
+    resolveCardLoading(makeNextResponse());
+    await waitFor(() => {
+      expect(screen.getByText("вправа")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "← Категорії" }));
+
+    // Card error
+    await openCategory("Дієслова");
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+    expect(screen.queryByRole("switch", { name: "English" })).toBeNull();
+
+    // Retry -> empty category
+    fireEvent.click(screen.getByRole("button", { name: "Спробувати ще раз" }));
+    await waitFor(() => {
+      expect(
+        screen.getByText("У цій категорії поки немає слів"),
+      ).toBeTruthy();
+    });
+    expect(screen.queryByRole("switch", { name: "English" })).toBeNull();
+  });
+
+  it("persists English switch in localStorage across categories and reloads, and handles corrupt values and SecurityError/QuotaExceededError safely", async () => {
+    expect(ENGLISH_MODE_STORAGE_KEY).toBe("deutsch_cards_show_english");
+
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+    const loadNextCard = vi.fn().mockResolvedValue(
+      makeNextResponse({
+        card: makeCard({
+          word_id: 960,
+          word_de: "die Spätschicht",
+          translation_ua: "Вечірня зміна",
+          translation_en: "Late shift",
+          part_of_speech: "noun",
+        }),
+      }),
+    );
+
+    // 1. Default false -> toggle ON -> persists across category switch and remount
+    const { unmount: unmountFirst } = render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+
+    await openCategory("Іменники");
+    await waitFor(() => {
+      expect(screen.getByText("Вечірня зміна")).toBeTruthy();
+    });
+
+    const sw = screen.getByRole("switch", { name: "English" });
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+
+    fireEvent.click(sw);
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+    expect(window.localStorage.getItem(ENGLISH_MODE_STORAGE_KEY)).toBe("true");
+    expect(screen.getByText("Вечірня зміна | Late shift")).toBeTruthy();
+
+    // Switch category -> remains ON
+    fireEvent.click(screen.getByRole("button", { name: "← Категорії" }));
+    await openCategory("Дієслова");
+    await waitFor(() => {
+      expect(screen.getByText("Вечірня зміна | Late shift")).toBeTruthy();
+    });
+    expect(
+      screen
+        .getByRole("switch", { name: "English" })
+        .getAttribute("aria-checked"),
+    ).toBe("true");
+    unmountFirst();
+
+    // Remount -> reads persisted "true" from localStorage, toggle OFF writes "false"
+    const { unmount: unmountSecond } = render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+    await openCategory("Прикметники");
+    await waitFor(() => {
+      expect(screen.getByText("Вечірня зміна | Late shift")).toBeTruthy();
+    });
+    const swReloaded = screen.getByRole("switch", { name: "English" });
+    expect(swReloaded.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(swReloaded);
+    expect(swReloaded.getAttribute("aria-checked")).toBe("false");
+    expect(window.localStorage.getItem(ENGLISH_MODE_STORAGE_KEY)).toBe("false");
+    expect(screen.getByText("Вечірня зміна")).toBeTruthy();
+    unmountSecond();
+
+    // 2. Corrupted values safely default to false
+    for (const corruptValue of ["", "{broken", "1", "yes"]) {
+      window.localStorage.setItem(ENGLISH_MODE_STORAGE_KEY, corruptValue);
+      const { unmount } = render(
+        <CardsPage
+          loadCategories={loadCategories}
+          loadNextCard={loadNextCard}
+        />,
+      );
+      await openCategory("Іменники");
+      await waitFor(() => {
+        expect(screen.getByText("Вечірня зміна")).toBeTruthy();
+      });
+      expect(
+        screen
+          .getByRole("switch", { name: "English" })
+          .getAttribute("aria-checked"),
+      ).toBe("false");
+      unmount();
+    }
+
+    // 3. SecurityError on getItem and QuotaExceededError on setItem -> no crash, in-memory toggle works
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("Storage blocked", "SecurityError");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+
+    render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+    await openCategory("Іменники");
+    await waitFor(() => {
+      expect(screen.getByText("Вечірня зміна")).toBeTruthy();
+    });
+
+    const swBlocked = screen.getByRole("switch", { name: "English" });
+    expect(swBlocked.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(swBlocked);
+    expect(swBlocked.getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText("Вечірня зміна | Late shift")).toBeTruthy();
+    fireEvent.click(swBlocked);
+    expect(swBlocked.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText("Вечірня зміна")).toBeTruthy();
+  });
+
+  it("renders 'UA | EN' with trimmed translation_en on front & back, omits '|' for null/empty/whitespace/undefined, and escapes XSS safely", async () => {
+    window.localStorage.setItem(ENGLISH_MODE_STORAGE_KEY, "true");
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+
+    // 1. Trimmed bilingual examples (including "/" in UA and outer spaces in EN)
+    const bilingualCases = [
+      {
+        translationUa: "шкільна освіта / атестат",
+        translationEn: "  School diploma  ",
+        expected: "шкільна освіта / атестат | School diploma",
+      },
+      {
+        translationUa: "Доглядальник/-ця за літніми",
+        translationEn: "\tElderly caregiver\n",
+        expected: "Доглядальник/-ця за літніми | Elderly caregiver",
+      },
+    ];
+
+    for (const tc of bilingualCases) {
+      const loadNextCard = vi.fn().mockResolvedValue(
+        makeNextResponse({
+          card: makeCard({
+            word_de: "der Schulabschluss",
+            translation_ua: tc.translationUa,
+            translation_en: tc.translationEn,
+          }),
+        }),
+      );
+      const { container, unmount } = render(
+        <CardsPage
+          loadCategories={loadCategories}
+          loadNextCard={loadNextCard}
+        />,
+      );
+
+      await openCategory("Іменники");
+      await waitFor(() => {
+        expect(
+          container.querySelector(".flashcard-translation")?.textContent,
+        ).toBe(tc.expected);
+      });
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Не знаю / Показати" }),
+      );
+      expect(
+        container.querySelector(".flashcard-translation-reminder")?.textContent,
+      ).toBe(tc.expected);
+      unmount();
+    }
+
+    // 2. Empty / missing translation_en (null, "", "   ", runtime undefined) -> UA only, no dangling "|"
+    const emptyEnValues: Array<string | null | undefined> = [
+      null,
+      "",
+      "   ",
+      undefined,
+    ];
+    for (const emptyEn of emptyEnValues) {
+      const card = makeCard({
+        word_de: "der Zug",
+        translation_ua: "потяг",
+        translation_en: emptyEn as string | null,
+      });
+      if (emptyEn === undefined) {
+        delete (card as Partial<CardItem>).translation_en;
+      }
+
+      const loadNextCard = vi
+        .fn()
+        .mockResolvedValue(makeNextResponse({ card }));
+      const { container, unmount } = render(
+        <CardsPage
+          loadCategories={loadCategories}
+          loadNextCard={loadNextCard}
+        />,
+      );
+
+      await openCategory("Іменники");
+      await waitFor(() => {
+        expect(
+          container.querySelector(".flashcard-translation")?.textContent,
+        ).toBe("потяг");
+      });
+      expect(
+        container.querySelector(".flashcard-translation")?.textContent,
+      ).not.toContain("|");
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Не знаю / Показати" }),
+      );
+      expect(
+        container.querySelector(".flashcard-translation-reminder")?.textContent,
+      ).toBe("потяг");
+      expect(
+        container.querySelector(".flashcard-translation-reminder")?.textContent,
+      ).not.toContain("|");
+      unmount();
+    }
+
+    // 3. XSS safety: HTML / script payloads rendered strictly as escaped text
+    const xssPayload = "<img src=x onerror=alert(1)> <script>alert(2)</script>";
+    const loadXssCard = vi.fn().mockResolvedValue(
+      makeNextResponse({
+        card: makeCard({
+          word_de: "der Test",
+          translation_ua: "тест",
+          translation_en: xssPayload,
+        }),
+      }),
+    );
+
+    const { container } = render(
+      <CardsPage loadCategories={loadCategories} loadNextCard={loadXssCard} />,
+    );
+
+    await openCategory("Іменники");
+    await waitFor(() => {
+      expect(
+        container.querySelector(".flashcard-translation")?.textContent,
+      ).toBe(`тест | ${xssPayload}`);
+    });
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("script")).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Не знаю / Показати" }),
+    );
+    expect(
+      container.querySelector(".flashcard-translation-reminder")?.textContent,
+    ).toBe(`тест | ${xssPayload}`);
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.querySelector("script")).toBeNull();
+  });
+
+  it("toggles English instantly on front and back without losing typed input, flipping card, changing diff/FSRS rating, affecting Partizip II, or triggering API calls", async () => {
+    const verbCard = makeCard({
+      word_id: 980,
+      word_de: "beginnen",
+      translation_ua: "починати",
+      translation_en: "to begin",
+      part_of_speech: "verb",
+      partizip_ii: "hat begonnen",
+    });
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+    const loadNextCard = vi
+      .fn()
+      .mockResolvedValue(makeNextResponse({ card: verbCard }));
+
+    const { container } = render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+
+    await openCategory("Дієслова");
+    await waitFor(() => {
+      expect(
+        container.querySelector(".flashcard-translation")?.textContent,
+      ).toBe("починати");
+    });
+
+    expect(loadCategories).toHaveBeenCalledTimes(1);
+    expect(loadNextCard).toHaveBeenCalledTimes(1);
+
+    const englishSwitch = screen.getByRole("switch", { name: "English" });
+    const partizipSwitch = screen.getByRole("switch", { name: "Partizip II" });
+    const input = screen.getByLabelText(
+      "Введіть слово німецькою",
+    ) as HTMLInputElement;
+
+    // Type partial answer with a typo on front side
+    fireEvent.change(input, { target: { value: "beginen" } });
+
+    // Toggle English ON on front side
+    fireEvent.click(englishSwitch);
+    expect(englishSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(
+      container.querySelector(".flashcard-translation")?.textContent,
+    ).toBe("починати | to begin");
+    expect(input.value).toBe("beginen");
+    expect(screen.getByTestId("flashcard").getAttribute("data-card-side")).toBe(
+      "front",
+    );
+    expect(partizipSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(window.localStorage.getItem(PARTIZIP_MODE_STORAGE_KEY)).toBeNull();
+    expect(loadNextCard).toHaveBeenCalledTimes(1);
+    expect(loadCategories).toHaveBeenCalledTimes(1);
+
+    // Toggle Partizip II ON -> must NOT affect English state
+    fireEvent.click(partizipSwitch);
+    expect(partizipSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(englishSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(window.localStorage.getItem(ENGLISH_MODE_STORAGE_KEY)).toBe("true");
+    expect(
+      container.querySelector(".flashcard-translation")?.textContent,
+    ).toBe("починати | to begin");
+    // Turn Partizip II back OFF before checking single-word typo
+    fireEvent.click(partizipSwitch);
+    expect(englishSwitch.getAttribute("aria-checked")).toBe("true");
+
+    // Toggle English OFF on front side -> keeps typed text
+    fireEvent.click(englishSwitch);
+    expect(
+      container.querySelector(".flashcard-translation")?.textContent,
+    ).toBe("починати");
+    expect(input.value).toBe("beginen");
+
+    // Check answer -> back side with diff and recommended FSRS rating ("Знову")
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+    expect(screen.getByTestId("flashcard").getAttribute("data-card-side")).toBe(
+      "back",
+    );
+    expect(
+      container.querySelector(".flashcard-translation-reminder")?.textContent,
+    ).toBe("починати");
+    const initialUserDiff = screen.getByTestId("diff-user-answer").textContent;
+    const initialExpectedDiff = screen.getByTestId(
+      "diff-expected-answer",
+    ).textContent;
+    const ratingGroup = screen.getByRole("group", {
+      name: "Оцінка картки за FSRS",
+    });
+    expect(
+      within(ratingGroup)
+        .getByRole("button", { name: /Знову/ })
+        .getAttribute("data-recommended"),
+    ).toBe("true");
+
+    // Toggle English ON while on back side -> updates reminder instantly without resetting side, diff, rating, or Partizip II
+    fireEvent.click(englishSwitch);
+    expect(screen.getByTestId("flashcard").getAttribute("data-card-side")).toBe(
+      "back",
+    );
+    expect(
+      container.querySelector(".flashcard-translation-reminder")?.textContent,
+    ).toBe("починати | to begin");
+    expect(screen.getByTestId("diff-user-answer").textContent).toBe(
+      initialUserDiff,
+    );
+    expect(screen.getByTestId("diff-expected-answer").textContent).toBe(
+      initialExpectedDiff,
+    );
+    expect(
+      within(ratingGroup)
+        .getByRole("button", { name: /Знову/ })
+        .getAttribute("data-recommended"),
+    ).toBe("true");
+    expect(partizipSwitch.getAttribute("aria-checked")).toBe("false");
+
+    // Toggle English OFF on back side -> reverts reminder instantly
+    fireEvent.click(englishSwitch);
+    expect(
+      container.querySelector(".flashcard-translation-reminder")?.textContent,
+    ).toBe("починати");
+    expect(screen.getByTestId("flashcard").getAttribute("data-card-side")).toBe(
+      "back",
+    );
+
+    // Zero extra API calls throughout all toggles
+    expect(loadNextCard).toHaveBeenCalledTimes(1);
+    expect(loadCategories).toHaveBeenCalledTimes(1);
   });
 });

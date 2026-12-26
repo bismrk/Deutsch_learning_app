@@ -1095,6 +1095,8 @@ textarea:focus-visible {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .ios-switch-control {
@@ -1152,6 +1154,10 @@ textarea:focus-visible {
 @media (max-width: 360px) {
   .cards-categories-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cards-queue-bar {
+    gap: 4px 8px;
   }
 }
 
@@ -1273,6 +1279,8 @@ textarea:focus-visible {
   align-items: flex-start;
   gap: 4px;
   padding: 2px 0 4px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .flashcard-translation {
@@ -1342,6 +1350,8 @@ textarea:focus-visible {
 .flashcard-back-prompt {
   padding-bottom: 10px;
   border-bottom: 1px solid var(--flashcard-divider);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .flashcard-translation-reminder {

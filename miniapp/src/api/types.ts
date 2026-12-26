@@ -58,6 +58,7 @@ export interface WordItem {
   id: number;
   word_de: string;
   translation_ua: string;
+  translation_en: string | null;
   part_of_speech: string | null;
   partizip_ii: string | null;
   cefr_level: string | null;
@@ -126,6 +127,7 @@ export interface CardItem {
   word_id: number;
   word_de: string;
   translation_ua: string;
+  translation_en: string | null;
   part_of_speech: string | null;
   partizip_ii: string | null;
   cefr_level: string | null;

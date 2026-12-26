@@ -39,6 +39,7 @@ type CardSide = "front" | "back";
 const GERMAN_QUICK_CHARS = ["ä", "ö", "ü", "ß"] as const;
 
 export const PARTIZIP_MODE_STORAGE_KEY = "deutsch_cards_partizip_ii";
+export const ENGLISH_MODE_STORAGE_KEY = "deutsch_cards_show_english";
 
 const CATEGORY_LABELS_UA: Record<CardCategory, string> = {
   noun: "Іменники",
@@ -59,6 +60,25 @@ function writeStoredPartizipMode(enabled: boolean): void {
   try {
     window.localStorage.setItem(
       PARTIZIP_MODE_STORAGE_KEY,
+      enabled ? "true" : "false",
+    );
+  } catch {
+    // Ignore storage errors (e.g., SecurityError or QuotaExceededError).
+  }
+}
+
+function readStoredEnglishMode(): boolean {
+  try {
+    return window.localStorage.getItem(ENGLISH_MODE_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredEnglishMode(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(
+      ENGLISH_MODE_STORAGE_KEY,
       enabled ? "true" : "false",
     );
   } catch {
@@ -114,10 +134,12 @@ function AnkiDiffLine({
   );
 }
 
-function PartizipSwitch({
+function IosSwitch({
+  label,
   checked,
   onToggle,
 }: {
+  label: string;
   checked: boolean;
   onToggle: () => void;
 }) {
@@ -129,7 +151,7 @@ function PartizipSwitch({
       className="ios-switch-control"
       onClick={onToggle}
     >
-      <span className="ios-switch-label">Partizip II</span>
+      <span className="ios-switch-label">{label}</span>
       <span className="ios-switch-track" aria-hidden="true">
         <span className="ios-switch-thumb" />
       </span>
@@ -179,6 +201,9 @@ export function CardsPage({
   const [practiceAheadMode, setPracticeAheadMode] = useState(false);
   const [partizipMode, setPartizipMode] = useState<boolean>(() =>
     readStoredPartizipMode(),
+  );
+  const [showEnglish, setShowEnglish] = useState<boolean>(() =>
+    readStoredEnglishMode(),
   );
 
   const [side, setSide] = useState<CardSide>("front");
@@ -306,6 +331,8 @@ export function CardsPage({
   }, [answer]);
 
   const card = response?.card ?? null;
+  const trimmedTranslationEn =
+    typeof card?.translation_en === "string" ? card.translation_en.trim() : "";
   const trimmedPartizip = card?.partizip_ii?.trim() ?? "";
   const trimmedGrammarNote =
     typeof card?.grammar_note === "string" ? card.grammar_note.trim() : "";
@@ -342,6 +369,14 @@ export function CardsPage({
     setPartizipMode((prev) => {
       const next = !prev;
       writeStoredPartizipMode(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleEnglishMode = useCallback(() => {
+    setShowEnglish((prev) => {
+      const next = !prev;
+      writeStoredEnglishMode(next);
       return next;
     });
   }, []);
@@ -735,11 +770,17 @@ export function CardsPage({
         <section className="surface-card" aria-labelledby="cards-done-title">
           <div className="cards-queue-bar" aria-label="Стан черги карток">
             {showPartizipSwitch ? (
-              <PartizipSwitch
+              <IosSwitch
+                label="Partizip II"
                 checked={partizipMode}
                 onToggle={handleTogglePartizipMode}
               />
             ) : null}
+            <IosSwitch
+              label="English"
+              checked={showEnglish}
+              onToggle={handleToggleEnglishMode}
+            />
             <span className="count-pill">Дозріло: {response.due_count}</span>
             <span className="count-pill">Нових: {response.new_count}</span>
           </div>
@@ -779,6 +820,10 @@ export function CardsPage({
   const expectedAnswerDisplay = isPartizipActiveForCard
     ? `${card.word_de}, ${trimmedPartizip}`
     : card.word_de;
+  const displayTranslation =
+    showEnglish && trimmedTranslationEn.length > 0
+      ? `${card.translation_ua} | ${trimmedTranslationEn}`
+      : card.translation_ua;
   const beispielLabel = formatBeispielLabel(card.cefr_level);
 
   return (
@@ -790,11 +835,17 @@ export function CardsPage({
 
       <div className="cards-queue-bar" aria-label="Стан черги карток">
         {showPartizipSwitch ? (
-          <PartizipSwitch
+          <IosSwitch
+            label="Partizip II"
             checked={partizipMode}
             onToggle={handleTogglePartizipMode}
           />
         ) : null}
+        <IosSwitch
+          label="English"
+          checked={showEnglish}
+          onToggle={handleToggleEnglishMode}
+        />
         <span className="count-pill">Дозріло: {response.due_count}</span>
         <span className="count-pill">Нових: {response.new_count}</span>
         {response.is_practice_ahead ? (
@@ -852,7 +903,7 @@ export function CardsPage({
         {side === "front" ? (
           <>
             <div className="flashcard-prompt">
-              <h2 className="flashcard-translation">{card.translation_ua}</h2>
+              <h2 className="flashcard-translation">{displayTranslation}</h2>
             </div>
 
             <form
@@ -934,7 +985,7 @@ export function CardsPage({
           <div className="flashcard-back" data-testid="flashcard-back">
             <div className="flashcard-back-prompt">
               <p className="flashcard-translation-reminder">
-                {card.translation_ua}
+                {displayTranslation}
               </p>
             </div>
 

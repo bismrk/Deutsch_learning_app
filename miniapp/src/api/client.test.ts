@@ -160,6 +160,7 @@ describe("api/client", () => {
         word_id: 77,
         word_de: "der Zug",
         translation_ua: "потяг",
+        translation_en: "train",
         part_of_speech: "noun",
         partizip_ii: null,
         cefr_level: "A1",
@@ -561,6 +562,7 @@ describe("api/client", () => {
         word_id: 88,
         word_de: "sich freuen",
         translation_ua: "радіти",
+        translation_en: "to be happy",
         part_of_speech: "verb",
         partizip_ii: "hat sich gefreut",
         cefr_level: "A2",
@@ -592,6 +594,7 @@ describe("api/client", () => {
           id: 88,
           word_de: "sich freuen",
           translation_ua: "радіти",
+          translation_en: "to be happy",
           part_of_speech: "verb",
           partizip_ii: "hat sich gefreut",
           cefr_level: "A2",
@@ -609,6 +612,7 @@ describe("api/client", () => {
           id: 89,
           word_de: "der Zug",
           translation_ua: "потяг",
+          translation_en: null,
           part_of_speech: "noun",
           partizip_ii: null,
           cefr_level: "A1",
@@ -646,5 +650,112 @@ describe("api/client", () => {
       "reflexiv (sich freuen) + auf + Akkusativ",
     );
     expect(words.items[1]?.grammar_note).toBeNull();
+  });
+
+  it("preserves translation_en (non-empty string and null) in getNextCard and getWords responses", async () => {
+    const withEnglishNext: NextCardResponse = {
+      card: {
+        word_id: 91,
+        word_de: "die Spätschicht",
+        translation_ua: "Вечірня зміна",
+        translation_en: "Late shift",
+        part_of_speech: "noun",
+        partizip_ii: null,
+        cefr_level: "B1",
+        example_de: null,
+        grammar_note: null,
+        state: 0,
+        stability: 0,
+        difficulty: 0,
+        due_at: "2026-11-29T10:00:00Z",
+        reps: 0,
+        lapses: 0,
+        last_review: null,
+        interval_previews: [
+          { rating: 1, interval_seconds: 60, label_ua: "1 хв" },
+          { rating: 2, interval_seconds: 300, label_ua: "5 хв" },
+          { rating: 3, interval_seconds: 600, label_ua: "10 хв" },
+          { rating: 4, interval_seconds: 345600, label_ua: "4 дн" },
+        ],
+      },
+      due_count: 1,
+      new_count: 1,
+      total_words: 2,
+      is_practice_ahead: false,
+    };
+
+    const withoutEnglishNext: NextCardResponse = {
+      ...withEnglishNext,
+      card: {
+        ...withEnglishNext.card!,
+        word_id: 92,
+        word_de: "der Zug",
+        translation_ua: "потяг",
+        translation_en: null,
+      },
+    };
+
+    const wordsResponse: WordListResponse = {
+      items: [
+        {
+          id: 91,
+          word_de: "die Spätschicht",
+          translation_ua: "Вечірня зміна",
+          translation_en: "Late shift",
+          part_of_speech: "noun",
+          partizip_ii: null,
+          cefr_level: "B1",
+          example_de: null,
+          grammar_note: null,
+          source: "sheets",
+          state: 0,
+          stability: 0,
+          difficulty: 0,
+          due_at: "2026-11-29T10:00:00Z",
+          reps: 0,
+          lapses: 0,
+        },
+        {
+          id: 92,
+          word_de: "der Zug",
+          translation_ua: "потяг",
+          translation_en: null,
+          part_of_speech: "noun",
+          partizip_ii: null,
+          cefr_level: "A1",
+          example_de: null,
+          grammar_note: null,
+          source: "text",
+          state: 0,
+          stability: 0,
+          difficulty: 0,
+          due_at: null,
+          reps: 0,
+          lapses: 0,
+        },
+      ],
+      total: 2,
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeJsonResponse(withEnglishNext))
+      .mockResolvedValueOnce(makeJsonResponse(withoutEnglishNext))
+      .mockResolvedValueOnce(makeJsonResponse(wordsResponse));
+
+    const client = createApiClient({
+      getInitData: () => "en_init_data",
+      fetchImpl: fetchMock,
+    });
+
+    const firstCard = await client.getNextCard({ category: "noun" });
+    expect(firstCard.card?.translation_en).toBe("Late shift");
+
+    const secondCard = await client.getNextCard({ category: "noun" });
+    expect(secondCard.card?.translation_en).toBeNull();
+
+    const words = await client.getWords();
+    expect(words.items[0]?.translation_en).toBe("Late shift");
+    expect(words.items[1]?.translation_en).toBeNull();
   });
 });
