@@ -176,6 +176,7 @@ class Word(Base):
     )
     word_de: Mapped[str] = mapped_column(Text, nullable=False)
     translation_ua: Mapped[str] = mapped_column(Text, nullable=False)
+    translation_en: Mapped[str | None] = mapped_column(String(255), nullable=True)
     part_of_speech: Mapped[str | None] = mapped_column(Text, nullable=True)
     partizip_ii: Mapped[str | None] = mapped_column(Text, nullable=True)
     cefr_level: Mapped[str | None] = mapped_column(String(8), nullable=True)

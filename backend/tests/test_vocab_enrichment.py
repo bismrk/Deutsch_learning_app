@@ -38,6 +38,7 @@ from app.core.vocab_enrichment import (
     DEFAULT_ENRICH_BATCH_SIZE,
     MAX_EXAMPLE_DE_LENGTH,
     MAX_GRAMMAR_NOTE_LENGTH,
+    MAX_TRANSLATION_EN_LENGTH,
     EnrichmentResult,
     WordEnrichmentBatchResponse,
     WordEnrichmentLLMItem,
@@ -49,6 +50,7 @@ from app.core.vocab_enrichment import (
     sanitize_example_de,
     sanitize_grammar_note,
     sanitize_partizip_ii,
+    sanitize_translation_en,
     select_word_ids_for_enrichment,
 )
 from app.core.vocab_enrichment import main as cli_main
@@ -180,6 +182,7 @@ async def _add_word(
     deck_id: int,
     word_de: str,
     translation_ua: str,
+    translation_en: str | None = None,
     part_of_speech: str | None = None,
     partizip_ii: str | None = None,
     cefr_level: str | None = None,
@@ -190,6 +193,7 @@ async def _add_word(
         deck_id=deck_id,
         word_de=word_de,
         translation_ua=translation_ua,
+        translation_en=translation_en,
         part_of_speech=part_of_speech,
         partizip_ii=partizip_ii,
         cefr_level=cefr_level,
@@ -389,6 +393,51 @@ def test_sanitize_grammar_note(raw: str | None, expected: str | None) -> None:
     assert sanitize_grammar_note(raw) == expected
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Late shift", "Late shift"),
+        ("To celebrate", "To celebrate"),
+        ("School diploma", "School diploma"),
+        ("High school / secondary diploma", "High school / secondary diploma"),
+        (
+            "  High   school\n/\tsecondary   diploma  ",
+            "High school / secondary diploma",
+        ),
+        ("  Mother-in-law's\thouse  ", "Mother-in-law's house"),
+        ("a" * MAX_TRANSLATION_EN_LENGTH, "a" * MAX_TRANSLATION_EN_LENGTH),
+        (
+            "  " + "a" * 100 + "   \n\t   " + "b" * 154 + "  ",
+            "a" * 100 + " " + "b" * 154,
+        ),
+        ("a" * (MAX_TRANSLATION_EN_LENGTH + 1), None),
+        (None, None),
+        ("", None),
+        ("   \n\t  ", None),
+        ("none", None),
+        ("None", None),
+        ("NONE", None),
+        ("null", None),
+        ("NULL", None),
+        ("n/a", None),
+        ("N/A", None),
+        ("  n/a  ", None),
+        ("na", None),
+        ("NA", None),
+        ("-", None),
+        ("—", None),
+        ("–", None),
+        ("...", None),
+        ("123", None),
+        ("немає", None),
+        ("потяг", None),
+    ],
+)
+def test_sanitize_translation_en(raw: str | None, expected: str | None) -> None:
+    assert MAX_TRANSLATION_EN_LENGTH == 255
+    assert sanitize_translation_en(raw) == expected
+
+
 def test_enrichment_pydantic_schemas_are_strict() -> None:
     valid = WordEnrichmentBatchResponse.model_validate(
         {
@@ -400,6 +449,7 @@ def test_enrichment_pydantic_schemas_are_strict() -> None:
                     "cefr_level": "A1",
                     "example_de": "Ich **gebe** dir das Buch.",
                     "grammar_note": "Dativ + Akk. (jdm. etw. geben)",
+                    "translation_en": "To give",
                 },
                 {
                     "word_id": 2,
@@ -408,6 +458,7 @@ def test_enrichment_pydantic_schemas_are_strict() -> None:
                     "cefr_level": "A2",
                     "example_de": "Der **Zug** kommt gleich.",
                     "grammar_note": None,
+                    "translation_en": None,
                 },
                 {"word_id": 3, "part_of_speech": "other"},
             ],
@@ -417,10 +468,13 @@ def test_enrichment_pydantic_schemas_are_strict() -> None:
     assert valid.items[0].cefr_level == "A1"
     assert valid.items[0].example_de == "Ich **gebe** dir das Buch."
     assert valid.items[0].grammar_note == "Dativ + Akk. (jdm. etw. geben)"
+    assert valid.items[0].translation_en == "To give"
     assert valid.items[1].grammar_note is None
+    assert valid.items[1].translation_en is None
     assert valid.items[2].cefr_level is None
     assert valid.items[2].example_de is None
     assert valid.items[2].grammar_note is None
+    assert valid.items[2].translation_en is None
 
     with pytest.raises(ValidationError):
         WordEnrichmentBatchResponse.model_validate({"items": [], "unexpected": 1})
@@ -456,6 +510,21 @@ def test_enrichment_pydantic_schemas_are_strict() -> None:
             {"word_id": 1, "part_of_speech": "verb", "grammar_note": ["Dativ"]},
         )
 
+    with pytest.raises(ValidationError):
+        WordEnrichmentLLMItem.model_validate(
+            {"word_id": 1, "part_of_speech": "verb", "translation_en": 123},
+        )
+
+    with pytest.raises(ValidationError):
+        WordEnrichmentLLMItem.model_validate(
+            {"word_id": 1, "part_of_speech": "verb", "translation_en": ["School diploma"]},
+        )
+
+    with pytest.raises(ValidationError):
+        WordEnrichmentLLMItem.model_validate(
+            {"word_id": 1, "part_of_speech": "verb", "translation_en": True},
+        )
+
 
 def test_build_enrichment_prompts_instructs_ukrainian_perfekt_cefr_and_examples() -> None:
     words = [
@@ -464,6 +533,7 @@ def test_build_enrichment_prompts_instructs_ukrainian_perfekt_cefr_and_examples(
             deck_id=1,
             word_de="Beginnen",
             translation_ua="починати",
+            translation_en=None,
             part_of_speech=None,
             partizip_ii=None,
             cefr_level=None,
@@ -475,6 +545,7 @@ def test_build_enrichment_prompts_instructs_ukrainian_perfekt_cefr_and_examples(
             deck_id=1,
             word_de="gratulieren",
             translation_ua="вітати",
+            translation_en="To congratulate",
             part_of_speech="verb",
             partizip_ii="hat gratuliert",
             cefr_level="A2",
@@ -490,6 +561,10 @@ def test_build_enrichment_prompts_instructs_ukrainian_perfekt_cefr_and_examples(
     assert "cefr_level" in system_prompt
     assert "example_de" in system_prompt
     assert "grammar_note" in system_prompt
+    assert "translation_en" in system_prompt
+    assert "Late shift" in system_prompt
+    assert "To celebrate" in system_prompt
+    assert "School diploma" in system_prompt
     assert "Dativ (jdm. gratulieren zu + Dat.)" in system_prompt
     assert "sich + Akk. (sich bewegen)" in system_prompt
     assert "sich interessieren für + Akk." in system_prompt
@@ -502,12 +577,14 @@ def test_build_enrichment_prompts_instructs_ukrainian_perfekt_cefr_and_examples(
         assert cefr in system_prompt
 
     assert "grammar_note" in user_prompt
+    assert "translation_en" in user_prompt
     parsed_words = _extract_prompt_words(user_prompt)
     assert parsed_words == [
         {
             "word_id": 10,
             "word_de": "Beginnen",
             "translation_ua": "починати",
+            "translation_en": None,
             "part_of_speech": None,
             "partizip_ii": None,
             "cefr_level": None,
@@ -518,6 +595,7 @@ def test_build_enrichment_prompts_instructs_ukrainian_perfekt_cefr_and_examples(
             "word_id": 11,
             "word_de": "gratulieren",
             "translation_ua": "вітати",
+            "translation_en": "To congratulate",
             "part_of_speech": "verb",
             "partizip_ii": "hat gratuliert",
             "cefr_level": "A2",
@@ -593,6 +671,7 @@ async def test_enrich_service_with_real_llm_service_via_respx_mock(
                 "partizip_ii": "hat begonnen",
                 "cefr_level": " a1 ",
                 "example_de": "Der Kurs **beginnt** heute um neun Uhr.",
+                "translation_en": "To begin",
             },
             {
                 "word_id": w_kommen.id,
@@ -600,6 +679,7 @@ async def test_enrich_service_with_real_llm_service_via_respx_mock(
                 "partizip_ii": "ist gekommen",
                 "cefr_level": "A1",
                 "example_de": "Er ist pünktlich **gekommen**.",
+                "translation_en": "To come",
             },
             {
                 "word_id": w_zug.id,
@@ -607,6 +687,7 @@ async def test_enrich_service_with_real_llm_service_via_respx_mock(
                 "partizip_ii": "hat Zug",
                 "cefr_level": "A2",
                 "example_de": "Der **Zug** fährt gleich ab.",
+                "translation_en": "Train",
             },
         ],
     }
@@ -662,6 +743,7 @@ async def test_enrich_service_with_real_llm_service_via_respx_mock(
     assert w_beginnen.partizip_ii == "hat begonnen"
     assert w_beginnen.cefr_level == "A1"
     assert w_beginnen.example_de == "Der Kurs **beginnt** heute um neun Uhr."
+    assert w_beginnen.translation_en == "To begin"
 
     # Already non-empty part_of_speech ("  Verb  ") is NOT overwritten while still treated as verb
     assert w_kommen.word_de == "Kommen"
@@ -669,38 +751,44 @@ async def test_enrich_service_with_real_llm_service_via_respx_mock(
     assert w_kommen.partizip_ii == "ist gekommen"
     assert w_kommen.cefr_level == "A1"
     assert w_kommen.example_de == "Er ist pünktlich **gekommen**."
+    assert w_kommen.translation_en == "To come"
 
     assert w_zug.word_de == "der Zug"
     assert w_zug.part_of_speech == "noun"
     assert w_zug.partizip_ii is None
     assert w_zug.cefr_level == "A2"
     assert w_zug.example_de == "Der **Zug** fährt gleich ab."
+    assert w_zug.translation_en == "Train"
 
 
 async def test_enrich_service_idempotent_zero_calls_when_nothing_to_enrich(
     db_session: AsyncSession,
 ) -> None:
     _, deck = await _seed_user_and_deck(db_session, USER_A_ID)
-    # Already-complete non-verb (partizip_ii is NULL) + already-complete verb (all 4 fields)
+    # Already-complete non-verb (partizip_ii & grammar_note NULL) + already-complete verb
     await _add_word(
         db_session,
         deck_id=deck.id,
         word_de="der Tisch",
         translation_ua="стіл",
+        translation_en="Table",
         part_of_speech="noun",
         partizip_ii=None,
         cefr_level="A1",
         example_de="Der **Tisch** ist aus Holz.",
+        grammar_note=None,
     )
     await _add_word(
         db_session,
         deck_id=deck.id,
         word_de="geben",
         translation_ua="давати",
+        translation_en="To give",
         part_of_speech="verb",
         partizip_ii="hat gegeben",
         cefr_level="A1",
         example_de="Ich **gebe** dir das Buch.",
+        grammar_note=None,
     )
     await db_session.commit()
 
@@ -787,6 +875,7 @@ async def test_enrich_service_never_overwrites_existing_fields_and_backfills_onl
                     partizip_ii="ist gegeben",  # conflicting -> MUST NOT overwrite
                     cefr_level="a1",
                     example_de="Ich **gebe** dir heute ein Buch.",
+                    translation_en="To give",
                 ),
                 # Duplicate word_id for w_legacy_verb -> MUST be ignored
                 WordEnrichmentLLMItem(
@@ -795,6 +884,7 @@ async def test_enrich_service_never_overwrites_existing_fields_and_backfills_onl
                     partizip_ii="hat falsch",
                     cefr_level="C2",
                     example_de="Zweiter Versuch.",
+                    translation_en="Wrong duplicate",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_legacy_noun.id,
@@ -802,6 +892,7 @@ async def test_enrich_service_never_overwrites_existing_fields_and_backfills_onl
                     partizip_ii="hat gezogen",  # MUST NOT be written for existing noun
                     cefr_level="C1",  # conflicting -> MUST NOT overwrite existing A2
                     example_de="Der **Zug** nach Berlin fährt gleich ab.",
+                    translation_en="Train",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_legacy_adj.id,
@@ -809,6 +900,7 @@ async def test_enrich_service_never_overwrites_existing_fields_and_backfills_onl
                     partizip_ii=None,
                     cefr_level="  a1 ",
                     example_de="Er läuft sehr **schnell**.",  # conflicting -> MUST NOT overwrite
+                    translation_en="Fast",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_blank_fields.id,
@@ -816,6 +908,7 @@ async def test_enrich_service_never_overwrites_existing_fields_and_backfills_onl
                     partizip_ii="ist gelaufen",
                     cefr_level="A2",
                     example_de="Sie ist im Park **gelaufen**.",
+                    translation_en="To run",
                 ),
             ],
         )
@@ -885,6 +978,7 @@ async def test_enrich_service_sanitizes_invalid_cefr_and_example_without_db_erro
                     partizip_ii=None,
                     cefr_level="A3",  # invalid CEFR -> sanitized to None
                     example_de="Das **Haus** ist groß.",
+                    translation_en="House",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_bad_example.id,
@@ -892,6 +986,7 @@ async def test_enrich_service_sanitizes_invalid_cefr_and_example_without_db_erro
                     partizip_ii=None,
                     cefr_level="A1",
                     example_de="12345...",  # no Latin/German letters -> sanitized to None
+                    translation_en="Street",
                 ),
             ],
         )
@@ -945,6 +1040,7 @@ async def test_enrich_service_batching_and_partial_commit_on_mid_run_llm_failure
                     partizip_ii="hat getestet" if item["word_id"] % 2 == 0 else None,
                     cefr_level="A2",
                     example_de=f"Das ist **{item['word_de']}** im Satz.",
+                    translation_en=f"Word {item['word_id']}",
                 )
                 for item in batch
             ],
@@ -996,10 +1092,10 @@ async def test_enrich_endpoint_success_idempotency_limit_and_auth_modes(
 
     def _classify(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
         mapping = {
-            "Beginnen": ("verb", "hat begonnen", "A1", "Der Kurs **beginnt** morgen."),
-            "Kommen": ("verb", "ist gekommen", "A1", "Sie ist spät **gekommen**."),
-            "der Zug": ("noun", None, "A2", "Der **Zug** hat Verspätung."),
-            "schnell": ("adjective", None, "A1", "Das Fahrrad ist **schnell**."),
+            "Beginnen": ("verb", "hat begonnen", "A1", "Der Kurs **beginnt** morgen.", "To begin"),
+            "Kommen": ("verb", "ist gekommen", "A1", "Sie ist spät **gekommen**.", "To come"),
+            "der Zug": ("noun", None, "A2", "Der **Zug** hat Verspätung.", "Train"),
+            "schnell": ("adjective", None, "A1", "Das Fahrrad ist **schnell**.", "Fast"),
         }
         return WordEnrichmentBatchResponse(
             items=[
@@ -1009,6 +1105,7 @@ async def test_enrich_endpoint_success_idempotency_limit_and_auth_modes(
                     partizip_ii=mapping[item["word_de"]][1],
                     cefr_level=mapping[item["word_de"]][2],
                     example_de=mapping[item["word_de"]][3],
+                    translation_en=mapping[item["word_de"]][4],
                 )
                 for item in batch
             ],
@@ -1073,18 +1170,22 @@ async def test_enrich_endpoint_success_idempotency_limit_and_auth_modes(
         assert by_word["Beginnen"]["partizip_ii"] == "hat begonnen"
         assert by_word["Beginnen"]["cefr_level"] == "A1"
         assert by_word["Beginnen"]["example_de"] == "Der Kurs **beginnt** morgen."
+        assert by_word["Beginnen"]["translation_en"] == "To begin"
         assert by_word["Kommen"]["part_of_speech"] == "verb"
         assert by_word["Kommen"]["partizip_ii"] == "ist gekommen"
         assert by_word["Kommen"]["cefr_level"] == "A1"
         assert by_word["Kommen"]["example_de"] == "Sie ist spät **gekommen**."
+        assert by_word["Kommen"]["translation_en"] == "To come"
         assert by_word["der Zug"]["part_of_speech"] == "noun"
         assert by_word["der Zug"]["partizip_ii"] is None
         assert by_word["der Zug"]["cefr_level"] == "A2"
         assert by_word["der Zug"]["example_de"] == "Der **Zug** hat Verspätung."
+        assert by_word["der Zug"]["translation_en"] == "Train"
         assert by_word["schnell"]["part_of_speech"] == "adjective"
         assert by_word["schnell"]["partizip_ii"] is None
         assert by_word["schnell"]["cefr_level"] == "A1"
         assert by_word["schnell"]["example_de"] == "Das Fahrrad ist **schnell**."
+        assert by_word["schnell"]["translation_en"] == "Fast"
 
     user_a = await db_session.get(User, USER_A_ID)
     assert user_a is not None
@@ -1130,6 +1231,7 @@ async def test_enrich_endpoint_user_isolation_shared_decks_and_foreign_word_id_d
                     partizip_ii="hat gegeben",
                     cefr_level="A1",
                     example_de="Ich **gebe** dir das Buch.",
+                    translation_en="To give",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_a_bad_fmt.id,
@@ -1137,6 +1239,7 @@ async def test_enrich_endpoint_user_isolation_shared_decks_and_foreign_word_id_d
                     partizip_ii="gelesen",  # invalid: missing hat/ist -> must sanitize to None
                     cefr_level="A1",
                     example_de="Ich **lese** ein Buch.",
+                    translation_en="To read",
                 ),
                 # Foreign / shared / nonexistent word_ids injected by LLM MUST be ignored
                 WordEnrichmentLLMItem(
@@ -1145,6 +1248,7 @@ async def test_enrich_endpoint_user_isolation_shared_decks_and_foreign_word_id_d
                     partizip_ii="ist gegangen",
                     cefr_level="A1",
                     example_de="Er **geht** nach Hause.",
+                    translation_en="To go",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_shared.id,
@@ -1152,6 +1256,7 @@ async def test_enrich_endpoint_user_isolation_shared_decks_and_foreign_word_id_d
                     partizip_ii="hat gemacht",
                     cefr_level="A1",
                     example_de="Sie **macht** Sport.",
+                    translation_en="To do",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=999_999_999,
@@ -1159,6 +1264,7 @@ async def test_enrich_endpoint_user_isolation_shared_decks_and_foreign_word_id_d
                     partizip_ii="hat erfunden",
                     cefr_level="C1",
                     example_de="Das ist **erfunden**.",
+                    translation_en="To invent",
                 ),
             ],
         )
@@ -1194,10 +1300,12 @@ async def test_enrich_endpoint_user_isolation_shared_decks_and_foreign_word_id_d
     assert w_b.partizip_ii is None
     assert w_b.cefr_level is None
     assert w_b.example_de is None
+    assert w_b.translation_en is None
     assert w_shared.part_of_speech is None
     assert w_shared.partizip_ii is None
     assert w_shared.cefr_level is None
     assert w_shared.example_de is None
+    assert w_shared.translation_en is None
 
 
 async def test_enrich_endpoint_empty_user_makes_zero_llm_calls_and_keeps_quota_untouched(
@@ -1256,6 +1364,7 @@ async def test_enrich_endpoint_quota_429_preserves_already_committed_batch(
                     partizip_ii="hat gemacht",
                     cefr_level="A1",
                     example_de=f"Ich **mache** {item['word_de']}.",
+                    translation_en=f"To do {item['word_de']}",
                 )
                 for item in batch
             ],
@@ -1347,6 +1456,7 @@ async def test_import_auto_enriches_up_to_one_batch_when_llm_configured(
                     partizip_ii="hat geübt",
                     cefr_level="A2",
                     example_de=f"Ich habe **{item['word_de']}** geübt.",
+                    translation_en=f"To practice {item['word_de']}",
                 )
                 for item in batch
             ],
@@ -1395,11 +1505,13 @@ async def test_import_auto_enriches_up_to_one_batch_when_llm_configured(
         assert enriched.partizip_ii == "hat geübt"
         assert enriched.cefr_level == "A2"
         assert enriched.example_de == f"Ich habe **{enriched.word_de}** geübt."
+        assert enriched.translation_en == f"To practice {enriched.word_de}"
     for pending in all_words[30:]:
         assert pending.part_of_speech is None
         assert pending.partizip_ii is None
         assert pending.cefr_level is None
         assert pending.example_de is None
+        assert pending.translation_en is None
 
 
 async def test_import_and_sync_sheets_never_fail_when_llm_fails_or_unconfigured_or_quota_hit(
@@ -1517,9 +1629,9 @@ async def test_sync_sheets_auto_enriches_all_four_fields_without_overwriting_4co
 ) -> None:
     def _classify(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
         mapping = {
-            "geben": ("noun", "ist gegeben", "A1", "Ich **gebe** dir das Buch."),
-            "der Zug": ("verb", "hat gezogen", "A2", "Der **Zug** kommt pünktlich."),
-            "lesen": ("verb", "hat gelesen", "A1", "Ich **lese** eine Zeitung."),
+            "geben": ("noun", "ist gegeben", "A1", "Ich **gebe** dir das Buch.", "To give"),
+            "der Zug": ("verb", "hat gezogen", "A2", "Der **Zug** kommt pünktlich.", "Train"),
+            "lesen": ("verb", "hat gelesen", "A1", "Ich **lese** eine Zeitung.", "To read"),
         }
         return WordEnrichmentBatchResponse(
             items=[
@@ -1529,6 +1641,7 @@ async def test_sync_sheets_auto_enriches_all_four_fields_without_overwriting_4co
                     partizip_ii=mapping[item["word_de"]][1],
                     cefr_level=mapping[item["word_de"]][2],
                     example_de=mapping[item["word_de"]][3],
+                    translation_en=mapping[item["word_de"]][4],
                 )
                 for item in batch
             ],
@@ -1580,16 +1693,19 @@ async def test_sync_sheets_auto_enriches_all_four_fields_without_overwriting_4co
             assert by_word["geben"]["partizip_ii"] == "hat gegeben"
             assert by_word["geben"]["cefr_level"] == "A1"
             assert by_word["geben"]["example_de"] == "Ich **gebe** dir das Buch."
+            assert by_word["geben"]["translation_en"] == "To give"
 
             assert by_word["der Zug"]["part_of_speech"] == "noun"
             assert by_word["der Zug"]["partizip_ii"] is None
             assert by_word["der Zug"]["cefr_level"] == "A2"
             assert by_word["der Zug"]["example_de"] == "Der **Zug** kommt pünktlich."
+            assert by_word["der Zug"]["translation_en"] == "Train"
 
             assert by_word["lesen"]["part_of_speech"] == "verb"
             assert by_word["lesen"]["partizip_ii"] == "hat gelesen"
             assert by_word["lesen"]["cefr_level"] == "A1"
             assert by_word["lesen"]["example_de"] == "Ich **lese** eine Zeitung."
+            assert by_word["lesen"]["translation_en"] == "To read"
 
 
 # ---------------------------------------------------------------------------
@@ -1688,6 +1804,7 @@ async def test_enrich_grammar_note_non_overwrite_sanitization_idempotency_and_us
                     cefr_level="A1",
                     example_de="Ich **helfe** dir gern.",
                     grammar_note="Akkusativ (WRONG OVERWRITE)",
+                    translation_en="To help",
                 ),
                 # Duplicate word_id -> MUST be ignored
                 WordEnrichmentLLMItem(
@@ -1697,6 +1814,7 @@ async def test_enrich_grammar_note_non_overwrite_sanitization_idempotency_and_us
                     cefr_level="C2",
                     example_de="Duplikat.",
                     grammar_note="Genitiv",
+                    translation_en="Wrong duplicate",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_existing_note_null_llm.id,
@@ -1705,6 +1823,7 @@ async def test_enrich_grammar_note_non_overwrite_sanitization_idempotency_and_us
                     cefr_level="A1",
                     example_de="Ich **warte** auf den Bus.",
                     grammar_note=None,  # MUST NOT clear existing grammar_note
+                    translation_en="To wait",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_blank_note.id,
@@ -1713,6 +1832,7 @@ async def test_enrich_grammar_note_non_overwrite_sanitization_idempotency_and_us
                     cefr_level="A2",
                     example_de="Ich **gratuliere** dir zum Geburtstag.",
                     grammar_note="  Dativ\n\t(jdm.  gratulieren zu + Dat.)  ",
+                    translation_en="To congratulate",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_placeholder_note.id,
@@ -1721,6 +1841,7 @@ async def test_enrich_grammar_note_non_overwrite_sanitization_idempotency_and_us
                     cefr_level="A1",
                     example_de="Der **Tisch** steht im Zimmer.",
                     grammar_note="N/A",  # placeholder -> sanitized to None
+                    translation_en="Table",
                 ),
                 WordEnrichmentLLMItem(
                     word_id=w_overlong_note.id,
@@ -1729,6 +1850,7 @@ async def test_enrich_grammar_note_non_overwrite_sanitization_idempotency_and_us
                     cefr_level="A1",
                     example_de="Die **Straße** ist sehr breit.",
                     grammar_note="Dativ " + ("x" * 210),  # > 200 chars -> sanitized to None
+                    translation_en="Street",
                 ),
                 # Foreign user's word injected by LLM -> MUST be ignored
                 WordEnrichmentLLMItem(
@@ -1738,6 +1860,7 @@ async def test_enrich_grammar_note_non_overwrite_sanitization_idempotency_and_us
                     cefr_level="A2",
                     example_de="Er **bewegt** sich schnell.",
                     grammar_note="sich + Akk. (sich bewegen)",
+                    translation_en="To move",
                 ),
             ],
         )
@@ -1885,3 +2008,458 @@ async def test_auto_enrichment_on_import_and_sync_sheets_populates_grammar_note(
             assert by_word["gratulieren"]["grammar_note"] == "Dativ (jdm. gratulieren zu + Dat.)"
             assert by_word["sich bewegen"]["grammar_note"] == "sich + Akk. (sich bewegen)"
             assert by_word["der Tisch"]["grammar_note"] is None
+
+
+# ---------------------------------------------------------------------------
+# Issue #38: translation_en selection, non-overwrite, sanitization, idempotency
+# ---------------------------------------------------------------------------
+
+
+async def test_enrich_translation_en_selection_non_overwrite_sanitization_and_idempotency(
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_and_deck(db_session, USER_A_ID)
+    _, deck_b = await _seed_user_and_deck(db_session, USER_B_ID)
+
+    shared_deck = Deck(owner_id=None, title="Goethe A2 Shared", level="A2")
+    db_session.add(shared_deck)
+    await db_session.flush()
+
+    # 1. Fully-enriched verb missing ONLY translation_en (NULL) -> MUST be selected,
+    #    translation_en filled, verbs_updated MUST stay 0!
+    w_verb_only_en = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="feiern",
+        translation_ua="святкувати",
+        translation_en=None,
+        part_of_speech="verb",
+        partizip_ii="hat gefeiert",
+        cefr_level="A1",
+        example_de="Wir **feiern** heute Geburtstag.",
+        grammar_note=None,
+    )
+    # 2. Fully-enriched noun with whitespace-only translation_en -> selected & filled
+    w_blank_en = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="das Abitur",
+        translation_ua="атестат про середню освіту",
+        translation_en="  \t\n  ",
+        part_of_speech="noun",
+        partizip_ii=None,
+        cefr_level="B1",
+        example_de="Sie hat ihr **Abitur** bestanden.",
+        grammar_note=None,
+    )
+    # 3. Existing non-empty translation_en (missing example_de) -> MUST NOT overwrite on conflict
+    w_existing_en_conflict = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="das Zeugnis",
+        translation_ua="атестат",
+        translation_en="School diploma",
+        part_of_speech="noun",
+        partizip_ii=None,
+        cefr_level="A2",
+        example_de=None,
+        grammar_note=None,
+    )
+    # 4. Existing non-empty translation_en (missing example_de) -> MUST NOT clear on LLM None
+    w_existing_en_null = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="die Spätschicht",
+        translation_ua="пізня зміна",
+        translation_en="Late shift",
+        part_of_speech="noun",
+        partizip_ii=None,
+        cefr_level="B1",
+        example_de=None,
+        grammar_note=None,
+    )
+    # 5. Whitespace-only translation_en + LLM returns placeholder "N/A" -> cleared to None, remains
+    w_placeholder_en = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="der Tisch",
+        translation_ua="стіл",
+        translation_en="   ",
+        part_of_speech="noun",
+        partizip_ii=None,
+        cefr_level="A1",
+        example_de="Der **Tisch** ist neu.",
+        grammar_note=None,
+    )
+    # 6. Missing translation_en + LLM returns Cyrillic / overlong -> sanitized to None, remains
+    w_cyrillic_en = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="der Zug",
+        translation_ua="потяг",
+        translation_en=None,
+        part_of_speech="noun",
+        partizip_ii=None,
+        cefr_level="A1",
+        example_de="Der **Zug** kommt gleich.",
+        grammar_note=None,
+    )
+    w_overlong_en = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="die Straße",
+        translation_ua="вулиця",
+        translation_en=None,
+        part_of_speech="noun",
+        partizip_ii=None,
+        cefr_level="A1",
+        example_de="Die **Straße** ist breit.",
+        grammar_note=None,
+    )
+    # 7. Foreign user & shared deck words -> MUST NEVER be selected or touched
+    w_user_b = await _add_word(
+        db_session,
+        deck_id=deck_b.id,
+        word_de="das Haus",
+        translation_ua="будинок",
+        translation_en=None,
+        part_of_speech="noun",
+        cefr_level="A1",
+        example_de="Das **Haus** ist groß.",
+    )
+    w_shared = await _add_word(
+        db_session,
+        deck_id=shared_deck.id,
+        word_de="das Buch",
+        translation_ua="книга",
+        translation_en=None,
+        part_of_speech="noun",
+        cefr_level="A1",
+        example_de="Das **Buch** ist spannend.",
+    )
+    await db_session.commit()
+
+    selected_ids = await select_word_ids_for_enrichment(db_session, user_id=USER_A_ID)
+    assert selected_ids == [
+        w_verb_only_en.id,
+        w_blank_en.id,
+        w_existing_en_conflict.id,
+        w_existing_en_null.id,
+        w_placeholder_en.id,
+        w_cyrillic_en.id,
+        w_overlong_en.id,
+    ]
+
+    def _first_pass_handler(
+        batch: list[dict[str, Any]],
+        _idx: int,
+    ) -> WordEnrichmentBatchResponse:
+        by_id = {entry["word_id"]: entry for entry in batch}
+        assert by_id[w_existing_en_conflict.id]["translation_en"] == "School diploma"
+        assert by_id[w_existing_en_null.id]["translation_en"] == "Late shift"
+        assert by_id[w_verb_only_en.id]["translation_en"] is None
+
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=w_verb_only_en.id,
+                    part_of_speech="verb",
+                    partizip_ii="ist gefeiert",  # conflicting -> MUST NOT overwrite
+                    cefr_level="C2",  # conflicting -> MUST NOT overwrite
+                    example_de="Overwrite.",  # conflicting -> MUST NOT overwrite
+                    translation_en="  To\tcelebrate  ",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_blank_en.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="B1",
+                    example_de="Sie hat ihr **Abitur** bestanden.",
+                    translation_en="  High   school\n/\tsecondary   diploma  ",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_existing_en_conflict.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="A2",
+                    example_de="Er zeigt stolz sein **Zeugnis**.",
+                    translation_en="College degree (WRONG OVERWRITE)",
+                ),
+                # Duplicate word_id -> MUST be ignored
+                WordEnrichmentLLMItem(
+                    word_id=w_existing_en_conflict.id,
+                    part_of_speech="verb",
+                    partizip_ii="hat gezeugt",
+                    cefr_level="C1",
+                    example_de="Duplicate example.",
+                    translation_en="Duplicate translation",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_existing_en_null.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="B1",
+                    example_de="Heute habe ich **Spätschicht**.",
+                    translation_en=None,  # MUST NOT clear existing "Late shift"
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_placeholder_en.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de="Der **Tisch** ist neu.",
+                    translation_en="N/A",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_cyrillic_en.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de="Der **Zug** kommt gleich.",
+                    translation_en="потяг",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_overlong_en.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de="Die **Straße** ist breit.",
+                    translation_en="Street " + ("x" * 255),  # > 255 chars -> sanitized to None
+                ),
+                # Foreign & shared word_ids injected by LLM -> MUST be ignored
+                WordEnrichmentLLMItem(
+                    word_id=w_user_b.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de="Das **Haus** ist groß.",
+                    translation_en="House",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_shared.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de="Das **Buch** ist spannend.",
+                    translation_en="Book",
+                ),
+            ],
+        )
+
+    fake_llm = FakeEnrichmentLLM(handler=_first_pass_handler)
+    first_result = await enrich_user_vocabulary(
+        db_session,
+        fake_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    # 7 words processed, 0 verbs updated (w_verb_only_en already had partizip_ii),
+    # 3 words remain needing translation_en (w_placeholder_en, w_cyrillic_en, w_overlong_en)
+    assert first_result == EnrichmentResult(processed=7, verbs_updated=0, remaining=3)
+    assert len(fake_llm.calls) == 1
+
+    for w in (
+        w_verb_only_en,
+        w_blank_en,
+        w_existing_en_conflict,
+        w_existing_en_null,
+        w_placeholder_en,
+        w_cyrillic_en,
+        w_overlong_en,
+        w_user_b,
+        w_shared,
+    ):
+        await db_session.refresh(w)
+
+    assert w_verb_only_en.word_de == "feiern"
+    assert w_verb_only_en.translation_ua == "святкувати"
+    assert w_verb_only_en.translation_en == "To celebrate"
+    assert w_verb_only_en.partizip_ii == "hat gefeiert"
+    assert w_verb_only_en.cefr_level == "A1"
+    assert w_verb_only_en.example_de == "Wir **feiern** heute Geburtstag."
+
+    assert w_blank_en.translation_en == "High school / secondary diploma"
+    assert w_existing_en_conflict.translation_en == "School diploma"
+    assert w_existing_en_conflict.example_de == "Er zeigt stolz sein **Zeugnis**."
+    assert w_existing_en_null.translation_en == "Late shift"
+    assert w_existing_en_null.example_de == "Heute habe ich **Spätschicht**."
+
+    # Invalid / placeholder / overlong values cleaned to None without DB error
+    assert w_placeholder_en.translation_en is None
+    assert w_cyrillic_en.translation_en is None
+    assert w_overlong_en.translation_en is None
+
+    # Foreign and shared words untouched
+    assert w_user_b.translation_en is None
+    assert w_shared.translation_en is None
+
+    # Second pass fills the 3 remaining words with valid English translations
+    def _second_pass_handler(
+        batch: list[dict[str, Any]],
+        _idx: int,
+    ) -> WordEnrichmentBatchResponse:
+        assert [item["word_id"] for item in batch] == [
+            w_placeholder_en.id,
+            w_cyrillic_en.id,
+            w_overlong_en.id,
+        ]
+        en_map = {
+            w_placeholder_en.id: "Table",
+            w_cyrillic_en.id: "Train",
+            w_overlong_en.id: "Street",
+        }
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=item["word_id"],
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de=item["example_de"],
+                    translation_en=en_map[item["word_id"]],
+                )
+                for item in batch
+            ],
+        )
+
+    second_llm = FakeEnrichmentLLM(handler=_second_pass_handler)
+    second_result = await enrich_user_vocabulary(
+        db_session,
+        second_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    assert second_result == EnrichmentResult(processed=3, verbs_updated=0, remaining=0)
+
+    # Third pass (idempotency): all words have grammar_note IS NULL, yet ZERO LLM calls happen
+    def _forbid(_batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        raise AssertionError("LLM must not be called once translation_en is filled")
+
+    forbid_llm = FakeEnrichmentLLM(handler=_forbid)
+    third_result = await enrich_user_vocabulary(
+        db_session,
+        forbid_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    assert third_result == EnrichmentResult(processed=0, verbs_updated=0, remaining=0)
+    assert forbid_llm.calls == []
+
+    test_app = _build_test_client_app(db_session, llm_override=forbid_llm)
+    async with AsyncClient(
+        transport=ASGITransport(app=test_app),
+        base_url="http://testserver",
+    ) as client:
+        ep_resp = await client.post(
+            "/api/words/enrich-partizip",
+            headers=build_tma_headers(USER_A_ID),
+        )
+    assert ep_resp.status_code == 200
+    assert ep_resp.json() == {"processed": 0, "verbs_updated": 0, "remaining": 0}
+    assert forbid_llm.calls == []
+    user_a = await db_session.get(User, USER_A_ID)
+    assert user_a is not None
+    assert user_a.daily_llm_calls == 0
+
+
+async def test_auto_enrichment_on_import_and_sync_sheets_populates_translation_en(
+    db_session: AsyncSession,
+) -> None:
+    def _classify(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        mapping = {
+            "die Spätschicht": (
+                "noun",
+                None,
+                "B1",
+                "Er arbeitet diese Woche in der **Spätschicht**.",
+                None,
+                "Late shift",
+            ),
+            "feiern": (
+                "verb",
+                "hat gefeiert",
+                "A1",
+                "Wir **feiern** heute Abend zusammen.",
+                None,
+                "To celebrate",
+            ),
+            "das Abitur": (
+                "noun",
+                None,
+                "B1",
+                "Sie hat ihr **Abitur** mit guten Noten bestanden.",
+                None,
+                "High school / secondary diploma",
+            ),
+        }
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=item["word_id"],
+                    part_of_speech=mapping[item["word_de"]][0],
+                    partizip_ii=mapping[item["word_de"]][1],
+                    cefr_level=mapping[item["word_de"]][2],
+                    example_de=mapping[item["word_de"]][3],
+                    grammar_note=mapping[item["word_de"]][4],
+                    translation_en=mapping[item["word_de"]][5],
+                )
+                for item in batch
+            ],
+        )
+
+    fake_llm = FakeEnrichmentLLM(handler=_classify)
+    test_app = _build_test_client_app(
+        db_session,
+        llm_override=fake_llm,
+        llm_api_key="configured-key",
+    )
+
+    sheets_url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit"
+    export_url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv"
+    with respx.mock(assert_all_called=True) as mock_http:
+        mock_http.get(export_url).mock(
+            return_value=httpx.Response(
+                200,
+                text="word_de,translation_ua\ndas Abitur,атестат про середню освіту\n",
+                headers={"content-type": "text/csv; charset=utf-8"},
+            ),
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            imp_resp = await client.post(
+                "/api/words/import",
+                headers=build_tma_headers(USER_A_ID),
+                json={"text": "die Spätschicht - пізня зміна\nfeiern - святкувати\n"},
+            )
+            assert imp_resp.status_code == 200
+            assert imp_resp.json() == {"imported": 2, "duplicates": 0, "skipped": 0}
+
+            sync_resp = await client.post(
+                "/api/words/sync-sheets",
+                headers=build_tma_headers(USER_A_ID),
+                json={"sheets_url": sheets_url},
+            )
+            assert sync_resp.status_code == 200
+            assert sync_resp.json() == {"imported": 1, "duplicates": 0, "skipped": 0}
+
+            list_resp = await client.get("/api/words", headers=build_tma_headers(USER_A_ID))
+            assert list_resp.status_code == 200
+            by_word = {item["word_de"]: item for item in list_resp.json()["items"]}
+            assert by_word["die Spätschicht"]["translation_en"] == "Late shift"
+            assert by_word["feiern"]["translation_en"] == "To celebrate"
+            assert by_word["das Abitur"]["translation_en"] == "High school / secondary diploma"
+
+    # Without LLM_API_KEY configured, newly imported words keep translation_en = None
+    app_no_llm = _build_test_client_app(db_session, llm_api_key=None)
+    async with AsyncClient(
+        transport=ASGITransport(app=app_no_llm),
+        base_url="http://testserver",
+    ) as client:
+        imp_no_llm = await client.post(
+            "/api/words/import",
+            headers=build_tma_headers(USER_B_ID),
+            json={"text": "der Tisch - стіл\n"},
+        )
+        assert imp_no_llm.status_code == 200
+        words_b = (await client.get("/api/words", headers=build_tma_headers(USER_B_ID))).json()
+        assert words_b["total"] == 1
+        assert words_b["items"][0]["translation_en"] is None

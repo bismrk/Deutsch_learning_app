@@ -293,6 +293,7 @@ async def test_postgres_column_types_match_specification(db_session: AsyncSessio
 
     # Required nullable fields
     assert columns[("decks", "owner_id")][1] == "YES"
+    assert columns[("words", "translation_en")] == ("character varying", "YES")
     assert columns[("words", "part_of_speech")][1] == "YES"
     assert columns[("words", "partizip_ii")] == ("text", "YES")
     assert columns[("words", "cefr_level")] == ("character varying", "YES")
@@ -1013,5 +1014,78 @@ async def test_word_grammar_note_accepts_null_and_200_chars_and_rejects_over_200
         ),
     )
     with pytest.raises(DBAPIError, match=r"value too long for type character varying\(200\)"):
+        await db_session.flush()
+    await db_session.rollback()
+
+
+async def test_word_translation_en_accepts_null_and_255_chars_and_rejects_over_255(
+    db_session: AsyncSession,
+) -> None:
+    user = User(telegram_id=LARGE_TELEGRAM_ID_A)
+    db_session.add(user)
+    await db_session.flush()
+
+    deck = Deck(owner_id=user.telegram_id, title="Translation EN Deck", level="B1")
+    db_session.add(deck)
+    await db_session.commit()
+    deck_id = deck.id
+
+    exact_255 = ("High school / secondary diploma - mother-in-law's note " * 6)[:255]
+    assert len(exact_255) == 255
+
+    w_null = Word(
+        deck_id=deck_id,
+        word_de="der Tisch",
+        translation_ua="стіл",
+        translation_en=None,
+        source="text",
+    )
+    w_punct = Word(
+        deck_id=deck_id,
+        word_de="das Abitur",
+        translation_ua="атестат про середню освіту",
+        translation_en="High school / secondary diploma",
+        source="text",
+    )
+    w_apostrophe = Word(
+        deck_id=deck_id,
+        word_de="die Schwiegermutter",
+        translation_ua="теща / свекруха",
+        translation_en="Mother-in-law's house",
+        source="text",
+    )
+    w_exact_255 = Word(
+        deck_id=deck_id,
+        word_de="die Spätschicht",
+        translation_ua="пізня зміна",
+        translation_en=exact_255,
+        source="text",
+    )
+    db_session.add_all([w_null, w_punct, w_apostrophe, w_exact_255])
+    await db_session.commit()
+
+    fetched_null = await db_session.get(Word, w_null.id)
+    fetched_punct = await db_session.get(Word, w_punct.id)
+    fetched_apostrophe = await db_session.get(Word, w_apostrophe.id)
+    fetched_255 = await db_session.get(Word, w_exact_255.id)
+
+    assert fetched_null is not None and fetched_null.translation_en is None
+    assert fetched_punct is not None
+    assert fetched_punct.translation_en == "High school / secondary diploma"
+    assert fetched_apostrophe is not None
+    assert fetched_apostrophe.translation_en == "Mother-in-law's house"
+    assert fetched_255 is not None and fetched_255.translation_en == exact_255
+
+    # 256 characters must be rejected by PostgreSQL VARCHAR(255)
+    db_session.add(
+        Word(
+            deck_id=deck_id,
+            word_de="feiern",
+            translation_ua="святкувати",
+            translation_en="a" * 256,
+            source="text",
+        ),
+    )
+    with pytest.raises(DBAPIError, match=r"value too long for type character varying\(255\)"):
         await db_session.flush()
     await db_session.rollback()

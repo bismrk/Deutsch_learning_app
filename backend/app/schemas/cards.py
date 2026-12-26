@@ -44,6 +44,7 @@ class CardItem(BaseModel):
     word_id: int
     word_de: str
     translation_ua: str
+    translation_en: str | None = None
     part_of_speech: str | None
     partizip_ii: str | None = None
     cefr_level: str | None = None

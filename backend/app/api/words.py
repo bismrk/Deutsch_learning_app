@@ -495,6 +495,7 @@ async def list_words(
             id=word.id,
             word_de=word.word_de,
             translation_ua=word.translation_ua,
+            translation_en=word.translation_en,
             part_of_speech=word.part_of_speech,
             partizip_ii=word.partizip_ii,
             cefr_level=word.cefr_level,
@@ -646,7 +647,7 @@ async def enrich_words_partizip(
     now: Annotated[datetime, Depends(get_utc_now)],
     limit: Annotated[int, Query(ge=1, le=500)] = 150,
 ) -> WordEnrichResponse:
-    """Enrich user words missing POS, Partizip II (verbs), CEFR level, or German example."""
+    """Enrich user words missing POS, Partizip II (verbs), CEFR, example, or English translation."""
     _, changed = await ensure_user_initialized(db, user_id)
     if changed:
         await db.commit()

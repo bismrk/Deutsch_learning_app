@@ -515,9 +515,11 @@ async def test_grammar_note_migration_cycle_preserves_existing_words_and_alembic
                 )
             ).scalar_one()
 
-        # 2. Upgrade to head -> words.grammar_note VARCHAR(200) NULL added, row preserved with NULL
-        up_head = alembic_runner(test_database_url, "upgrade", "head")
-        assert up_head.returncode == 0, f"STDERR:\n{up_head.stderr}\nSTDOUT:\n{up_head.stdout}"
+        # 2. Upgrade to 3fbfcf256b15 -> words.grammar_note VARCHAR(200) NULL added, row preserved
+        up_grammar = alembic_runner(test_database_url, "upgrade", "3fbfcf256b15")
+        assert up_grammar.returncode == 0, (
+            f"STDERR:\n{up_grammar.stderr}\nSTDOUT:\n{up_grammar.stdout}"
+        )
 
         cols_after_up = await _fetch_words_columns(test_database_url)
         assert cols_after_up["grammar_note"] == ("character varying", "YES")
@@ -595,6 +597,152 @@ async def test_grammar_note_migration_cycle_preserves_existing_words_and_alembic
 
         cols_after_reup = await _fetch_words_columns(test_database_url)
         assert cols_after_reup["grammar_note"] == ("character varying", "YES")
+
+        check_res = alembic_runner(test_database_url, "check")
+        assert check_res.returncode == 0, (
+            f"STDERR:\n{check_res.stderr}\nSTDOUT:\n{check_res.stdout}"
+        )
+    finally:
+        alembic_runner(test_database_url, "upgrade", "head")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
+            )
+        await engine.dispose()
+
+
+async def test_translation_en_migration_cycle_preserves_existing_words_and_alembic_check(
+    test_database_url: str,
+    alembic_runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    migration_user_id = 9_880_000_004
+    engine = create_async_db_engine(test_database_url, poolclass=NullPool)
+    try:
+        # 1. Start at previous revision 3fbfcf256b15 (before words.translation_en)
+        down_prev = alembic_runner(test_database_url, "downgrade", "3fbfcf256b15")
+        assert down_prev.returncode == 0, (
+            f"STDERR:\n{down_prev.stderr}\nSTDOUT:\n{down_prev.stdout}"
+        )
+
+        cols_before = await _fetch_words_columns(test_database_url)
+        assert "translation_en" not in cols_before
+
+        # Seed an existing word row on revision 3fbfcf256b15
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
+            )
+            await conn.execute(
+                text("INSERT INTO users (telegram_id) VALUES (:uid)"),
+                {"uid": migration_user_id},
+            )
+            deck_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO decks (owner_id, title, level) "
+                        "VALUES (:uid, 'Translation EN Migration Deck', 'A2') RETURNING id",
+                    ),
+                    {"uid": migration_user_id},
+                )
+            ).scalar_one()
+            word_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO words (deck_id, word_de, translation_ua, "
+                        "part_of_speech, partizip_ii, cefr_level, example_de, grammar_note) "
+                        "VALUES (:deck_id, 'das Abitur', 'атестат про середню освіту', 'noun', "
+                        "NULL, 'B1', 'Sie hat ihr **Abitur** bestanden.', NULL) "
+                        "RETURNING id",
+                    ),
+                    {"deck_id": deck_id},
+                )
+            ).scalar_one()
+
+        # 2. Upgrade to head -> words.translation_en VARCHAR(255) NULL added, row preserved
+        up_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert up_head.returncode == 0, f"STDERR:\n{up_head.stderr}\nSTDOUT:\n{up_head.stdout}"
+
+        cols_after_up = await _fetch_words_columns(test_database_url)
+        assert cols_after_up["translation_en"] == ("character varying", "YES")
+
+        async with engine.begin() as conn:
+            col_len = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT character_maximum_length
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = 'words'
+                          AND column_name = 'translation_en'
+                        """,
+                    ),
+                )
+            ).scalar_one()
+            assert col_len == 255
+
+            row = (
+                await conn.execute(
+                    text(
+                        "SELECT word_de, translation_ua, translation_en, part_of_speech, "
+                        "partizip_ii, cefr_level, example_de, grammar_note "
+                        "FROM words WHERE id = :wid",
+                    ),
+                    {"wid": word_id},
+                )
+            ).one()
+            assert row.word_de == "das Abitur"
+            assert row.translation_ua == "атестат про середню освіту"
+            assert row.translation_en is None
+            assert row.part_of_speech == "noun"
+            assert row.partizip_ii is None
+            assert row.cefr_level == "B1"
+            assert row.example_de == "Sie hat ihr **Abitur** bestanden."
+            assert row.grammar_note is None
+
+            await conn.execute(
+                text(
+                    "UPDATE words SET translation_en = 'High school / secondary diploma' "
+                    "WHERE id = :wid",
+                ),
+                {"wid": word_id},
+            )
+
+        # 3. Downgrade -1 -> words.translation_en dropped, existing row preserved intact
+        down_one = alembic_runner(test_database_url, "downgrade", "-1")
+        assert down_one.returncode == 0, f"STDERR:\n{down_one.stderr}\nSTDOUT:\n{down_one.stdout}"
+
+        cols_after_down = await _fetch_words_columns(test_database_url)
+        assert "translation_en" not in cols_after_down
+
+        async with engine.connect() as conn:
+            preserved = (
+                await conn.execute(
+                    text(
+                        "SELECT word_de, translation_ua, part_of_speech, partizip_ii, "
+                        "cefr_level, example_de, grammar_note FROM words WHERE id = :wid",
+                    ),
+                    {"wid": word_id},
+                )
+            ).one()
+            assert preserved.word_de == "das Abitur"
+            assert preserved.translation_ua == "атестат про середню освіту"
+            assert preserved.part_of_speech == "noun"
+            assert preserved.partizip_ii is None
+            assert preserved.cefr_level == "B1"
+            assert preserved.example_de == "Sie hat ihr **Abitur** bestanden."
+            assert preserved.grammar_note is None
+
+        # 4. Re-upgrade to head and verify `alembic check` passes cleanly
+        reup_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert reup_head.returncode == 0, (
+            f"STDERR:\n{reup_head.stderr}\nSTDOUT:\n{reup_head.stdout}"
+        )
+
+        cols_after_reup = await _fetch_words_columns(test_database_url)
+        assert cols_after_reup["translation_en"] == ("character varying", "YES")
 
         check_res = alembic_runner(test_database_url, "check")
         assert check_res.returncode == 0, (

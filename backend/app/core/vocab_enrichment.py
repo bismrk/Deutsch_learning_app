@@ -1,4 +1,4 @@
-"""Batch LLM vocabulary enrichment service for POS, Partizip II, CEFR, examples, and grammar."""
+"""Batch LLM vocabulary enrichment for POS, Partizip II, CEFR, examples, grammar, and English."""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ DEFAULT_ENRICH_BATCH_SIZE = 30
 AUTO_ENRICH_MAX_WORDS = 30
 MAX_EXAMPLE_DE_LENGTH = 500
 MAX_GRAMMAR_NOTE_LENGTH = 200
+MAX_TRANSLATION_EN_LENGTH = 255
 
 ALLOWED_PARTS_OF_SPEECH = frozenset(
     {
@@ -45,15 +46,17 @@ ALLOWED_CEFR_LEVELS = frozenset({"A1", "A2", "B1", "B2", "C1", "C2"})
 _WHITESPACE_CHARS = " \t\r\n"
 _PARTIZIP_II_RE = re.compile(r"^(hat|ist)\s+(.+)$", re.IGNORECASE)
 _HAS_LETTER_RE = re.compile(r"[A-Za-zÄÖÜäöüß]")
-_GRAMMAR_NOTE_PLACEHOLDERS = frozenset({"none", "null", "n/a", "na"})
+_HAS_LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+_PLACEHOLDER_VALUES = frozenset({"none", "null", "n/a", "na"})
 
 _ENRICHMENT_SYSTEM_PROMPT = (
     "Ти — лінгвістичний асистент для українського тренажера німецької мови.\n"
     "Твоє завдання — за один пакетний запит для кожного переданого слова зі словника "
-    "визначити та повернути 5 полів метаданих: частину мови (`part_of_speech`), форму "
+    "визначити та повернути 6 полів метаданих: частину мови (`part_of_speech`), форму "
     "Perfekt (`partizip_ii` лише для дієслів), рівень складності CEFR (`cefr_level`), "
-    "природне речення-приклад німецькою мовою (`example_de`) та опційну стислу примітку "
-    "щодо граматичних нюансів (`grammar_note`).\n\n"
+    "природне речення-приклад німецькою мовою (`example_de`), опційну стислу примітку "
+    "щодо граматичних нюансів (`grammar_note`) та стислий природний англійський переклад "
+    "(`translation_en`).\n\n"
     "Обов'язкові правила:\n"
     "1. Поле `part_of_speech` має бути одним із 6 значень у нижньому регістрі: "
     "`verb`, `noun`, `adjective`, `adverb`, `phrase`, `other`.\n"
@@ -82,21 +85,26 @@ _ENRICHMENT_SYSTEM_PROMPT = (
     "`Dativ (jdm. helfen)`). Якщо особливого граматичного нюансу немає (зокрема для звичайних "
     "іменників, прикметників і регулярних дієслів зі звичайним Akkusativ), повертай "
     '`"grammar_note": null` (не використовуй заглушки на кшталт `"none"`, `"n/a"` чи `"-"`).\n'
-    "8. У вхідних даних можуть бути вже заповнені поля (`part_of_speech`, `partizip_ii`, "
-    "`cefr_level`, `example_de`, `grammar_note`) — використовуй їх як контекст і зберігай "
-    "узгодженість.\n"
-    "9. Не змінюй `word_id` і повертай записи лише для переданих слів.\n"
-    "10. Повертай виключно валідний JSON-об'єкт формату:\n"
+    "8. Поле `translation_en` — стислий природний англійський переклад (до 255 символів) для "
+    "кожного німецького слова, узгоджений із `word_de` та `translation_ua` (наприклад: "
+    '`"Late shift"`, `"To celebrate"`, `"School diploma"`, `"High school / secondary diploma"`). '
+    'Не використовуй заглушки на кшталт `"none"`, `"null"`, `"n/a"` чи `"-"`.\n'
+    "9. У вхідних даних можуть бути вже заповнені поля (`part_of_speech`, `partizip_ii`, "
+    "`cefr_level`, `example_de`, `grammar_note`, `translation_en`) — використовуй їх як "
+    "контекст і зберігай узгодженість.\n"
+    "10. Не змінюй `word_id` і повертай записи лише для переданих слів.\n"
+    "11. Повертай виключно валідний JSON-об'єкт формату:\n"
     '{"items": ['
     '{"word_id": 1, "part_of_speech": "verb", "partizip_ii": "hat gratuliert", '
     '"cefr_level": "A2", "example_de": "Ich **gratuliere** dir zum Geburtstag.", '
-    '"grammar_note": "Dativ (jdm. gratulieren zu + Dat.)"}, '
+    '"grammar_note": "Dativ (jdm. gratulieren zu + Dat.)", '
+    '"translation_en": "To congratulate"}, '
     '{"word_id": 2, "part_of_speech": "verb", "partizip_ii": "ist gekommen", '
     '"cefr_level": "A1", "example_de": "Mein Freund ist pünktlich **gekommen**.", '
-    '"grammar_note": null}, '
+    '"grammar_note": null, "translation_en": "To come"}, '
     '{"word_id": 3, "part_of_speech": "noun", "partizip_ii": null, '
     '"cefr_level": "A2", "example_de": "Der **Zug** nach Berlin fährt gleich ab.", '
-    '"grammar_note": null}'
+    '"grammar_note": null, "translation_en": "Train"}'
     "]}"
 )
 
@@ -112,6 +120,7 @@ class WordEnrichmentLLMItem(BaseModel):
     cefr_level: StrictStr | None = None
     example_de: StrictStr | None = None
     grammar_note: StrictStr | None = None
+    translation_en: StrictStr | None = None
 
     @field_validator("part_of_speech", mode="after")
     @classmethod
@@ -207,11 +216,27 @@ def sanitize_grammar_note(raw_value: str | None) -> str | None:
     collapsed = " ".join(raw_value.split())
     if not collapsed:
         return None
-    if collapsed.lower() in _GRAMMAR_NOTE_PLACEHOLDERS:
+    if collapsed.lower() in _PLACEHOLDER_VALUES:
         return None
     if len(collapsed) > MAX_GRAMMAR_NOTE_LENGTH:
         return None
     if not _HAS_LETTER_RE.search(collapsed):
+        return None
+    return collapsed
+
+
+def sanitize_translation_en(raw_value: str | None) -> str | None:
+    """Normalize an English translation; reject blank, placeholder, non-Latin, or overlong text."""
+    if raw_value is None:
+        return None
+    collapsed = " ".join(raw_value.split())
+    if not collapsed:
+        return None
+    if collapsed.lower() in _PLACEHOLDER_VALUES:
+        return None
+    if len(collapsed) > MAX_TRANSLATION_EN_LENGTH:
+        return None
+    if not _HAS_LATIN_LETTER_RE.search(collapsed):
         return None
     return collapsed
 
@@ -227,6 +252,7 @@ def build_enrichment_prompts(words: Sequence[Word]) -> tuple[str, str]:
             "word_id": word.id,
             "word_de": word.word_de,
             "translation_ua": word.translation_ua,
+            "translation_en": word.translation_en,
             "part_of_speech": word.part_of_speech,
             "partizip_ii": word.partizip_ii,
             "cefr_level": word.cefr_level,
@@ -238,8 +264,9 @@ def build_enrichment_prompts(words: Sequence[Word]) -> tuple[str, str]:
     user_prompt = (
         "Доповни метадані наведених слів: визнач `part_of_speech`, `partizip_ii` "
         "(лише для дієслів), `cefr_level` (`A1`–`C2`), `example_de` із виділенням "
-        "цільового слова у `**...**` та опційне `grammar_note` (лише за наявності "
-        "особливого граматичного нюансу, інакше `null`).\n"
+        "цільового слова у `**...**`, опційне `grammar_note` (лише за наявності "
+        "особливого граматичного нюансу, інакше `null`) та стислий англійський "
+        "переклад `translation_en`.\n"
         f"{json.dumps({'words': payload}, ensure_ascii=False)}"
     )
     return _ENRICHMENT_SYSTEM_PROMPT, user_prompt
@@ -253,11 +280,12 @@ def _is_blank_column(column: Any) -> Any:
 
 
 def _needs_enrichment_filter() -> Any:
-    """SQL predicate matching words lacking POS, CEFR, example_de, or Partizip II (for verbs)."""
+    """SQL predicate matching words lacking POS, CEFR, example_de, translation_en, or Partizip."""
     return or_(
         _is_blank_column(Word.part_of_speech),
         _is_blank_column(Word.cefr_level),
         _is_blank_column(Word.example_de),
+        _is_blank_column(Word.translation_en),
         and_(
             func.lower(func.btrim(Word.part_of_speech, _WHITESPACE_CHARS)) == "verb",
             _is_blank_column(Word.partizip_ii),
@@ -374,6 +402,13 @@ def _apply_batch_enrichment(
                 word.grammar_note = sanitized_grammar_note
             elif word.grammar_note is not None:
                 word.grammar_note = None
+
+        if not _has_non_empty_value(word.translation_en):
+            sanitized_translation_en = sanitize_translation_en(item.translation_en)
+            if sanitized_translation_en is not None:
+                word.translation_en = sanitized_translation_en
+            elif word.translation_en is not None:
+                word.translation_en = None
 
         processed += 1
 
@@ -555,6 +590,7 @@ __all__ = [
     "DEFAULT_ENRICH_BATCH_SIZE",
     "MAX_EXAMPLE_DE_LENGTH",
     "MAX_GRAMMAR_NOTE_LENGTH",
+    "MAX_TRANSLATION_EN_LENGTH",
     "EnrichmentResult",
     "WordEnrichmentBatchResponse",
     "WordEnrichmentLLMItem",
@@ -567,6 +603,7 @@ __all__ = [
     "sanitize_example_de",
     "sanitize_grammar_note",
     "sanitize_partizip_ii",
+    "sanitize_translation_en",
     "select_word_ids_for_enrichment",
 ]
 

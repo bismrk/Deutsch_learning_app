@@ -49,6 +49,7 @@ EXPECTED_WORD_ITEM_KEYS = frozenset(
         "id",
         "word_de",
         "translation_ua",
+        "translation_en",
         "part_of_speech",
         "partizip_ii",
         "cefr_level",
@@ -1529,6 +1530,7 @@ async def test_four_column_import_persists_partizip_ii_across_xlsx_csv_and_sheet
 
     for item in items:
         assert set(item.keys()) == EXPECTED_WORD_ITEM_KEYS
+        assert item["translation_en"] is None
         assert item["cefr_level"] is None
         assert item["example_de"] is None
         assert item["grammar_note"] is None
@@ -1682,3 +1684,75 @@ async def test_get_words_returns_grammar_note_with_user_isolation(
     assert set(payload_b["items"][0].keys()) == EXPECTED_WORD_ITEM_KEYS
     assert payload_b["items"][0]["word_de"] == "sich interessieren"
     assert payload_b["items"][0]["grammar_note"] == "sich interessieren für + Akk."
+
+
+async def test_get_words_returns_translation_en_with_user_isolation_and_auth(
+    words_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    user_a = User(telegram_id=USER_A_ID)
+    user_b = User(telegram_id=USER_B_ID)
+    db_session.add_all([user_a, user_b])
+    await db_session.flush()
+
+    deck_a = Deck(owner_id=USER_A_ID, title=DEFAULT_DECK_TITLE, level=DEFAULT_DECK_LEVEL)
+    deck_b = Deck(owner_id=USER_B_ID, title=DEFAULT_DECK_TITLE, level=DEFAULT_DECK_LEVEL)
+    db_session.add_all([deck_a, deck_b])
+    await db_session.flush()
+
+    w_a_with_en = Word(
+        deck_id=deck_a.id,
+        word_de="das Abitur",
+        translation_ua="атестат про середню освіту",
+        translation_en="High school / secondary diploma",
+        part_of_speech="noun",
+        cefr_level="B1",
+        example_de="Sie hat ihr **Abitur** bestanden.",
+        source="text",
+    )
+    w_a_without_en = Word(
+        deck_id=deck_a.id,
+        word_de="der Tisch",
+        translation_ua="стіл",
+        translation_en=None,
+        part_of_speech="noun",
+        source="text",
+    )
+    w_b_only = Word(
+        deck_id=deck_b.id,
+        word_de="die Spätschicht",
+        translation_ua="пізня зміна",
+        translation_en="Late shift",
+        part_of_speech="noun",
+        source="text",
+    )
+    db_session.add_all([w_a_with_en, w_a_without_en, w_b_only])
+    await db_session.commit()
+
+    # TMA auth for User A
+    resp_a = await words_client.get("/api/words", headers=build_tma_headers(USER_A_ID))
+    assert resp_a.status_code == 200
+    payload_a = resp_a.json()
+    assert payload_a["total"] == 2
+    by_word_a = {item["word_de"]: item for item in payload_a["items"]}
+    assert set(by_word_a.keys()) == {"das Abitur", "der Tisch"}
+    for item in payload_a["items"]:
+        assert set(item.keys()) == EXPECTED_WORD_ITEM_KEYS
+    assert by_word_a["das Abitur"]["translation_en"] == "High school / secondary diploma"
+    assert by_word_a["der Tisch"]["translation_en"] is None
+
+    # Bot auth for User B sees only User B's word and translation_en
+    resp_b = await words_client.get("/api/words", headers=build_bot_headers(USER_B_ID))
+    assert resp_b.status_code == 200
+    payload_b = resp_b.json()
+    assert payload_b["total"] == 1
+    assert set(payload_b["items"][0].keys()) == EXPECTED_WORD_ITEM_KEYS
+    assert payload_b["items"][0]["word_de"] == "die Spätschicht"
+    assert payload_b["items"][0]["translation_en"] == "Late shift"
+
+    # Invalid auth returns 401
+    resp_invalid = await words_client.get(
+        "/api/words",
+        headers=build_bot_headers(USER_A_ID, api_key="wrong-key"),
+    )
+    assert resp_invalid.status_code == 401

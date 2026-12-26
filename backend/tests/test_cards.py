@@ -51,6 +51,7 @@ EXPECTED_CARD_ITEM_KEYS = frozenset(
         "word_id",
         "word_de",
         "translation_ua",
+        "translation_en",
         "part_of_speech",
         "partizip_ii",
         "cefr_level",
@@ -175,6 +176,7 @@ async def _add_word_card(
     deck_id: int,
     word_de: str,
     translation_ua: str,
+    translation_en: str | None = None,
     part_of_speech: str | None = "noun",
     partizip_ii: str | None = None,
     cefr_level: str | None = None,
@@ -192,6 +194,7 @@ async def _add_word_card(
         deck_id=deck_id,
         word_de=word_de,
         translation_ua=translation_ua,
+        translation_en=translation_en,
         part_of_speech=part_of_speech,
         partizip_ii=partizip_ii,
         cefr_level=cefr_level,
@@ -2761,3 +2764,90 @@ async def test_get_next_card_returns_grammar_note_with_category_fallback_and_use
     assert set(card_b.keys()) == EXPECTED_CARD_ITEM_KEYS
     assert card_b["word_id"] == w_b_verb.id
     assert card_b["grammar_note"] == note_b
+
+
+async def test_get_next_card_returns_translation_en_with_null_and_user_isolation(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_with_deck(db_session, USER_A_ID)
+    _, deck_b = await _seed_user_with_deck(db_session, USER_B_ID)
+
+    w_a_noun, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="das Abitur",
+        translation_ua="атестат про середню освіту",
+        translation_en="High school / secondary diploma",
+        part_of_speech="noun",
+        cefr_level="B1",
+        example_de="Sie hat ihr **Abitur** bestanden.",
+        state=0,
+        reps=0,
+        due_at=FIXED_NOW,
+    )
+    w_a_verb, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="feiern",
+        translation_ua="святкувати",
+        translation_en=None,
+        part_of_speech="verb",
+        state=0,
+        reps=0,
+        due_at=FIXED_NOW,
+    )
+    w_b_noun, _ = await _add_word_card(
+        db_session,
+        user_id=USER_B_ID,
+        deck_id=deck_b.id,
+        word_de="die Spätschicht",
+        translation_ua="пізня зміна",
+        translation_en="Late shift",
+        part_of_speech="noun",
+        state=0,
+        reps=0,
+        due_at=FIXED_NOW,
+    )
+    await db_session.commit()
+
+    headers_a = build_tma_headers(USER_A_ID)
+    headers_b = build_bot_headers(USER_B_ID)
+
+    # User A noun returns exact translation_en verbatim
+    resp_noun = await cards_client.get(
+        "/api/cards/next",
+        headers=headers_a,
+        params={"category": "noun"},
+    )
+    assert resp_noun.status_code == 200
+    noun_card = resp_noun.json()["card"]
+    assert set(noun_card.keys()) == EXPECTED_CARD_ITEM_KEYS
+    assert noun_card["word_id"] == w_a_noun.id
+    assert noun_card["translation_en"] == "High school / secondary diploma"
+
+    # User A verb returns translation_en=None
+    resp_verb = await cards_client.get(
+        "/api/cards/next",
+        headers=headers_a,
+        params={"category": "verb"},
+    )
+    assert resp_verb.status_code == 200
+    verb_card = resp_verb.json()["card"]
+    assert set(verb_card.keys()) == EXPECTED_CARD_ITEM_KEYS
+    assert verb_card["word_id"] == w_a_verb.id
+    assert verb_card["translation_en"] is None
+
+    # User B sees only User B's card & translation_en
+    resp_b = await cards_client.get("/api/cards/next", headers=headers_b)
+    assert resp_b.status_code == 200
+    card_b = resp_b.json()["card"]
+    assert set(card_b.keys()) == EXPECTED_CARD_ITEM_KEYS
+    assert card_b["word_id"] == w_b_noun.id
+    assert card_b["translation_en"] == "Late shift"
+
+    # Invalid/missing auth still returns 401
+    resp_unauth = await cards_client.get("/api/cards/next")
+    assert resp_unauth.status_code == 401
