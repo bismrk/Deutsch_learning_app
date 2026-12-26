@@ -2294,4 +2294,144 @@ describe("CardsPage", () => {
       }
     }
   });
+
+  it("ignores definite article case for noun cards while preserving noun stem case sensitivity, gender badge/tone, and FSRS recommendations", async () => {
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+    const antwortCard = makeCard({
+      word_id: 801,
+      word_de: "Die Antwort",
+      translation_ua: "відповідь",
+      part_of_speech: "noun",
+    });
+    const loadAntwort = vi
+      .fn()
+      .mockResolvedValue(makeNextResponse({ card: antwortCard }));
+
+    // 1. "die Antwort" vs "Die Antwort" -> 100% match, die tone/badge, rating 3 ("Добре") recommended
+    const { unmount: unmountExact } = render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadAntwort}
+      />,
+    );
+    await openCategory("Іменники");
+    await waitFor(() => {
+      expect(screen.getByText("відповідь")).toBeTruthy();
+    });
+
+    fireEvent.change(screen.getByLabelText("Введіть слово німецькою"), {
+      target: { value: "die Antwort" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+
+    const exactCardEl = screen.getByTestId("flashcard");
+    expect(exactCardEl.getAttribute("data-card-tone")).toBe("die");
+    expect(exactCardEl.className).toContain("flashcard--die");
+    expect(screen.getByTestId("badge-article").getAttribute("data-article")).toBe(
+      "die",
+    );
+    expect(screen.getByTestId("badge-article").textContent).toBe("die");
+
+    const exactUserDiff = screen.getByTestId("diff-user-answer");
+    const exactUserSegs = Array.from(
+      exactUserDiff.querySelectorAll("[data-diff-kind]"),
+    );
+    expect(exactUserSegs).toHaveLength(1);
+    expect(exactUserSegs[0]?.getAttribute("data-diff-kind")).toBe("match");
+    expect(exactUserSegs[0]?.textContent).toBe("die Antwort");
+    expect(exactUserDiff.querySelector("[data-diff-kind='wrong']")).toBeNull();
+    expect(exactUserDiff.querySelector("[data-diff-kind='missing']")).toBeNull();
+
+    const exactExpectedDiff = screen.getByTestId("diff-expected-answer");
+    const exactExpectedSegs = Array.from(
+      exactExpectedDiff.querySelectorAll("[data-diff-kind]"),
+    );
+    expect(exactExpectedSegs).toHaveLength(1);
+    expect(exactExpectedSegs[0]?.getAttribute("data-diff-kind")).toBe("match");
+    expect(exactExpectedSegs[0]?.textContent).toBe("Die Antwort");
+    expect(
+      exactExpectedDiff.querySelector("[data-diff-kind='missed']"),
+    ).toBeNull();
+
+    const exactRatingGroup = screen.getByRole("group", {
+      name: "Оцінка картки за FSRS",
+    });
+    expect(
+      within(exactRatingGroup)
+        .getByRole("button", { name: /Добре/ })
+        .getAttribute("data-recommended"),
+    ).toBe("true");
+    expect(
+      within(exactRatingGroup)
+        .getByRole("button", { name: /Важко/ })
+        .getAttribute("data-recommended"),
+    ).toBeNull();
+    unmountExact();
+
+    // 2. "die antwort" vs "Die Antwort" -> "die " match, "a"/"A" wrong/missed, rating 2 ("Важко") recommended
+    const { unmount: unmountLowerStem } = render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadAntwort}
+      />,
+    );
+    await openCategory("Іменники");
+    await waitFor(() => {
+      expect(screen.getByText("відповідь")).toBeTruthy();
+    });
+
+    fireEvent.change(screen.getByLabelText("Введіть слово німецькою"), {
+      target: { value: "die antwort" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+
+    const lowerCardEl = screen.getByTestId("flashcard");
+    expect(lowerCardEl.getAttribute("data-card-tone")).toBe("die");
+    expect(screen.getByTestId("badge-article").getAttribute("data-article")).toBe(
+      "die",
+    );
+
+    const lowerUserSegs = Array.from(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelectorAll("[data-diff-kind]"),
+    ).map((el) => ({
+      text: el.textContent,
+      kind: el.getAttribute("data-diff-kind"),
+    }));
+    expect(lowerUserSegs).toEqual([
+      { text: "die ", kind: "match" },
+      { text: "a", kind: "wrong" },
+      { text: "ntwort", kind: "match" },
+    ]);
+
+    const lowerExpectedSegs = Array.from(
+      screen
+        .getByTestId("diff-expected-answer")
+        .querySelectorAll("[data-diff-kind]"),
+    ).map((el) => ({
+      text: el.textContent,
+      kind: el.getAttribute("data-diff-kind"),
+    }));
+    expect(lowerExpectedSegs).toEqual([
+      { text: "Die ", kind: "match" },
+      { text: "A", kind: "missed" },
+      { text: "ntwort", kind: "match" },
+    ]);
+
+    const lowerRatingGroup = screen.getByRole("group", {
+      name: "Оцінка картки за FSRS",
+    });
+    expect(
+      within(lowerRatingGroup)
+        .getByRole("button", { name: /Важко/ })
+        .getAttribute("data-recommended"),
+    ).toBe("true");
+    expect(
+      within(lowerRatingGroup)
+        .getByRole("button", { name: /Добре/ })
+        .getAttribute("data-recommended"),
+    ).toBeNull();
+    unmountLowerStem();
+  });
 });

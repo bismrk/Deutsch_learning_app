@@ -45,6 +45,8 @@ export interface BoldTextToken {
 }
 
 const ARTICLE_PREFIX_RE = /^(der|die|das)\s+(.+)$/i;
+const DEFINITE_ARTICLE_AT_BOUNDARY_RE =
+  /(^|, )([dD][eE][rR]|[dD][iI][eE]|[dD][aA][sS])(?= )/g;
 const NOUN_GENDER_RE = /^(der|das|die)\s+\S/i;
 const AUX_PREFIX_RE = /^(hat|ist)\s+(.+)$/i;
 
@@ -177,6 +179,14 @@ export function parseBoldMarkdown(text: string): BoldTextToken[] {
   return tokens;
 }
 
+function normalizeNounArticlesForComparison(value: string): string {
+  return value.replace(
+    DEFINITE_ARTICLE_AT_BOUNDARY_RE,
+    (_, boundary: string, article: string) =>
+      `${boundary}${article.toLowerCase()}`,
+  );
+}
+
 function charsEqual(a: string, b: string, caseSensitive: boolean): boolean {
   return caseSensitive ? a === b : a.toLowerCase() === b.toLowerCase();
 }
@@ -207,12 +217,16 @@ function buildAnkiDiff(
   user: string,
   target: string,
   caseSensitive: boolean,
+  compareUser = user,
+  compareTarget = target,
 ): {
   userSegments: AnkiUserSegment[];
   expectedSegments: AnkiExpectedSegment[];
 } {
   const u = Array.from(user);
   const t = Array.from(target);
+  const uCmp = Array.from(compareUser);
+  const tCmp = Array.from(compareTarget);
   const n = u.length;
   const m = t.length;
 
@@ -236,7 +250,7 @@ function buildAnkiDiff(
   while (
     prefixLen < n &&
     prefixLen < m &&
-    charsEqual(u[prefixLen]!, t[prefixLen]!, caseSensitive)
+    charsEqual(uCmp[prefixLen]!, tCmp[prefixLen]!, caseSensitive)
   ) {
     prefixLen += 1;
   }
@@ -253,8 +267,8 @@ function buildAnkiDiff(
     suffixLen < n - prefixLen &&
     suffixLen < m - prefixLen &&
     charsEqual(
-      u[n - 1 - suffixLen]!,
-      t[m - 1 - suffixLen]!,
+      uCmp[n - 1 - suffixLen]!,
+      tCmp[m - 1 - suffixLen]!,
       caseSensitive,
     )
   ) {
@@ -274,6 +288,8 @@ function buildAnkiDiff(
 
   const uMid = u.slice(prefixLen, n - suffixLen);
   const tMid = t.slice(prefixLen, m - suffixLen);
+  const uMidCmp = uCmp.slice(prefixLen, n - suffixLen);
+  const tMidCmp = tCmp.slice(prefixLen, m - suffixLen);
   const nu = uMid.length;
   const mt = tMid.length;
 
@@ -301,9 +317,9 @@ function buildAnkiDiff(
     for (let i = nu - 1; i >= 0; i -= 1) {
       const row = dp[i]!;
       const nextRow = dp[i + 1]!;
-      const uChar = uMid[i]!;
+      const uCmpChar = uMidCmp[i]!;
       for (let j = mt - 1; j >= 0; j -= 1) {
-        if (charsEqual(uChar, tMid[j]!, caseSensitive)) {
+        if (charsEqual(uCmpChar, tMidCmp[j]!, caseSensitive)) {
           row[j] = nextRow[j + 1]!;
         } else {
           const sub = nextRow[j + 1]!;
@@ -319,9 +335,14 @@ function buildAnkiDiff(
     while (i < nu && j < mt) {
       const uChar = uMid[i]!;
       const tChar = tMid[j]!;
+      const uCmpChar = uMidCmp[i]!;
+      const tCmpChar = tMidCmp[j]!;
       const cur = dp[i]![j]!;
 
-      if (charsEqual(uChar, tChar, caseSensitive) && cur === dp[i + 1]![j + 1]!) {
+      if (
+        charsEqual(uCmpChar, tCmpChar, caseSensitive) &&
+        cur === dp[i + 1]![j + 1]!
+      ) {
         userSegments.push({ text: uChar, kind: "match" });
         expectedSegments.push({ text: tChar, kind: "match" });
         i += 1;
@@ -707,7 +728,14 @@ export function checkGermanSpelling(
     );
   }
 
-  if (stringsEqual(normalizedAnswer, normalizedTarget, caseSensitive)) {
+  const compareAnswer = caseSensitive
+    ? normalizeNounArticlesForComparison(normalizedAnswer)
+    : normalizedAnswer;
+  const compareTarget = caseSensitive
+    ? normalizeNounArticlesForComparison(normalizedTarget)
+    : normalizedTarget;
+
+  if (stringsEqual(compareAnswer, compareTarget, caseSensitive)) {
     return {
       isExact: true,
       verdict: "exact",
@@ -719,9 +747,15 @@ export function checkGermanSpelling(
     };
   }
 
-  const diff = buildAnkiDiff(normalizedAnswer, normalizedTarget, caseSensitive);
+  const diff = buildAnkiDiff(
+    normalizedAnswer,
+    normalizedTarget,
+    caseSensitive,
+    compareAnswer,
+    compareTarget,
+  );
 
-  if (isMinorOrthographyMatch(normalizedAnswer, normalizedTarget, caseSensitive)) {
+  if (isMinorOrthographyMatch(compareAnswer, compareTarget, caseSensitive)) {
     return {
       isExact: false,
       verdict: "minor_typo",
@@ -732,11 +766,11 @@ export function checkGermanSpelling(
     };
   }
 
-  const targetArticleMatch = ARTICLE_PREFIX_RE.exec(normalizedTarget);
+  const targetArticleMatch = ARTICLE_PREFIX_RE.exec(compareTarget);
   if (targetArticleMatch) {
     const targetArticle = targetArticleMatch[1]!;
     const targetRest = targetArticleMatch[2]!;
-    const userArticleMatch = ARTICLE_PREFIX_RE.exec(normalizedAnswer);
+    const userArticleMatch = ARTICLE_PREFIX_RE.exec(compareAnswer);
 
     if (userArticleMatch) {
       const userArticle = userArticleMatch[1]!;
@@ -756,8 +790,8 @@ export function checkGermanSpelling(
         };
       }
     } else if (
-      stringsEqual(normalizedAnswer, targetRest, caseSensitive) ||
-      isMinorOrthographyMatch(normalizedAnswer, targetRest, caseSensitive)
+      stringsEqual(compareAnswer, targetRest, caseSensitive) ||
+      isMinorOrthographyMatch(compareAnswer, targetRest, caseSensitive)
     ) {
       return {
         isExact: false,

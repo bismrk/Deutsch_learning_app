@@ -22,15 +22,23 @@ function assertAnkiDiffInvariants(result: SpellingCheckResult) {
     .join("");
   expect(userNonMissing).toBe(result.normalizedAnswer);
 
-  for (const segment of result.userSegments) {
+  for (let i = 0; i < result.userSegments.length; i += 1) {
+    const segment = result.userSegments[i]!;
     expect(segment.text.length).toBeGreaterThan(0);
     if (segment.kind === "missing") {
       expect(segment.text).toMatch(/^-+$/);
     }
+    if (i > 0) {
+      expect(segment.kind).not.toBe(result.userSegments[i - 1]!.kind);
+    }
   }
 
-  for (const segment of result.expectedSegments) {
+  for (let i = 0; i < result.expectedSegments.length; i += 1) {
+    const segment = result.expectedSegments[i]!;
     expect(segment.text.length).toBeGreaterThan(0);
+    if (i > 0) {
+      expect(segment.kind).not.toBe(result.expectedSegments[i - 1]!.kind);
+    }
   }
 }
 
@@ -77,15 +85,16 @@ describe("spellingCheck", () => {
       const upperArticleNoun = checkGermanSpelling("DER Zug", "der Zug", {
         partOfSpeech: "noun",
       });
-      expect(upperArticleNoun.isExact).toBe(false);
-      expect(upperArticleNoun.verdict).toBe("minor_typo");
+      expect(upperArticleNoun.isExact).toBe(true);
+      expect(upperArticleNoun.verdict).toBe("exact");
+      expect(upperArticleNoun.recommendedRating).toBe(3);
+      expect(upperArticleNoun.normalizedAnswer).toBe("DER Zug");
+      expect(upperArticleNoun.normalizedTarget).toBe("der Zug");
       expect(upperArticleNoun.userSegments).toEqual([
-        { text: "DER", kind: "wrong" },
-        { text: " Zug", kind: "match" },
+        { text: "DER Zug", kind: "match" },
       ]);
       expect(upperArticleNoun.expectedSegments).toEqual([
-        { text: "der", kind: "missed" },
-        { text: " Zug", kind: "match" },
+        { text: "der Zug", kind: "match" },
       ]);
       assertAnkiDiffInvariants(upperArticleNoun);
 
@@ -93,6 +102,8 @@ describe("spellingCheck", () => {
         partOfSpeech: "noun",
       });
       expect(bareNounLower.isExact).toBe(false);
+      expect(bareNounLower.verdict).toBe("minor_typo");
+      expect(bareNounLower.recommendedRating).toBe(2);
       expect(bareNounLower.userSegments).toEqual([
         { text: "h", kind: "wrong" },
         { text: "aus", kind: "match" },
@@ -102,6 +113,367 @@ describe("spellingCheck", () => {
         { text: "aus", kind: "match" },
       ]);
       assertAnkiDiffInvariants(bareNounLower);
+    });
+
+    it("compares definite noun articles (der/die/das + space) case-insensitively in both directions while keeping noun stems strictly case-sensitive", () => {
+      // Target capitalized article -> any case of user article is exact
+      for (const answer of [
+        "die Antwort",
+        "Die Antwort",
+        "DIE Antwort",
+        "dIe Antwort",
+        "  die   Antwort ",
+      ]) {
+        const result = checkGermanSpelling(answer, "Die Antwort", {
+          partOfSpeech: "  Noun ",
+        });
+        expect(result.isExact).toBe(true);
+        expect(result.verdict).toBe("exact");
+        expect(result.recommendedRating).toBe(3);
+        expect(result.normalizedAnswer).toBe(normalizeWhitespace(answer));
+        expect(result.normalizedTarget).toBe("Die Antwort");
+        expect(result.userSegments).toEqual([
+          { text: normalizeWhitespace(answer), kind: "match" },
+        ]);
+        expect(result.expectedSegments).toEqual([
+          { text: "Die Antwort", kind: "match" },
+        ]);
+        assertAnkiDiffInvariants(result);
+      }
+
+      // Reverse direction: target lowercase article -> capitalized/uppercase user article is exact
+      for (const answer of ["Die Antwort", "DIE Antwort"]) {
+        const result = checkGermanSpelling(answer, "die Antwort", {
+          partOfSpeech: "noun",
+        });
+        expect(result.isExact).toBe(true);
+        expect(result.verdict).toBe("exact");
+        expect(result.recommendedRating).toBe(3);
+        expect(result.normalizedAnswer).toBe(answer);
+        expect(result.normalizedTarget).toBe("die Antwort");
+        expect(result.userSegments).toEqual([{ text: answer, kind: "match" }]);
+        expect(result.expectedSegments).toEqual([
+          { text: "die Antwort", kind: "match" },
+        ]);
+        assertAnkiDiffInvariants(result);
+      }
+
+      // der / das variants
+      const derExact = checkGermanSpelling("der Garten", "Der Garten", {
+        partOfSpeech: "noun",
+      });
+      expect(derExact.isExact).toBe(true);
+      expect(derExact.verdict).toBe("exact");
+      expect(derExact.recommendedRating).toBe(3);
+      assertAnkiDiffInvariants(derExact);
+
+      const dasExact = checkGermanSpelling("DAS Haus", "Das Haus", {
+        partOfSpeech: "noun",
+      });
+      expect(dasExact.isExact).toBe(true);
+      expect(dasExact.verdict).toBe("exact");
+      expect(dasExact.recommendedRating).toBe(3);
+      assertAnkiDiffInvariants(dasExact);
+
+      // Noun stem remains strictly case-sensitive
+      const lowerStem = checkGermanSpelling("die antwort", "Die Antwort", {
+        partOfSpeech: "noun",
+      });
+      expect(lowerStem.isExact).toBe(false);
+      expect(lowerStem.verdict).toBe("minor_typo");
+      expect(lowerStem.recommendedRating).toBe(2);
+      expect(lowerStem.userSegments).toEqual([
+        { text: "die ", kind: "match" },
+        { text: "a", kind: "wrong" },
+        { text: "ntwort", kind: "match" },
+      ]);
+      expect(lowerStem.expectedSegments).toEqual([
+        { text: "Die ", kind: "match" },
+        { text: "A", kind: "missed" },
+        { text: "ntwort", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(lowerStem);
+
+      const lowerSpats = checkGermanSpelling(
+        "Die spätschicht",
+        "Die Spätschicht",
+        { partOfSpeech: "noun" },
+      );
+      expect(lowerSpats.isExact).toBe(false);
+      expect(lowerSpats.verdict).toBe("minor_typo");
+      expect(lowerSpats.recommendedRating).toBe(2);
+      expect(lowerSpats.userSegments).toEqual([
+        { text: "Die ", kind: "match" },
+        { text: "s", kind: "wrong" },
+        { text: "pätschicht", kind: "match" },
+      ]);
+      expect(lowerSpats.expectedSegments).toEqual([
+        { text: "Die ", kind: "match" },
+        { text: "S", kind: "missed" },
+        { text: "pätschicht", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(lowerSpats);
+
+      const upperArticleLowerStem = checkGermanSpelling(
+        "DER garten",
+        "Der Garten",
+        { partOfSpeech: "noun" },
+      );
+      expect(upperArticleLowerStem.isExact).toBe(false);
+      expect(upperArticleLowerStem.verdict).toBe("minor_typo");
+      expect(upperArticleLowerStem.recommendedRating).toBe(2);
+      expect(upperArticleLowerStem.userSegments).toEqual([
+        { text: "DER ", kind: "match" },
+        { text: "g", kind: "wrong" },
+        { text: "arten", kind: "match" },
+      ]);
+      expect(upperArticleLowerStem.expectedSegments).toEqual([
+        { text: "Der ", kind: "match" },
+        { text: "G", kind: "missed" },
+        { text: "arten", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(upperArticleLowerStem);
+    });
+
+    it("keeps nouns starting with der/die/das without whitespace strictly case-sensitive", () => {
+      for (const [answer, target, rest] of [
+        ["dienstag", "Dienstag", "ienstag"],
+        ["derivat", "Derivat", "erivat"],
+        ["dasein", "Dasein", "asein"],
+      ] as const) {
+        const result = checkGermanSpelling(answer, target, {
+          partOfSpeech: "noun",
+        });
+        expect(result.isExact).toBe(false);
+        expect(result.verdict).toBe("minor_typo");
+        expect(result.recommendedRating).toBe(2);
+        expect(result.userSegments).toEqual([
+          { text: "d", kind: "wrong" },
+          { text: rest, kind: "match" },
+        ]);
+        expect(result.expectedSegments).toEqual([
+          { text: "D", kind: "missed" },
+          { text: rest, kind: "match" },
+        ]);
+        assertAnkiDiffInvariants(result);
+      }
+    });
+
+    it("does not flag article case when the noun has a typo or minor orthography deviation", () => {
+      const missingLetter = checkGermanSpelling("die Antwrt", "Die Antwort", {
+        partOfSpeech: "noun",
+      });
+      expect(missingLetter.isExact).toBe(false);
+      expect(missingLetter.verdict).toBe("mismatch");
+      expect(missingLetter.recommendedRating).toBe(1);
+      expect(missingLetter.userSegments).toEqual([
+        { text: "die Antw", kind: "match" },
+        { text: "-", kind: "missing" },
+        { text: "rt", kind: "match" },
+      ]);
+      expect(missingLetter.expectedSegments).toEqual([
+        { text: "Die Antw", kind: "match" },
+        { text: "o", kind: "missed" },
+        { text: "rt", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(missingLetter);
+
+      const umlaut = checkGermanSpelling("die Ubung", "Die Übung", {
+        partOfSpeech: "noun",
+      });
+      expect(umlaut.isExact).toBe(false);
+      expect(umlaut.verdict).toBe("minor_typo");
+      expect(umlaut.recommendedRating).toBe(2);
+      expect(umlaut.userSegments).toEqual([
+        { text: "die ", kind: "match" },
+        { text: "U", kind: "wrong" },
+        { text: "bung", kind: "match" },
+      ]);
+      expect(umlaut.expectedSegments).toEqual([
+        { text: "Die ", kind: "match" },
+        { text: "Ü", kind: "missed" },
+        { text: "bung", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(umlaut);
+
+      const eszett = checkGermanSpelling("die Strasse", "Die Straße", {
+        partOfSpeech: "noun",
+      });
+      expect(eszett.isExact).toBe(false);
+      expect(eszett.verdict).toBe("minor_typo");
+      expect(eszett.recommendedRating).toBe(2);
+      expect(eszett.userSegments).toEqual([
+        { text: "die Stra", kind: "match" },
+        { text: "ss", kind: "wrong" },
+        { text: "e", kind: "match" },
+      ]);
+      expect(eszett.expectedSegments).toEqual([
+        { text: "Die Stra", kind: "match" },
+        { text: "ß", kind: "missed" },
+        { text: "e", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(eszett);
+    });
+
+    it("detects wrong, missing, and extra articles cleanly regardless of article case", () => {
+      const wrongLower = checkGermanSpelling("der Antwort", "Die Antwort", {
+        partOfSpeech: "noun",
+      });
+      expect(wrongLower.isExact).toBe(false);
+      expect(wrongLower.verdict).toBe("article_error");
+      expect(wrongLower.recommendedRating).toBe(2);
+      expect(wrongLower.userSegments).toEqual([
+        { text: "d", kind: "match" },
+        { text: "er", kind: "wrong" },
+        { text: " Antwort", kind: "match" },
+      ]);
+      expect(wrongLower.expectedSegments).toEqual([
+        { text: "D", kind: "match" },
+        { text: "ie", kind: "missed" },
+        { text: " Antwort", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(wrongLower);
+
+      const wrongUpper = checkGermanSpelling("DER Antwort", "Die Antwort", {
+        partOfSpeech: "noun",
+      });
+      expect(wrongUpper.isExact).toBe(false);
+      expect(wrongUpper.verdict).toBe("article_error");
+      expect(wrongUpper.recommendedRating).toBe(2);
+      expect(wrongUpper.userSegments).toEqual([
+        { text: "D", kind: "match" },
+        { text: "ER", kind: "wrong" },
+        { text: " Antwort", kind: "match" },
+      ]);
+      expect(wrongUpper.expectedSegments).toEqual([
+        { text: "D", kind: "match" },
+        { text: "ie", kind: "missed" },
+        { text: " Antwort", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(wrongUpper);
+
+      const wrongArticleAndStemTypo = checkGermanSpelling(
+        "der Antwrt",
+        "Die Antwort",
+        { partOfSpeech: "noun" },
+      );
+      expect(wrongArticleAndStemTypo.isExact).toBe(false);
+      expect(wrongArticleAndStemTypo.verdict).toBe("mismatch");
+      expect(wrongArticleAndStemTypo.recommendedRating).toBe(1);
+      expect(wrongArticleAndStemTypo.userSegments).toEqual([
+        { text: "d", kind: "match" },
+        { text: "er", kind: "wrong" },
+        { text: " Antw", kind: "match" },
+        { text: "-", kind: "missing" },
+        { text: "rt", kind: "match" },
+      ]);
+      expect(wrongArticleAndStemTypo.expectedSegments).toEqual([
+        { text: "D", kind: "match" },
+        { text: "ie", kind: "missed" },
+        { text: " Antw", kind: "match" },
+        { text: "o", kind: "missed" },
+        { text: "rt", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(wrongArticleAndStemTypo);
+
+      const missingArticle = checkGermanSpelling("Antwort", "Die Antwort", {
+        partOfSpeech: "noun",
+      });
+      expect(missingArticle.isExact).toBe(false);
+      expect(missingArticle.verdict).toBe("article_error");
+      expect(missingArticle.recommendedRating).toBe(2);
+      expect(missingArticle.userSegments).toEqual([
+        { text: "----", kind: "missing" },
+        { text: "Antwort", kind: "match" },
+      ]);
+      expect(missingArticle.expectedSegments).toEqual([
+        { text: "Die ", kind: "missed" },
+        { text: "Antwort", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(missingArticle);
+
+      const extraArticle = checkGermanSpelling("die Antwort", "Antwort", {
+        partOfSpeech: "noun",
+      });
+      expect(extraArticle.isExact).toBe(false);
+      expect(extraArticle.verdict).toBe("mismatch");
+      expect(extraArticle.recommendedRating).toBe(1);
+      expect(extraArticle.userSegments).toEqual([
+        { text: "die ", kind: "wrong" },
+        { text: "Antwort", kind: "match" },
+      ]);
+      expect(extraArticle.expectedSegments).toEqual([
+        { text: "Antwort", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(extraArticle);
+    });
+
+    it("handles compound comma-separated noun entries with case-insensitive definite articles at start and after ', '", () => {
+      const target = "Der Altenpfleger, die Altenpflegerin";
+
+      const exactCompound = checkGermanSpelling(
+        "der Altenpfleger, Die Altenpflegerin",
+        target,
+        { partOfSpeech: "noun" },
+      );
+      expect(exactCompound.isExact).toBe(true);
+      expect(exactCompound.verdict).toBe("exact");
+      expect(exactCompound.recommendedRating).toBe(3);
+      expect(exactCompound.userSegments).toEqual([
+        { text: "der Altenpfleger, Die Altenpflegerin", kind: "match" },
+      ]);
+      expect(exactCompound.expectedSegments).toEqual([
+        { text: target, kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(exactCompound);
+
+      const lowerSecondNoun = checkGermanSpelling(
+        "der Altenpfleger, die altenpflegerin",
+        target,
+        { partOfSpeech: "noun" },
+      );
+      expect(lowerSecondNoun.isExact).toBe(false);
+      expect(lowerSecondNoun.verdict).toBe("minor_typo");
+      expect(lowerSecondNoun.recommendedRating).toBe(2);
+      expect(lowerSecondNoun.userSegments).toEqual([
+        { text: "der Altenpfleger, die ", kind: "match" },
+        { text: "a", kind: "wrong" },
+        { text: "ltenpflegerin", kind: "match" },
+      ]);
+      expect(lowerSecondNoun.expectedSegments).toEqual([
+        { text: "Der Altenpfleger, die ", kind: "match" },
+        { text: "A", kind: "missed" },
+        { text: "ltenpflegerin", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(lowerSecondNoun);
+
+      const missingSecondPart = checkGermanSpelling(
+        "der Altenpfleger",
+        target,
+        { partOfSpeech: "noun" },
+      );
+      expect(missingSecondPart.isExact).toBe(false);
+      expect(missingSecondPart.verdict).toBe("mismatch");
+      expect(missingSecondPart.recommendedRating).toBe(1);
+      expect(missingSecondPart.userSegments).toEqual([
+        { text: "der Altenpfleger", kind: "match" },
+        { text: "-".repeat(", die Altenpflegerin".length), kind: "missing" },
+      ]);
+      expect(missingSecondPart.expectedSegments).toEqual([
+        { text: "Der Altenpfleger", kind: "match" },
+        { text: ", die Altenpflegerin", kind: "missed" },
+      ]);
+      assertAnkiDiffInvariants(missingSecondPart);
+
+      const tripleCompound = checkGermanSpelling(
+        "der Mann, DIE Frau, Das Kind",
+        "Der Mann, die Frau, das Kind",
+        { partOfSpeech: "noun" },
+      );
+      expect(tripleCompound.isExact).toBe(true);
+      expect(tripleCompound.verdict).toBe("exact");
+      expect(tripleCompound.recommendedRating).toBe(3);
+      assertAnkiDiffInvariants(tripleCompound);
     });
 
     it("completely ignores case for all non-noun parts of speech (verb, adjective, adverb, phrase, other, null, undefined, unknown)", () => {
@@ -199,17 +571,34 @@ describe("spellingCheck", () => {
       assertAnkiDiffInvariants(result);
     });
 
-    it("handles NFD-encoded umlauts identically to NFC", () => {
+    it("handles NFD-encoded umlauts identically to NFC (including article case differences)", () => {
       const result = checkGermanSpelling("die U\u0308bung", "die Übung", {
         partOfSpeech: "noun",
       });
 
       expect(result.isExact).toBe(true);
       expect(result.verdict).toBe("exact");
+      expect(result.recommendedRating).toBe(3);
       expect(result.userSegments).toEqual([
         { text: "die Übung", kind: "match" },
       ]);
       assertAnkiDiffInvariants(result);
+
+      const nfdCapitalArticle = checkGermanSpelling(
+        "die U\u0308bung",
+        "Die Übung",
+        { partOfSpeech: "noun" },
+      );
+      expect(nfdCapitalArticle.isExact).toBe(true);
+      expect(nfdCapitalArticle.verdict).toBe("exact");
+      expect(nfdCapitalArticle.recommendedRating).toBe(3);
+      expect(nfdCapitalArticle.userSegments).toEqual([
+        { text: "die Übung", kind: "match" },
+      ]);
+      expect(nfdCapitalArticle.expectedSegments).toEqual([
+        { text: "Die Übung", kind: "match" },
+      ]);
+      assertAnkiDiffInvariants(nfdCapitalArticle);
     });
   });
 
@@ -388,6 +777,23 @@ describe("spellingCheck", () => {
         { text: longTarget, kind: "missed" },
       ]);
       assertAnkiDiffInvariants(result);
+
+      const longWithArticle = checkGermanSpelling(
+        `die ${longUser}`,
+        `Die ${longTarget}`,
+        { partOfSpeech: "noun" },
+      );
+      expect(longWithArticle.isExact).toBe(false);
+      expect(longWithArticle.verdict).toBe("mismatch");
+      expect(longWithArticle.userSegments).toEqual([
+        { text: "die ", kind: "match" },
+        { text: longUser, kind: "wrong" },
+      ]);
+      expect(longWithArticle.expectedSegments).toEqual([
+        { text: "Die ", kind: "match" },
+        { text: longTarget, kind: "missed" },
+      ]);
+      assertAnkiDiffInvariants(longWithArticle);
     });
   });
 
