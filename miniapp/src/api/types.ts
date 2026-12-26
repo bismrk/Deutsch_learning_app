@@ -62,6 +62,7 @@ export interface WordItem {
   partizip_ii: string | null;
   cefr_level: string | null;
   example_de: string | null;
+  grammar_note: string | null;
   source: WordSource;
   state: number;
   stability: number;
@@ -129,6 +130,7 @@ export interface CardItem {
   partizip_ii: string | null;
   cefr_level: string | null;
   example_de: string | null;
+  grammar_note: string | null;
   state: number;
   stability: number;
   difficulty: number;

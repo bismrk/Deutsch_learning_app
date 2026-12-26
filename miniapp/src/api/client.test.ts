@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError, createApiClient, getCardCategories } from "./client";
+import type { NextCardResponse, WordListResponse } from "./types";
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -154,7 +155,7 @@ describe("api/client", () => {
   });
 
   it("sends getNextCard query params and reviewCard payload with Authorization header", async () => {
-    const sampleNext = {
+    const sampleNext: NextCardResponse = {
       card: {
         word_id: 77,
         word_de: "der Zug",
@@ -163,6 +164,7 @@ describe("api/client", () => {
         partizip_ii: null,
         cefr_level: "A1",
         example_de: "Der **Zug** fährt um 8 Uhr ab.",
+        grammar_note: null,
         state: 0,
         stability: 0,
         difficulty: 0,
@@ -551,5 +553,98 @@ describe("api/client", () => {
         return true;
       },
     );
+  });
+
+  it("preserves grammar_note (non-empty string and null) in getNextCard and getWords responses", async () => {
+    const verbNextResponse: NextCardResponse = {
+      card: {
+        word_id: 88,
+        word_de: "sich freuen",
+        translation_ua: "радіти",
+        part_of_speech: "verb",
+        partizip_ii: "hat sich gefreut",
+        cefr_level: "A2",
+        example_de: "Ich **freue** mich auf das Wochenende.",
+        grammar_note: "reflexiv (sich freuen) + auf + Akkusativ / über + Akkusativ",
+        state: 0,
+        stability: 0,
+        difficulty: 0,
+        due_at: "2026-11-29T10:00:00Z",
+        reps: 0,
+        lapses: 0,
+        last_review: null,
+        interval_previews: [
+          { rating: 1, interval_seconds: 60, label_ua: "1 хв" },
+          { rating: 2, interval_seconds: 300, label_ua: "5 хв" },
+          { rating: 3, interval_seconds: 600, label_ua: "10 хв" },
+          { rating: 4, interval_seconds: 345600, label_ua: "4 дн" },
+        ],
+      },
+      due_count: 1,
+      new_count: 1,
+      total_words: 2,
+      is_practice_ahead: false,
+    };
+
+    const wordsResponse: WordListResponse = {
+      items: [
+        {
+          id: 88,
+          word_de: "sich freuen",
+          translation_ua: "радіти",
+          part_of_speech: "verb",
+          partizip_ii: "hat sich gefreut",
+          cefr_level: "A2",
+          example_de: "Ich **freue** mich auf das Wochenende.",
+          grammar_note: "reflexiv (sich freuen) + auf + Akkusativ",
+          source: "text",
+          state: 0,
+          stability: 0,
+          difficulty: 0,
+          due_at: "2026-11-29T10:00:00Z",
+          reps: 0,
+          lapses: 0,
+        },
+        {
+          id: 89,
+          word_de: "der Zug",
+          translation_ua: "потяг",
+          part_of_speech: "noun",
+          partizip_ii: null,
+          cefr_level: "A1",
+          example_de: null,
+          grammar_note: null,
+          source: "text",
+          state: 0,
+          stability: 0,
+          difficulty: 0,
+          due_at: null,
+          reps: 0,
+          lapses: 0,
+        },
+      ],
+      total: 2,
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeJsonResponse(verbNextResponse))
+      .mockResolvedValueOnce(makeJsonResponse(wordsResponse));
+
+    const client = createApiClient({
+      getInitData: () => "grammar_init_data",
+      fetchImpl: fetchMock,
+    });
+
+    const nextCard = await client.getNextCard({ category: "verb" });
+    expect(nextCard.card?.grammar_note).toBe(
+      "reflexiv (sich freuen) + auf + Akkusativ / über + Akkusativ",
+    );
+
+    const words = await client.getWords();
+    expect(words.items[0]?.grammar_note).toBe(
+      "reflexiv (sich freuen) + auf + Akkusativ",
+    );
+    expect(words.items[1]?.grammar_note).toBeNull();
   });
 });

@@ -72,6 +72,7 @@ function makeCard(overrides: Partial<CardItem> = {}): CardItem {
     partizip_ii: null,
     cefr_level: "A2",
     example_de: "Diese **Übung** ist sehr hilfreich.",
+    grammar_note: null,
     state: 0,
     stability: 0,
     difficulty: 0,
@@ -1811,6 +1812,486 @@ describe("CardsPage", () => {
       );
       expect(screen.queryByTestId("flashcard-example")).toBeNull();
       unmountEmpty();
+    }
+  });
+
+  it("never renders GRAMMATIK on front side, renders it on back after both submit and reveal, and preserves exact DOM order with and without BEISPIEL", async () => {
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+
+    // 1. Typed answer + grammar_note + example_de + reviewError -> exact DOM order
+    const verbCard = makeCard({
+      word_id: 601,
+      word_de: "warten",
+      translation_ua: "чекати",
+      part_of_speech: "verb",
+      partizip_ii: "hat gewartet",
+      cefr_level: "A2",
+      grammar_note: "  auf + Akkusativ  ",
+      example_de: "Ich **warte** auf den Bus.",
+    });
+    const loadVerb = vi
+      .fn()
+      .mockResolvedValue(makeNextResponse({ card: verbCard }));
+    const failingReview = vi
+      .fn()
+      .mockRejectedValue(
+        new ApiError("Помилка збереження оцінки.", {
+          status: 500,
+          code: "server",
+        }),
+      );
+
+    const { container: c1, unmount: u1 } = render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadVerb}
+        submitReview={failingReview}
+      />,
+    );
+    await openCategory("Дієслова");
+    await waitFor(() => {
+      expect(screen.getByText("чекати")).toBeTruthy();
+    });
+
+    // Front side MUST NOT render GRAMMATIK or leak grammar_note text
+    expect(screen.queryByTestId("flashcard-grammar")).toBeNull();
+    expect(screen.queryByTestId("flashcard-grammar-label")).toBeNull();
+    expect(screen.queryByTestId("flashcard-grammar-text")).toBeNull();
+    expect(screen.queryByText(/auf \+ Akkusativ/)).toBeNull();
+
+    // Submit answer -> back side shows GRAMMATIK
+    fireEvent.change(screen.getByLabelText("Введіть слово німецькою"), {
+      target: { value: "warten" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+
+    expect(screen.getByTestId("flashcard-grammar")).toBeTruthy();
+    expect(screen.getByTestId("flashcard-grammar-label").textContent).toBe(
+      "GRAMMATIK",
+    );
+    expect(screen.getByTestId("flashcard-grammar-text").textContent).toBe(
+      "auf + Akkusativ",
+    );
+
+    // Trigger review error to also verify order with error banner
+    fireEvent.click(screen.getByRole("button", { name: /Добре/ }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+
+    const answerEl = screen.getByTestId("flashcard-answer-word");
+    const diffEl = screen.getByTestId("anki-diff");
+    const grammarEl = screen.getByTestId("flashcard-grammar");
+    const exampleEl = screen.getByTestId("flashcard-example");
+    const errorEl = screen.getByRole("alert");
+    const ratingSectionEl = c1.querySelector(".anki-rating-section")!;
+
+    expect(
+      answerEl.compareDocumentPosition(diffEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      diffEl.compareDocumentPosition(grammarEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      grammarEl.compareDocumentPosition(exampleEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      exampleEl.compareDocumentPosition(errorEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      errorEl.compareDocumentPosition(ratingSectionEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    u1();
+
+    // 2. Reveal ("Не знаю / Показати") when example_de is absent -> GRAMMATIK directly above FSRS buttons
+    for (const emptyExample of [null, "", "   "]) {
+      const loadNoExample = vi.fn().mockResolvedValue(
+        makeNextResponse({
+          card: makeCard({
+            word_id: 602,
+            word_de: "helfen",
+            translation_ua: "допомагати",
+            part_of_speech: "verb",
+            grammar_note: "+ Dativ (jdm. helfen)",
+            example_de: emptyExample,
+          }),
+        }),
+      );
+      const { container, unmount } = render(
+        <CardsPage
+          loadCategories={loadCategories}
+          loadNextCard={loadNoExample}
+        />,
+      );
+      await openCategory("Дієслова");
+      await waitFor(() => {
+        expect(screen.getByText("допомагати")).toBeTruthy();
+      });
+
+      expect(screen.queryByTestId("flashcard-grammar")).toBeNull();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Не знаю / Показати" }),
+      );
+
+      expect(screen.queryByTestId("anki-diff")).toBeNull();
+      expect(screen.queryByTestId("flashcard-example")).toBeNull();
+      const revAnswer = screen.getByTestId("flashcard-answer-word");
+      const revGrammar = screen.getByTestId("flashcard-grammar");
+      const revRating = container.querySelector(".anki-rating-section")!;
+
+      expect(screen.getByTestId("flashcard-grammar-label").textContent).toBe(
+        "GRAMMATIK",
+      );
+      expect(screen.getByTestId("flashcard-grammar-text").textContent).toBe(
+        "+ Dativ (jdm. helfen)",
+      );
+      expect(
+        revAnswer.compareDocumentPosition(revGrammar) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        revGrammar.compareDocumentPosition(revRating) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      // Directly preceding sibling of .anki-rating-section (no error, no example)
+      expect(revGrammar.nextElementSibling).toBe(revRating);
+      unmount();
+    }
+  });
+
+  it("hides GRAMMATIK completely when grammar_note is null, empty, whitespace/newlines, or undefined at runtime", async () => {
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+    const emptyNotes: Array<string | null | undefined> = [
+      null,
+      "",
+      "   \n\t ",
+      undefined,
+    ];
+
+    for (const emptyNote of emptyNotes) {
+      const card = makeCard({
+        word_id: 610,
+        word_de: "gehen",
+        translation_ua: "йти",
+        part_of_speech: "verb",
+        grammar_note: emptyNote as string | null,
+      });
+      if (emptyNote === undefined) {
+        delete (card as Partial<CardItem>).grammar_note;
+      }
+
+      const loadNextCard = vi
+        .fn()
+        .mockResolvedValue(makeNextResponse({ card }));
+      const { container, unmount } = render(
+        <CardsPage
+          loadCategories={loadCategories}
+          loadNextCard={loadNextCard}
+        />,
+      );
+
+      await openCategory("Дієслова");
+      await waitFor(() => {
+        expect(screen.getByText("йти")).toBeTruthy();
+      });
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Не знаю / Показати" }),
+      );
+
+      expect(screen.queryByTestId("flashcard-grammar")).toBeNull();
+      expect(container.querySelector(".flashcard-grammar")).toBeNull();
+      unmount();
+    }
+  });
+
+  it("renders grammar_note safely against XSS and supports **bold** markdown with unclosed ** fallback", async () => {
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+    const loadNextCard = vi.fn().mockResolvedValue(
+      makeNextResponse({
+        card: makeCard({
+          word_id: 620,
+          word_de: "sich interessieren",
+          translation_ua: "цікавитися",
+          part_of_speech: "verb",
+          grammar_note:
+            "**sich** <script>alert(1)</script> + **für + Akk** & <img src=x onerror=alert(1)> **unclosed",
+        }),
+      }),
+    );
+
+    const { container } = render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+
+    await openCategory("Дієслова");
+    await waitFor(() => {
+      expect(screen.getByText("цікавитися")).toBeTruthy();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Не знаю / Показати" }),
+    );
+
+    const grammarTextEl = screen.getByTestId("flashcard-grammar-text");
+    const strongEls = Array.from(grammarTextEl.querySelectorAll("strong"));
+    expect(strongEls.map((el) => el.textContent)).toEqual([
+      "sich",
+      "für + Akk",
+    ]);
+    expect(grammarTextEl.textContent).toBe(
+      "sich <script>alert(1)</script> + für + Akk & <img src=x onerror=alert(1)> **unclosed",
+    );
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("keeps grammar_note purely informational without affecting spelling check verdict or recommended FSRS rating (Partizip II OFF and ON)", async () => {
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+    const verbCard = makeCard({
+      word_id: 630,
+      word_de: "warten",
+      translation_ua: "чекати",
+      part_of_speech: "verb",
+      partizip_ii: "hat gewartet",
+      grammar_note: "auf + Akkusativ (wartet auf jdn./etw.)",
+    });
+    const loadNextCard = vi
+      .fn()
+      .mockResolvedValue(makeNextResponse({ card: verbCard }));
+
+    // 1. Partizip II OFF -> typing only word_de yields exact match & Good (rating 3) recommended
+    const { unmount } = render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+    await openCategory("Дієслова");
+    await waitFor(() => {
+      expect(screen.getByText("чекати")).toBeTruthy();
+    });
+
+    fireEvent.change(screen.getByLabelText("Введіть слово німецькою"), {
+      target: { value: "warten" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+
+    expect(screen.getByTestId("diff-user-answer").textContent).toBe("warten");
+    expect(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelector("[data-diff-kind='wrong']"),
+    ).toBeNull();
+    expect(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelector("[data-diff-kind='missing']"),
+    ).toBeNull();
+    expect(screen.getByTestId("flashcard-grammar-text").textContent).toBe(
+      "auf + Akkusativ (wartet auf jdn./etw.)",
+    );
+    const groupOff = screen.getByRole("group", {
+      name: "Оцінка картки за FSRS",
+    });
+    expect(
+      within(groupOff)
+        .getByRole("button", { name: /Добре/ })
+        .getAttribute("data-recommended"),
+    ).toBe("true");
+    unmount();
+
+    // 2. Partizip II ON -> typing "warten, hat gewartet" without grammar_note yields exact match & Good (rating 3) recommended
+    window.localStorage.setItem(PARTIZIP_MODE_STORAGE_KEY, "true");
+    render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+    await openCategory("Дієслова");
+    await waitFor(() => {
+      expect(screen.getByText("чекати")).toBeTruthy();
+    });
+
+    expect(screen.queryByTestId("flashcard-grammar")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Введіть слово німецькою"), {
+      target: { value: "warten, hat gewartet" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+
+    expect(screen.getByTestId("flashcard-answer-word").textContent).toBe(
+      "warten, hat gewartet",
+    );
+    expect(
+      screen
+        .getByTestId("diff-user-answer")
+        .querySelector("[data-diff-kind='wrong']"),
+    ).toBeNull();
+    expect(screen.getByTestId("flashcard-grammar-text").textContent).toBe(
+      "auf + Akkusativ (wartet auf jdn./etw.)",
+    );
+    const groupOn = screen.getByRole("group", {
+      name: "Оцінка картки за FSRS",
+    });
+    expect(
+      within(groupOn)
+        .getByRole("button", { name: /Добре/ })
+        .getAttribute("data-recommended"),
+    ).toBe("true");
+  });
+
+  it("clears previous grammar_note across next card and category switches, and works across purple and der/das/die card tones", async () => {
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+    const longNote =
+      "reflexiv (sich erinnern) + an + Akkusativ — використовується з прийменником an у знахідному відмінку; при запереченні nicht стоїть перед прийменником, у Perfekt із допоміжним дієсловом haben.";
+    const verbWithNote = makeCard({
+      word_id: 701,
+      word_de: "sich erinnern",
+      translation_ua: "пригадувати",
+      part_of_speech: "verb",
+      grammar_note: longNote,
+    });
+    const verbWithoutNote = makeCard({
+      word_id: 702,
+      word_de: "lesen",
+      translation_ua: "читати",
+      part_of_speech: "verb",
+      grammar_note: null,
+    });
+    const derNounWithNote = makeCard({
+      word_id: 703,
+      word_de: "der Bedarf",
+      translation_ua: "потреба",
+      part_of_speech: "noun",
+      grammar_note: "an + Dativ (Bedarf an etw.)",
+    });
+    const dasNounWithNote = makeCard({
+      word_id: 704,
+      word_de: "das Interesse",
+      translation_ua: "інтерес",
+      part_of_speech: "noun",
+      grammar_note: "an + Dativ (Interesse an etw.)",
+    });
+    const dieNounWithNote = makeCard({
+      word_id: 705,
+      word_de: "die Angst",
+      translation_ua: "страх",
+      part_of_speech: "noun",
+      grammar_note: "vor + Dativ (Angst vor etw.)",
+    });
+
+    const loadNextCard = vi
+      .fn<(params?: GetNextCardParams) => Promise<NextCardResponse>>()
+      .mockResolvedValueOnce(makeNextResponse({ card: verbWithNote }))
+      .mockResolvedValueOnce(makeNextResponse({ card: verbWithoutNote }))
+      .mockResolvedValueOnce(makeNextResponse({ card: derNounWithNote }))
+      .mockResolvedValueOnce(makeNextResponse({ card: dasNounWithNote }))
+      .mockResolvedValueOnce(makeNextResponse({ card: dieNounWithNote }));
+
+    const submitReview = vi
+      .fn<(wordId: number, rating: CardRating) => Promise<CardReviewResponse>>()
+      .mockImplementation(async (wordId, rating) =>
+        makeReviewResponse(wordId, rating),
+      );
+
+    render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+        submitReview={submitReview}
+      />,
+    );
+
+    // 1. Verb with long grammar_note (purple tone on back)
+    await openCategory("Дієслова");
+    await waitFor(() => {
+      expect(screen.getByText("пригадувати")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("flashcard-grammar")).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Не знаю / Показати" }),
+    );
+    expect(screen.getByTestId("flashcard").getAttribute("data-card-tone")).toBe(
+      "purple",
+    );
+    expect(screen.getByTestId("flashcard-grammar-text").textContent).toBe(
+      longNote,
+    );
+
+    // Rate card -> next verb has grammar_note: null -> must NOT stick!
+    fireEvent.click(screen.getByRole("button", { name: /Добре/ }));
+    await waitFor(() => {
+      expect(screen.getByText("читати")).toBeTruthy();
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Не знаю / Показати" }),
+    );
+    expect(screen.queryByTestId("flashcard-grammar")).toBeNull();
+    expect(screen.queryByText(longNote)).toBeNull();
+
+    // 2. Switch category to Іменники -> check der, das, die tones with grammar_note
+    fireEvent.click(screen.getByRole("button", { name: "← Категорії" }));
+    await openCategory("Іменники");
+
+    const nounExpectations: Array<{
+      translation: string;
+      tone: "der" | "das" | "die";
+      note: string;
+    }> = [
+      {
+        translation: "потреба",
+        tone: "der",
+        note: "an + Dativ (Bedarf an etw.)",
+      },
+      {
+        translation: "інтерес",
+        tone: "das",
+        note: "an + Dativ (Interesse an etw.)",
+      },
+      {
+        translation: "страх",
+        tone: "die",
+        note: "vor + Dativ (Angst vor etw.)",
+      },
+    ];
+
+    for (let index = 0; index < nounExpectations.length; index += 1) {
+      const expected = nounExpectations[index]!;
+      await waitFor(() => {
+        expect(screen.getByText(expected.translation)).toBeTruthy();
+      });
+      // Front side is always purple with NO grammar note
+      expect(
+        screen.getByTestId("flashcard").getAttribute("data-card-tone"),
+      ).toBe("purple");
+      expect(screen.queryByTestId("flashcard-grammar")).toBeNull();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Не знаю / Показати" }),
+      );
+      expect(
+        screen.getByTestId("flashcard").getAttribute("data-card-tone"),
+      ).toBe(expected.tone);
+      expect(screen.getByTestId("flashcard-grammar-label").textContent).toBe(
+        "GRAMMATIK",
+      );
+      expect(screen.getByTestId("flashcard-grammar-text").textContent).toBe(
+        expected.note,
+      );
+
+      if (index < nounExpectations.length - 1) {
+        fireEvent.click(screen.getByRole("button", { name: /Добре/ }));
+      }
     }
   });
 });

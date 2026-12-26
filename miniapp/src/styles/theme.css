@@ -57,6 +57,8 @@
   --card-pos-badge-text: #3F3F46;
   --card-inset-bg: rgba(255, 255, 255, 0.78);
   --card-inset-border: rgba(0, 0, 0, 0.10);
+  --card-grammar-bg: rgba(255, 255, 255, 0.72);
+  --card-grammar-border: rgba(0, 0, 0, 0.10);
 
   --diff-box-bg: rgba(255, 255, 255, 0.85);
   --diff-box-border: rgba(0, 0, 0, 0.10);
@@ -131,6 +133,8 @@
   --card-pos-badge-text: #D4D4D8;
   --card-inset-bg: rgba(0, 0, 0, 0.36);
   --card-inset-border: rgba(255, 255, 255, 0.12);
+  --card-grammar-bg: rgba(0, 0, 0, 0.32);
+  --card-grammar-border: rgba(255, 255, 255, 0.14);
 
   --diff-box-bg: rgba(0, 0, 0, 0.42);
   --diff-box-border: rgba(255, 255, 255, 0.12);
@@ -1417,6 +1421,42 @@ textarea:focus-visible {
 .anki-seg--missed {
   background-color: var(--diff-missed-bg);
   color: var(--diff-missed-text);
+}
+
+.flashcard-grammar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--card-grammar-border);
+  border-left: 3px solid var(--flashcard-accent);
+  background-color: var(--card-grammar-bg);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.flashcard-grammar-eyebrow {
+  font-size: 0.6875rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--flashcard-accent);
+}
+
+.flashcard-grammar-text {
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.45;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.flashcard-grammar-bold {
+  font-weight: 700;
+  color: var(--text-primary);
 }
 
 .flashcard-example {

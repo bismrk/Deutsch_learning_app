@@ -307,6 +307,8 @@ export function CardsPage({
 
   const card = response?.card ?? null;
   const trimmedPartizip = card?.partizip_ii?.trim() ?? "";
+  const trimmedGrammarNote =
+    typeof card?.grammar_note === "string" ? card.grammar_note.trim() : "";
   const trimmedExampleDe = card?.example_de?.trim() ?? "";
   const showPartizipSwitch = selectedCategory === "verb";
   const isPartizipActiveForCard =
@@ -322,6 +324,14 @@ export function CardsPage({
       requirePartizipII: isPartizipActiveForCard,
     });
   }, [card, isPartizipActiveForCard, side, submittedAnswer]);
+
+  const grammarTokens = useMemo(
+    () =>
+      trimmedGrammarNote.length > 0
+        ? parseBoldMarkdown(trimmedGrammarNote)
+        : [],
+    [trimmedGrammarNote],
+  );
 
   const exampleTokens = useMemo(
     () => (trimmedExampleDe.length > 0 ? parseBoldMarkdown(trimmedExampleDe) : []),
@@ -956,6 +966,34 @@ export function CardsPage({
                   segments={checkResult.expectedSegments}
                   testId="diff-expected-answer"
                 />
+              </div>
+            ) : null}
+
+            {trimmedGrammarNote.length > 0 ? (
+              <div
+                className="flashcard-grammar"
+                data-testid="flashcard-grammar"
+              >
+                <span
+                  className="flashcard-grammar-eyebrow"
+                  data-testid="flashcard-grammar-label"
+                >
+                  GRAMMATIK
+                </span>
+                <p
+                  className="flashcard-grammar-text"
+                  data-testid="flashcard-grammar-text"
+                >
+                  {grammarTokens.map((token, index) =>
+                    token.bold ? (
+                      <strong key={index} className="flashcard-grammar-bold">
+                        {token.text}
+                      </strong>
+                    ) : (
+                      <Fragment key={index}>{token.text}</Fragment>
+                    ),
+                  )}
+                </p>
               </div>
             ) : null}
 

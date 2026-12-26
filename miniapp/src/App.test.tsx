@@ -30,6 +30,7 @@ vi.mock("react-chartjs-2", () => ({
 }));
 
 import App from "./App";
+import type { NextCardResponse, WordListResponse } from "./api/types";
 
 const SAMPLE_RADAR_STATS = {
   axes: [
@@ -42,7 +43,7 @@ const SAMPLE_RADAR_STATS = {
   weak_topics: [],
 };
 
-const SAMPLE_WORDS_LIST = {
+const SAMPLE_WORDS_LIST: WordListResponse = {
   items: [
     {
       id: 10,
@@ -52,6 +53,7 @@ const SAMPLE_WORDS_LIST = {
       partizip_ii: null,
       cefr_level: "A1",
       example_de: "Der **Bahnhof** ist gleich um die Ecke.",
+      grammar_note: null,
       source: "text",
       state: 0,
       stability: 0,
@@ -144,7 +146,7 @@ const EMPTY_CARD_CATEGORIES = {
   total_words: 0,
 };
 
-const SAMPLE_NEXT_CARD = {
+const SAMPLE_NEXT_CARD: NextCardResponse = {
   card: {
     word_id: 10,
     word_de: "der Bahnhof",
@@ -153,6 +155,7 @@ const SAMPLE_NEXT_CARD = {
     partizip_ii: null,
     cefr_level: "A1",
     example_de: "Der **Bahnhof** ist gleich um die Ecke.",
+    grammar_note: null,
     state: 0,
     stability: 0,
     difficulty: 0,
