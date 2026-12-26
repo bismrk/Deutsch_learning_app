@@ -34,18 +34,23 @@ from app.core.llm_service import (
 )
 from app.core.vocab_enrichment import (
     ALLOWED_CEFR_LEVELS,
+    ALLOWED_NOUN_ARTICLES,
     AUTO_ENRICH_MAX_WORDS,
     DEFAULT_ENRICH_BATCH_SIZE,
     MAX_EXAMPLE_DE_LENGTH,
     MAX_GRAMMAR_NOTE_LENGTH,
     MAX_TRANSLATION_EN_LENGTH,
+    MAX_WORD_DE_LENGTH,
     EnrichmentResult,
     WordEnrichmentBatchResponse,
     WordEnrichmentLLMItem,
     build_enrichment_prompts,
     count_words_needing_enrichment,
     enrich_user_vocabulary,
+    format_noun_with_article,
+    has_leading_definite_article,
     normalize_cefr_level,
+    normalize_noun_article,
     normalize_part_of_speech,
     sanitize_example_de,
     sanitize_grammar_note,
@@ -2463,3 +2468,988 @@ async def test_auto_enrichment_on_import_and_sync_sheets_populates_translation_e
         words_b = (await client.get("/api/words", headers=build_tma_headers(USER_B_ID))).json()
         assert words_b["total"] == 1
         assert words_b["items"][0]["translation_en"] is None
+
+
+# ---------------------------------------------------------------------------
+# Issue #40: automatic noun article (der/die/das) helpers, prompt, collisions, E2E
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("der", "der"),
+        ("die", "die"),
+        ("das", "das"),
+        ("  DER  ", "der"),
+        ("\tdie\n", "die"),
+        ("Das", "das"),
+        ("ein", None),
+        ("eine", None),
+        ("einen", None),
+        ("den", None),
+        ("dem", None),
+        ("des", None),
+        ("der/die", None),
+        ("none", None),
+        ("null", None),
+        ("n/a", None),
+        ("", None),
+        ("   \t\n  ", None),
+        (None, None),
+    ],
+)
+def test_normalize_noun_article(raw: str | None, expected: str | None) -> None:
+    assert isinstance(ALLOWED_NOUN_ARTICLES, frozenset)
+    assert set(ALLOWED_NOUN_ARTICLES) == {"der", "die", "das"}
+    assert MAX_WORD_DE_LENGTH == 255
+    assert normalize_noun_article(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("word_de", "expected"),
+    [
+        ("der Zug", True),
+        ("Die Lampe", True),
+        ("DAS Haus", True),
+        ("  der\tTisch", True),
+        ("die\nStraße", True),
+        ("das   Auto", True),
+        ("Dienstag", False),
+        ("Derivat", False),
+        ("Dasein", False),
+        ("Diebstahl", False),
+        ("derartig", False),
+        ("diese", False),
+        ("der", False),
+        ("die", False),
+        ("das", False),
+        ("  der  ", False),
+        ("DIE\t", False),
+        ("ein Koffer", False),
+        ("eine Frage", False),
+        ("Eine Idee", False),
+        ("", False),
+        ("   \t\n ", False),
+    ],
+)
+def test_has_leading_definite_article(word_de: str, expected: bool) -> None:
+    assert has_leading_definite_article(word_de) is expected
+
+
+@pytest.mark.parametrize(
+    ("word_de", "article", "expected"),
+    [
+        ("Schulabschluss", "der", "der Schulabschluss"),
+        ("koffer", "der", "der Koffer"),
+        ("  koffer  ", "  DER  ", "der Koffer"),
+        ("T-Shirt", "das", "das T-Shirt"),
+        ("t-Shirt", "das", "das T-Shirt"),
+        ("E-Mail", "die", "die E-Mail"),
+        ("U-Bahn", "die", "die U-Bahn"),
+        ("übung", "die", "die Übung"),
+        ("öl", "das", "das Öl"),
+        ("ärger", "der", "der Ärger"),
+        ("Dienstag", "der", "der Dienstag"),
+        ("Derivat", "das", "das Derivat"),
+        ("Dasein", "das", "das Dasein"),
+        ("Diebstahl", "der", "der Diebstahl"),
+        ("Eltern", "die", "die Eltern"),
+        ("Einheit", "die", "die Einheit"),
+        ("Einkauf", "der", "der Einkauf"),
+        ("a" * 251, "der", "der A" + ("a" * 250)),
+        ("a" * 252, "der", None),
+        ("der Zug", "der", None),
+        ("der Zug", "die", None),
+        ("Die Lampe", "die", None),
+        ("DAS Haus", "das", None),
+        ("  der\tTisch", "der", None),
+        ("ein Koffer", "der", None),
+        ("Eine Frage", "die", None),
+        ("ein bisschen Zeit", "die", None),
+        ("  EIN\tHaus  ", "das", None),
+        ("Koffer", None, None),
+        ("Koffer", "ein", None),
+        ("Koffer", "none", None),
+        ("Koffer", "der/die", None),
+        ("", "der", None),
+        ("   \t ", "die", None),
+    ],
+)
+def test_format_noun_with_article(
+    word_de: str,
+    article: str | None,
+    expected: str | None,
+) -> None:
+    result = format_noun_with_article(word_de, article)
+    assert result == expected
+    if result is not None:
+        assert len(result) <= MAX_WORD_DE_LENGTH
+
+
+def test_word_enrichment_llm_item_article_validation_and_prompts() -> None:
+    item_with_article = WordEnrichmentLLMItem.model_validate(
+        {"word_id": 1, "part_of_speech": "noun", "article": "der"},
+    )
+    assert item_with_article.article == "der"
+
+    item_with_none = WordEnrichmentLLMItem.model_validate(
+        {"word_id": 2, "part_of_speech": "verb", "article": None},
+    )
+    assert item_with_none.article is None
+
+    item_omitted = WordEnrichmentLLMItem.model_validate(
+        {"word_id": 3, "part_of_speech": "adjective"},
+    )
+    assert item_omitted.article is None
+
+    for bad_article in (1, True, False, ["der"], {"value": "der"}):
+        with pytest.raises(ValidationError):
+            WordEnrichmentLLMItem.model_validate(
+                {"word_id": 1, "part_of_speech": "noun", "article": bad_article},
+            )
+
+    with pytest.raises(ValidationError):
+        WordEnrichmentLLMItem.model_validate(
+            {"word_id": 1, "part_of_speech": "noun", "article": "der", "unexpected": "x"},
+        )
+
+    sample_word = Word(
+        id=42,
+        deck_id=1,
+        word_de="Eltern",
+        translation_ua="батьки",
+    )
+    system_prompt, user_prompt = build_enrichment_prompts([sample_word])
+    assert "`article`" in system_prompt
+    assert '"der"' in system_prompt
+    assert '"die"' in system_prompt
+    assert '"das"' in system_prompt
+    assert "Eltern" in system_prompt
+    assert "Lebensmittel" in system_prompt
+    assert '"article": null' in system_prompt
+    assert '"article": "der"' in system_prompt
+    assert "`article`" in user_prompt
+
+    # Embedded JSON example in the system prompt must strictly satisfy WordEnrichmentBatchResponse
+    example_json_start = system_prompt.index('{"items":')
+    parsed_example = WordEnrichmentBatchResponse.model_validate_json(
+        system_prompt[example_json_start:],
+    )
+    assert [it.article for it in parsed_example.items] == [None, None, "der"]
+
+
+async def test_enrich_noun_articles_updates_bare_nouns_and_preserves_invariants(
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_and_deck(db_session, USER_A_ID)
+
+    # Bare nouns (including umlauts, interior caps, plural-only, Die-/Der-/Das- prefixes)
+    w_schulabschluss = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="Schulabschluss",
+        translation_ua="атестат про освіту",
+    )
+    w_koffer = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="koffer",
+        translation_ua="валіза",
+    )
+    w_tshirt = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="T-Shirt",
+        translation_ua="футболка",
+    )
+    w_ubahn = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="U-Bahn",
+        translation_ua="метро",
+    )
+    w_uebung = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="übung",
+        translation_ua="вправа",
+    )
+    w_eltern = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="Eltern",
+        translation_ua="батьки",
+    )
+    w_dienstag = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="Dienstag",
+        translation_ua="вівторок",
+    )
+    w_derivat = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="Derivat",
+        translation_ua="похідна",
+    )
+    w_dasein = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="Dasein",
+        translation_ua="існування",
+    )
+    # Bare noun with pre-filled part_of_speech="noun" (and whitespace variant) missing other fields
+    w_prefilled_noun = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="Diebstahl",
+        translation_ua="крадіжка",
+        part_of_speech="  Noun  ",
+    )
+    # Existing definite articles -> MUST NEVER be overwritten even on conflicting LLM article
+    w_existing_der = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="der Zug",
+        translation_ua="потяг",
+    )
+    w_existing_die_cap = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="Die Straße",
+        translation_ua="вулиця",
+    )
+    w_existing_das_upper = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="DAS Haus",
+        translation_ua="будинок",
+    )
+    # Indefinite articles -> MUST NEVER become "der ein Koffer" / "die eine Idee"
+    w_ein = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="ein Koffer",
+        translation_ua="одна валіза",
+    )
+    w_eine = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="Eine Idee",
+        translation_ua="ідея",
+    )
+    # Non-nouns (even when LLM falsely returns an article, or pre-filled verb with LLM "noun")
+    w_prefilled_verb = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="Beginnen",
+        translation_ua="починати",
+        part_of_speech="verb",
+    )
+    w_adj = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="schnell",
+        translation_ua="швидкий",
+    )
+    w_adverb = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="heute",
+        translation_ua="сьогодні",
+    )
+    w_phrase = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="Guten Tag",
+        translation_ua="добрий день",
+    )
+    w_other = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="trotzdem",
+        translation_ua="попри це",
+    )
+    # Overlong bare noun (252 chars -> "der " + 252 = 256 > 255) -> unchanged, metadata filled
+    overlong_noun_text = "W" + ("a" * 251)
+    w_overlong = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de=overlong_noun_text,
+        translation_ua="довге слово",
+    )
+    await db_session.commit()
+
+    article_plan: dict[int, tuple[str, str | None, str | None]] = {
+        w_schulabschluss.id: ("noun", "der", None),
+        w_koffer.id: ("noun", "  DER ", None),
+        w_tshirt.id: ("noun", "das", None),
+        w_ubahn.id: ("noun", "die", None),
+        w_uebung.id: ("noun", "die", None),
+        w_eltern.id: ("noun", "die", None),
+        w_dienstag.id: ("noun", "der", None),
+        w_derivat.id: ("noun", "das", None),
+        w_dasein.id: ("noun", "das", None),
+        w_prefilled_noun.id: ("verb", "der", "hat gestohlen"),  # existing POS="  Noun  " wins
+        w_existing_der.id: ("noun", "die", None),  # conflicting -> must stay "der Zug"
+        w_existing_die_cap.id: ("noun", "das", None),  # conflicting -> must stay "Die Straße"
+        w_existing_das_upper.id: ("noun", "der", None),  # conflicting -> must stay "DAS Haus"
+        w_ein.id: ("noun", "der", None),
+        w_eine.id: ("noun", "die", None),
+        w_prefilled_verb.id: ("noun", "der", "hat begonnen"),  # existing POS="verb" wins!
+        w_adj.id: ("adjective", "der", None),
+        w_adverb.id: ("adverb", "die", None),
+        w_phrase.id: ("phrase", "der", None),
+        w_other.id: ("other", "das", None),
+        w_overlong.id: ("noun", "der", None),
+    }
+
+    def _handler(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=entry["word_id"],
+                    part_of_speech=article_plan[entry["word_id"]][0],
+                    article=article_plan[entry["word_id"]][1],
+                    partizip_ii=article_plan[entry["word_id"]][2],
+                    cefr_level="A2",
+                    example_de=f"Das Wort **{entry['word_de']}** ist wichtig.",
+                    translation_en=f"English {entry['word_id']}",
+                )
+                for entry in batch
+            ],
+        )
+
+    fake_llm = FakeEnrichmentLLM(handler=_handler)
+    result = await enrich_user_vocabulary(
+        db_session,
+        fake_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    assert result == EnrichmentResult(processed=len(article_plan), verbs_updated=1, remaining=0)
+    assert len(fake_llm.calls) == 1
+
+    for word in (
+        w_schulabschluss,
+        w_koffer,
+        w_tshirt,
+        w_ubahn,
+        w_uebung,
+        w_eltern,
+        w_dienstag,
+        w_derivat,
+        w_dasein,
+        w_prefilled_noun,
+        w_existing_der,
+        w_existing_die_cap,
+        w_existing_das_upper,
+        w_ein,
+        w_eine,
+        w_prefilled_verb,
+        w_adj,
+        w_adverb,
+        w_phrase,
+        w_other,
+        w_overlong,
+    ):
+        await db_session.refresh(word)
+
+    assert w_schulabschluss.word_de == "der Schulabschluss"
+    assert w_schulabschluss.translation_ua == "атестат про освіту"
+    assert w_koffer.word_de == "der Koffer"
+    assert w_koffer.translation_ua == "валіза"
+    assert w_tshirt.word_de == "das T-Shirt"
+    assert w_ubahn.word_de == "die U-Bahn"
+    assert w_uebung.word_de == "die Übung"
+    assert w_eltern.word_de == "die Eltern"
+    assert w_dienstag.word_de == "der Dienstag"
+    assert w_derivat.word_de == "das Derivat"
+    assert w_dasein.word_de == "das Dasein"
+    assert w_prefilled_noun.word_de == "der Diebstahl"
+    assert w_prefilled_noun.part_of_speech == "  Noun  "
+    assert w_prefilled_noun.partizip_ii is None
+
+    # Untouched existing articles, indefinite articles, non-nouns, overlong noun
+    assert w_existing_der.word_de == "der Zug"
+    assert w_existing_die_cap.word_de == "Die Straße"
+    assert w_existing_das_upper.word_de == "DAS Haus"
+    assert w_ein.word_de == "ein Koffer"
+    assert w_eine.word_de == "Eine Idee"
+    assert w_prefilled_verb.word_de == "Beginnen"
+    assert w_prefilled_verb.part_of_speech == "verb"
+    assert w_prefilled_verb.partizip_ii == "hat begonnen"
+    assert w_adj.word_de == "schnell"
+    assert w_adverb.word_de == "heute"
+    assert w_phrase.word_de == "Guten Tag"
+    assert w_other.word_de == "trotzdem"
+    assert w_overlong.word_de == overlong_noun_text
+    assert w_overlong.part_of_speech == "noun"
+    assert w_overlong.cefr_level == "A2"
+    assert w_overlong.translation_ua == "довге слово"
+
+    # Idempotency: words that stayed without definite articles (ein/eine, overlong) trigger 0 calls
+    def _forbid(_batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        raise AssertionError("LLM must not be called on idempotent re-run")
+
+    forbid_llm = FakeEnrichmentLLM(handler=_forbid)
+    second = await enrich_user_vocabulary(
+        db_session,
+        forbid_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    assert second == EnrichmentResult(processed=0, verbs_updated=0, remaining=0)
+    assert forbid_llm.calls == []
+
+
+async def test_enrich_noun_article_db_and_intrabatch_collisions_and_idempotency(
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_and_deck(db_session, USER_A_ID)
+
+    # 1. Pre-existing fully enriched rows in DB (NOT in the enrichment batch):
+    #    exact case ("der Koffer") and uppercase with spaces ("  DER TISCH  ")
+    w_existing_koffer = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="der Koffer",
+        translation_ua="валіза (стара)",
+        translation_en="Suitcase",
+        part_of_speech="noun",
+        cefr_level="A2",
+        example_de="Der **Koffer** ist schwer.",
+    )
+    w_existing_tisch = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="  DER TISCH  ",
+        translation_ua="стіл (старий)",
+        translation_en="Table",
+        part_of_speech="noun",
+        cefr_level="A1",
+        example_de="Der **Tisch** ist groß.",
+    )
+
+    # 2. Bare nouns in DB that would collide with the pre-existing rows above
+    w_bare_koffer = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="Koffer",
+        translation_ua="валіза",
+    )
+    w_bare_tisch = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="Tisch",
+        translation_ua="стіл",
+    )
+
+    # 3. Intra-batch collision (bare + already-articled row in the SAME batch)
+    w_bare_lampe = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="Lampe",
+        translation_ua="лампа",
+    )
+    w_articled_lampe = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="DIE LAMPE",
+        translation_ua="лампа (з артиклем)",
+    )
+
+    # 4. Intra-batch rename collision: PostgreSQL TRIM(BOTH FROM word_de) trims only ' ',
+    #    so "Stuhl" and "\tStuhl" coexist in the deck, yet both format to "der Stuhl"
+    w_stuhl_1 = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="Stuhl",
+        translation_ua="стілець",
+    )
+    w_stuhl_2 = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="\tStuhl",
+        translation_ua="стілець 2",
+    )
+
+    # 5. Bare noun where LLM returns article=None -> stays bare, remains idempotent
+    w_null_article = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="Brille",
+        translation_ua="окуляри",
+    )
+    await db_session.commit()
+
+    article_by_id: dict[int, str | None] = {
+        w_bare_koffer.id: "der",
+        w_bare_tisch.id: "der",
+        w_bare_lampe.id: "die",
+        w_articled_lampe.id: "die",
+        w_stuhl_1.id: "der",
+        w_stuhl_2.id: "der",
+        w_null_article.id: None,
+    }
+
+    def _handler(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=entry["word_id"],
+                    part_of_speech="noun",
+                    article=article_by_id[entry["word_id"]],
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de=f"Hier ist **{entry['word_de'].strip()}**.",
+                    grammar_note="Plural: -n" if entry["word_id"] == w_bare_koffer.id else None,
+                    translation_en=f"Translation {entry['word_id']}",
+                )
+                for entry in batch
+            ],
+        )
+
+    fake_llm = FakeEnrichmentLLM(handler=_handler)
+    result = await enrich_user_vocabulary(
+        db_session,
+        fake_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    assert result == EnrichmentResult(processed=7, verbs_updated=0, remaining=0)
+    assert len(fake_llm.calls) == 1
+
+    for w in (
+        w_existing_koffer,
+        w_existing_tisch,
+        w_bare_koffer,
+        w_bare_tisch,
+        w_bare_lampe,
+        w_articled_lampe,
+        w_stuhl_1,
+        w_stuhl_2,
+        w_null_article,
+    ):
+        await db_session.refresh(w)
+
+    # Existing DB rows untouched
+    assert w_existing_koffer.word_de == "der Koffer"
+    assert w_existing_tisch.word_de == "  DER TISCH  "
+
+    # Colliding bare words keep original word_de AND still persist ALL other metadata!
+    assert w_bare_koffer.word_de == "Koffer"
+    assert w_bare_koffer.translation_ua == "валіза"
+    assert w_bare_koffer.part_of_speech == "noun"
+    assert w_bare_koffer.cefr_level == "A1"
+    assert w_bare_koffer.example_de == "Hier ist **Koffer**."
+    assert w_bare_koffer.grammar_note == "Plural: -n"
+    assert w_bare_koffer.translation_en == f"Translation {w_bare_koffer.id}"
+
+    assert w_bare_tisch.word_de == "Tisch"
+    assert w_bare_tisch.part_of_speech == "noun"
+    assert w_bare_tisch.cefr_level == "A1"
+    assert w_bare_tisch.example_de == "Hier ist **Tisch**."
+    assert w_bare_tisch.translation_en == f"Translation {w_bare_tisch.id}"
+
+    assert w_bare_lampe.word_de == "Lampe"
+    assert w_bare_lampe.part_of_speech == "noun"
+    assert w_bare_lampe.cefr_level == "A1"
+    assert w_articled_lampe.word_de == "DIE LAMPE"
+    assert w_articled_lampe.part_of_speech == "noun"
+
+    # Intra-batch rename collision: first renames cleanly, second stays unchanged with metadata
+    assert w_stuhl_1.word_de == "der Stuhl"
+    assert w_stuhl_1.part_of_speech == "noun"
+    assert w_stuhl_2.word_de == "\tStuhl"
+    assert w_stuhl_2.part_of_speech == "noun"
+    assert w_stuhl_2.cefr_level == "A1"
+    assert w_stuhl_2.translation_en == f"Translation {w_stuhl_2.id}"
+
+    # article=None word stays bare with all metadata populated
+    assert w_null_article.word_de == "Brille"
+    assert w_null_article.part_of_speech == "noun"
+    assert w_null_article.cefr_level == "A1"
+    assert w_null_article.translation_en == f"Translation {w_null_article.id}"
+
+    # Idempotency after collision and article=None: 0 LLM calls via service and HTTP endpoint
+    def _forbid(_batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        raise AssertionError("LLM must not be called again after collision or null article")
+
+    forbid_llm = FakeEnrichmentLLM(handler=_forbid)
+    second = await enrich_user_vocabulary(
+        db_session,
+        forbid_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    assert second == EnrichmentResult(processed=0, verbs_updated=0, remaining=0)
+    assert forbid_llm.calls == []
+
+    test_app = _build_test_client_app(db_session, llm_override=forbid_llm)
+    async with AsyncClient(
+        transport=ASGITransport(app=test_app),
+        base_url="http://testserver",
+    ) as client:
+        resp = await client.post(
+            "/api/words/enrich-partizip",
+            headers=build_tma_headers(USER_A_ID),
+        )
+    assert resp.status_code == 200
+    assert resp.json() == {"processed": 0, "verbs_updated": 0, "remaining": 0}
+    assert forbid_llm.calls == []
+
+
+async def test_enrich_noun_article_collision_isolation_across_decks_and_users(
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a_primary = await _seed_user_and_deck(db_session, USER_A_ID)
+    _, deck_b = await _seed_user_and_deck(db_session, USER_B_ID)
+
+    # Another personal deck of User A + a shared deck (owner_id IS NULL)
+    deck_a_secondary = Deck(owner_id=USER_A_ID, title="B1 Extra", level="B1")
+    shared_deck = Deck(owner_id=None, title="Shared A1", level="A1")
+    db_session.add_all([deck_a_secondary, shared_deck])
+    await db_session.flush()
+
+    # User B and User A's secondary deck already have "der Koffer"
+    w_user_b_existing = await _add_word(
+        db_session,
+        deck_id=deck_b.id,
+        word_de="der Koffer",
+        translation_ua="валіза B",
+        translation_en="Suitcase",
+        part_of_speech="noun",
+        cefr_level="A2",
+        example_de="Der **Koffer** ist neu.",
+    )
+    w_user_b_bare = await _add_word(
+        db_session,
+        deck_id=deck_b.id,
+        word_de="Schlüssel",
+        translation_ua="ключ B",
+    )
+    w_shared_bare = await _add_word(
+        db_session,
+        deck_id=shared_deck.id,
+        word_de="Fenster",
+        translation_ua="вікно",
+    )
+    await _add_word(
+        db_session,
+        deck_id=deck_a_secondary.id,
+        word_de="der Koffer",
+        translation_ua="валіза (друга колода)",
+        translation_en="Suitcase",
+        part_of_speech="noun",
+        cefr_level="A2",
+        example_de="Der **Koffer** steht dort.",
+    )
+    # User A's primary deck has bare "Koffer" -> MUST NOT be blocked by User B or secondary deck
+    w_user_a_bare = await _add_word(
+        db_session,
+        deck_id=deck_a_primary.id,
+        word_de="Koffer",
+        translation_ua="валіза A",
+    )
+    await db_session.commit()
+
+    def _handler(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        assert [item["word_id"] for item in batch] == [w_user_a_bare.id]
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=w_user_a_bare.id,
+                    part_of_speech="noun",
+                    article="der",
+                    partizip_ii=None,
+                    cefr_level="A2",
+                    example_de="Der **Koffer** ist gepackt.",
+                    translation_en="Suitcase",
+                ),
+                # Foreign user and shared deck words injected by LLM -> MUST be ignored
+                WordEnrichmentLLMItem(
+                    word_id=w_user_b_bare.id,
+                    part_of_speech="noun",
+                    article="der",
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de="Der **Schlüssel** liegt hier.",
+                    translation_en="Key",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_shared_bare.id,
+                    part_of_speech="noun",
+                    article="das",
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de="Das **Fenster** ist offen.",
+                    translation_en="Window",
+                ),
+            ],
+        )
+
+    fake_llm = FakeEnrichmentLLM(handler=_handler)
+    result = await enrich_user_vocabulary(
+        db_session,
+        fake_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    assert result == EnrichmentResult(processed=1, verbs_updated=0, remaining=0)
+
+    for w in (w_user_a_bare, w_user_b_existing, w_user_b_bare, w_shared_bare):
+        await db_session.refresh(w)
+
+    assert w_user_a_bare.word_de == "der Koffer"
+    assert w_user_a_bare.translation_ua == "валіза A"
+    assert w_user_a_bare.part_of_speech == "noun"
+    # Foreign & shared words completely untouched
+    assert w_user_b_existing.word_de == "der Koffer"
+    assert w_user_b_bare.word_de == "Schlüssel"
+    assert w_user_b_bare.part_of_speech is None
+    assert w_shared_bare.word_de == "Fenster"
+    assert w_shared_bare.part_of_speech is None
+
+
+async def test_e2e_import_sync_and_enrich_partizip_auto_prepend_noun_articles(
+    db_session: AsyncSession,
+) -> None:
+    def _classify(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        mapping: dict[str, tuple[str, str | None, str | None, str, str, str]] = {
+            "Schulabschluss": (
+                "noun",
+                "der",
+                None,
+                "B1",
+                "Er hat seinen **Schulabschluss** bestanden.",
+                "School diploma",
+            ),
+            "T-Shirt": (
+                "noun",
+                "das",
+                None,
+                "A1",
+                "Ich trage ein blaues **T-Shirt**.",
+                "T-shirt",
+            ),
+            "Eltern": (
+                "noun",
+                "die",
+                None,
+                "A1",
+                "Meine **Eltern** wohnen in Kiew.",
+                "Parents",
+            ),
+            "Beginnen": (
+                "verb",
+                None,
+                "hat begonnen",
+                "A1",
+                "Der Kurs **beginnt** morgen.",
+                "To begin",
+            ),
+            "der Zug": (
+                "noun",
+                "die",  # conflicting -> must stay "der Zug"
+                None,
+                "A2",
+                "Der **Zug** fährt pünktlich ab.",
+                "Train",
+            ),
+            "übung": (
+                "noun",
+                "die",
+                None,
+                "A2",
+                "Diese **Übung** ist sehr nützlich.",
+                "Exercise",
+            ),
+            "Dienstag": (
+                "noun",
+                "der",
+                None,
+                "A1",
+                "Am **Dienstag** habe ich Deutschkurs.",
+                "Tuesday",
+            ),
+        }
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=item["word_id"],
+                    part_of_speech=mapping[item["word_de"]][0],
+                    article=mapping[item["word_de"]][1],
+                    partizip_ii=mapping[item["word_de"]][2],
+                    cefr_level=mapping[item["word_de"]][3],
+                    example_de=mapping[item["word_de"]][4],
+                    translation_en=mapping[item["word_de"]][5],
+                )
+                for item in batch
+            ],
+        )
+
+    fake_llm = FakeEnrichmentLLM(handler=_classify)
+    test_app = _build_test_client_app(
+        db_session,
+        llm_override=fake_llm,
+        llm_api_key="configured-key",
+    )
+
+    # 1. E2E auto-enrichment via POST /api/words/import + POST /api/words/sync-sheets
+    sheets_url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit"
+    export_url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv"
+    with respx.mock(assert_all_called=True) as mock_http:
+        mock_http.get(export_url).mock(
+            return_value=httpx.Response(
+                200,
+                text="word_de,translation_ua\nübung,вправа\n",
+                headers={"content-type": "text/csv; charset=utf-8"},
+            ),
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            imp_resp = await client.post(
+                "/api/words/import",
+                headers=build_tma_headers(USER_A_ID),
+                json={
+                    "text": (
+                        "Schulabschluss - атестат про освіту\n"
+                        "T-Shirt - футболка\n"
+                        "Eltern - батьки\n"
+                        "Beginnen - починати\n"
+                        "der Zug - потяг\n"
+                    ),
+                },
+            )
+            assert imp_resp.status_code == 200
+            assert imp_resp.json() == {"imported": 5, "duplicates": 0, "skipped": 0}
+
+            sync_resp = await client.post(
+                "/api/words/sync-sheets",
+                headers=build_tma_headers(USER_A_ID),
+                json={"sheets_url": sheets_url},
+            )
+            assert sync_resp.status_code == 200
+            assert sync_resp.json() == {"imported": 1, "duplicates": 0, "skipped": 0}
+
+            # 2. Seed one bare noun directly and enrich via POST /api/words/enrich-partizip
+            _, deck = await _seed_user_and_deck(db_session, USER_A_ID)
+            await _add_word(
+                db_session,
+                deck_id=deck.id,
+                word_de="Dienstag",
+                translation_ua="вівторок",
+            )
+            await db_session.commit()
+
+            enrich_resp = await client.post(
+                "/api/words/enrich-partizip",
+                headers=build_bot_headers(USER_A_ID),
+            )
+            assert enrich_resp.status_code == 200
+            assert enrich_resp.json() == {"processed": 1, "verbs_updated": 0, "remaining": 0}
+
+            # Verify via GET /api/words
+            list_resp = await client.get("/api/words", headers=build_tma_headers(USER_A_ID))
+            assert list_resp.status_code == 200
+            by_word = {item["word_de"]: item for item in list_resp.json()["items"]}
+            assert set(by_word.keys()) == {
+                "der Schulabschluss",
+                "das T-Shirt",
+                "die Eltern",
+                "Beginnen",
+                "der Zug",
+                "die Übung",
+                "der Dienstag",
+            }
+            assert by_word["der Schulabschluss"]["translation_ua"] == "атестат про освіту"
+            assert by_word["der Schulabschluss"]["part_of_speech"] == "noun"
+            assert by_word["das T-Shirt"]["translation_ua"] == "футболка"
+            assert by_word["die Eltern"]["translation_ua"] == "батьки"
+            assert by_word["Beginnen"]["partizip_ii"] == "hat begonnen"
+            assert by_word["der Zug"]["translation_ua"] == "потяг"
+            assert by_word["die Übung"]["translation_ua"] == "вправа"
+            assert by_word["der Dienstag"]["translation_ua"] == "вівторок"
+
+            # Repeat POST /api/words/enrich-partizip -> idempotent 0 LLM calls
+            calls_before = len(fake_llm.calls)
+            repeat_resp = await client.post(
+                "/api/words/enrich-partizip",
+                headers=build_tma_headers(USER_A_ID),
+            )
+            assert repeat_resp.status_code == 200
+            assert repeat_resp.json() == {"processed": 0, "verbs_updated": 0, "remaining": 0}
+            assert len(fake_llm.calls) == calls_before
+
+
+async def test_enrich_noun_article_with_real_llm_service_via_respx(
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_and_deck(db_session, USER_A_ID)
+    w_noun = await _add_word(
+        db_session,
+        deck_id=deck.id,
+        word_de="E-Mail",
+        translation_ua="електронний лист",
+    )
+    await db_session.commit()
+
+    llm_payload = {
+        "items": [
+            {
+                "word_id": w_noun.id,
+                "part_of_speech": "noun",
+                "article": "die",
+                "partizip_ii": None,
+                "cefr_level": "A1",
+                "example_de": "Ich schreibe eine **E-Mail**.",
+                "grammar_note": None,
+                "translation_en": "Email",
+            },
+        ],
+    }
+
+    with respx.mock(assert_all_called=True) as mock_http:
+        route = mock_http.post("https://mock-llm.local/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-article-1",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "mock-model",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(llm_payload, ensure_ascii=False),
+                            },
+                            "finish_reason": "stop",
+                        },
+                    ],
+                },
+            ),
+        )
+        async with httpx.AsyncClient() as http_client:
+            llm_service = LLMService(
+                base_url="https://mock-llm.local",
+                api_key="mock-secret-key",
+                model="mock-model",
+                http_client=http_client,
+                max_parse_retries=0,
+                transport_max_attempts=1,
+            )
+            result = await enrich_user_vocabulary(
+                db_session,
+                llm_service,
+                user_id=USER_A_ID,
+            )
+            assert route.call_count == 1
+
+    assert result == EnrichmentResult(processed=1, verbs_updated=0, remaining=0)
+    await db_session.refresh(w_noun)
+    assert w_noun.word_de == "die E-Mail"
+    assert w_noun.translation_ua == "електронний лист"
+    assert w_noun.part_of_speech == "noun"
+    assert w_noun.cefr_level == "A1"
+    assert w_noun.translation_en == "Email"
