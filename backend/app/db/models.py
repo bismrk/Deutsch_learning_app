@@ -180,6 +180,7 @@ class Word(Base):
     partizip_ii: Mapped[str | None] = mapped_column(Text, nullable=True)
     cefr_level: Mapped[str | None] = mapped_column(String(8), nullable=True)
     example_de: Mapped[str | None] = mapped_column(Text, nullable=True)
+    grammar_note: Mapped[str | None] = mapped_column(String(200), nullable=True)
     source: Mapped[str] = mapped_column(
         String(16),
         nullable=False,

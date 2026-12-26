@@ -55,6 +55,7 @@ EXPECTED_CARD_ITEM_KEYS = frozenset(
         "partizip_ii",
         "cefr_level",
         "example_de",
+        "grammar_note",
         "state",
         "stability",
         "difficulty",
@@ -178,6 +179,7 @@ async def _add_word_card(
     partizip_ii: str | None = None,
     cefr_level: str | None = None,
     example_de: str | None = None,
+    grammar_note: str | None = None,
     state: int = 0,
     stability: float = 0.0,
     difficulty: float = 0.0,
@@ -194,6 +196,7 @@ async def _add_word_card(
         partizip_ii=partizip_ii,
         cefr_level=cefr_level,
         example_de=example_de,
+        grammar_note=grammar_note,
         source="text",
     )
     db_session.add(word)
@@ -582,6 +585,7 @@ async def test_get_next_card_priority_order_due_at_equals_now_and_no_db_mutation
     high_diff_id = w_due_high_diff.id
     exact_now_id = w_due_exact_now.id
     new_1_id = w_new_1.id
+    new_2_id = w_new_2.id
     upcoming_id = w_upcoming.id
 
     headers = build_tma_headers(USER_A_ID)
@@ -660,9 +664,9 @@ async def test_get_next_card_priority_order_due_at_equals_now_and_no_db_mutation
     )
     assert resp_excl_due.status_code == 200
     assert resp_excl_due.json()["is_practice_ahead"] is False
-    assert resp_excl_due.json()["card"]["word_id"] == new_1_id
+    assert resp_excl_due.json()["card"]["word_id"] in {new_1_id, new_2_id}
 
-    # 4. Push w_due_exact_now into future -> picks New card with smallest word_id (w_new_1)
+    # 4. Push w_due_exact_now into future -> picks one of the New cards (shuffled via random())
     exact_row = await db_session.get(UserWordFSRS, (USER_A_ID, exact_now_id))
     assert exact_row is not None
     exact_row.due_at = FIXED_NOW + timedelta(days=2)
@@ -674,8 +678,20 @@ async def test_get_next_card_priority_order_due_at_equals_now_and_no_db_mutation
     assert resp_new.json()["new_count"] == 2
     assert resp_new.json()["total_words"] == 7
     assert resp_new.json()["is_practice_ahead"] is False
-    assert resp_new.json()["card"]["word_id"] == new_1_id
+    first_new_id = resp_new.json()["card"]["word_id"]
+    assert first_new_id in {new_1_id, new_2_id}
     assert resp_new.json()["card"]["last_review"] is None
+
+    # Excluding first_new_id deterministically selects the other new card
+    other_new_id = new_2_id if first_new_id == new_1_id else new_1_id
+    resp_new_other = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={"exclude_word_id": first_new_id},
+    )
+    assert resp_new_other.status_code == 200
+    assert resp_new_other.json()["is_practice_ahead"] is False
+    assert resp_new_other.json()["card"]["word_id"] == other_new_id
 
     # Even with practice_ahead=true, having new cards returns them with is_practice_ahead=false
     resp_new_pa = await cards_client.get(
@@ -685,7 +701,7 @@ async def test_get_next_card_priority_order_due_at_equals_now_and_no_db_mutation
     )
     assert resp_new_pa.status_code == 200
     assert resp_new_pa.json()["is_practice_ahead"] is False
-    assert resp_new_pa.json()["card"]["word_id"] == new_1_id
+    assert resp_new_pa.json()["card"]["word_id"] in {new_1_id, new_2_id}
 
     assert upcoming_id > 0
 
@@ -819,8 +835,12 @@ async def test_review_card_updates_fsrs_lapses_and_matches_preview_label(
 
     headers = build_tma_headers(USER_A_ID)
 
-    # Fetch previews for w_new_again first
-    next_resp = await cards_client.get("/api/cards/next", headers=headers)
+    # Fetch previews for w_new_again deterministically by excluding w_new_easy
+    next_resp = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={"exclude_word_id": easy_word_id},
+    )
     assert next_resp.status_code == 200
     card = next_resp.json()["card"]
     assert card["word_id"] == again_word_id
@@ -1215,8 +1235,12 @@ async def test_get_next_card_returns_partizip_ii_alongside_part_of_speech(
 
     headers = build_tma_headers(USER_A_ID)
 
-    # First card is the verb -> returns partizip_ii="hat gegeben"
-    resp_verb = await cards_client.get("/api/cards/next", headers=headers)
+    # Fetch verb card deterministically by excluding noun -> returns partizip_ii="hat gegeben"
+    resp_verb = await cards_client.get(
+        "/api/cards/next",
+        headers=headers,
+        params={"exclude_word_id": w_noun.id},
+    )
     assert resp_verb.status_code == 200
     verb_card = resp_verb.json()["card"]
     assert set(verb_card.keys()) == EXPECTED_CARD_ITEM_KEYS
@@ -1224,6 +1248,7 @@ async def test_get_next_card_returns_partizip_ii_alongside_part_of_speech(
     assert verb_card["translation_ua"] == "давати"
     assert verb_card["part_of_speech"] == "verb"
     assert verb_card["partizip_ii"] == "hat gegeben"
+    assert verb_card["grammar_note"] is None
 
     # Excluding verb returns the noun -> partizip_ii is None
     resp_noun = await cards_client.get(
@@ -1239,6 +1264,7 @@ async def test_get_next_card_returns_partizip_ii_alongside_part_of_speech(
     assert noun_card["partizip_ii"] is None
     assert noun_card["cefr_level"] is None
     assert noun_card["example_de"] is None
+    assert noun_card["grammar_note"] is None
 
 
 async def test_get_next_card_returns_cefr_level_and_example_de_preserving_bold_markers(
@@ -1294,6 +1320,7 @@ async def test_get_next_card_returns_cefr_level_and_example_de_preserving_bold_m
     resp_enriched = await cards_client.get(
         "/api/cards/next",
         headers=build_tma_headers(USER_A_ID),
+        params={"exclude_word_id": w_plain.id},
     )
     assert resp_enriched.status_code == 200
     card_1 = resp_enriched.json()["card"]
@@ -1301,6 +1328,7 @@ async def test_get_next_card_returns_cefr_level_and_example_de_preserving_bold_m
     assert card_1["word_id"] == w_enriched.id
     assert card_1["cefr_level"] == "A2"
     assert card_1["example_de"] == example_text
+    assert card_1["grammar_note"] is None
 
     # Bot auth returns null cefr_level & example_de when absent
     resp_plain = await cards_client.get(
@@ -1314,6 +1342,7 @@ async def test_get_next_card_returns_cefr_level_and_example_de_preserving_bold_m
     assert card_2["word_id"] == w_plain.id
     assert card_2["cefr_level"] is None
     assert card_2["example_de"] is None
+    assert card_2["grammar_note"] is None
 
     # User B sees only their own card metadata
     resp_b = await cards_client.get(
@@ -2431,3 +2460,304 @@ async def test_categories_and_filtered_next_normalize_non_utc_now_and_are_read_o
     )
     assert sessions_count == 0
     assert attempts_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Issue #35: New/tied-due card shuffling & grammar_note exposure tests
+# ---------------------------------------------------------------------------
+
+
+async def test_get_next_card_shuffles_new_cards_globally_and_within_category_with_exclude(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_with_deck(db_session, USER_A_ID)
+
+    # Seed 12 sequential new nouns in der/die/das blocks plus 2 new verbs
+    noun_words = [
+        ("der Apfel", "яблуко"),
+        ("der Tisch", "стіл"),
+        ("der Zug", "потяг"),
+        ("der Schlüssel", "ключ"),
+        ("die Lampe", "лампа"),
+        ("die Straße", "вулиця"),
+        ("die Brücke", "міст"),
+        ("die Stadt", "місто"),
+        ("das Buch", "книга"),
+        ("das Fenster", "вікно"),
+        ("das Haus", "будинок"),
+        ("das Treffen", "зустріч"),
+    ]
+    noun_ids: set[int] = set()
+    for word_de, translation_ua in noun_words:
+        word, _ = await _add_word_card(
+            db_session,
+            user_id=USER_A_ID,
+            deck_id=deck.id,
+            word_de=word_de,
+            translation_ua=translation_ua,
+            part_of_speech="noun",
+            state=0,
+            reps=0,
+            due_at=FIXED_NOW,
+        )
+        noun_ids.add(word.id)
+
+    verb_ids: set[int] = set()
+    for word_de, translation_ua in (("gehen", "йти"), ("lesen", "читати")):
+        word, _ = await _add_word_card(
+            db_session,
+            user_id=USER_A_ID,
+            deck_id=deck.id,
+            word_de=word_de,
+            translation_ua=translation_ua,
+            part_of_speech="verb",
+            state=0,
+            reps=0,
+            due_at=FIXED_NOW,
+        )
+        verb_ids.add(word.id)
+    await db_session.commit()
+
+    all_ids = noun_ids | verb_ids
+    headers = build_tma_headers(USER_A_ID)
+
+    # 1. Unfiltered pool of 14 new cards: repeated calls do NOT stick to min(word_id)
+    seen_unfiltered: set[int] = set()
+    for _ in range(15):
+        resp = await cards_client.get("/api/cards/next", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["due_count"] == 0
+        assert body["new_count"] == 14
+        assert body["total_words"] == 14
+        assert body["is_practice_ahead"] is False
+        wid = body["card"]["word_id"]
+        assert wid in all_ids
+        seen_unfiltered.add(wid)
+    assert len(seen_unfiltered) > 1
+
+    # 2. Category="noun" pool of 12 new nouns: shuffles strictly within nouns
+    seen_nouns: set[int] = set()
+    for _ in range(15):
+        resp = await cards_client.get(
+            "/api/cards/next",
+            headers=headers,
+            params={"category": "noun"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["due_count"] == 0
+        assert body["new_count"] == 12
+        assert body["total_words"] == 12
+        assert body["is_practice_ahead"] is False
+        wid = body["card"]["word_id"]
+        assert wid in noun_ids
+        assert wid not in verb_ids
+        seen_nouns.add(wid)
+    assert len(seen_nouns) > 1
+
+    # 3. exclude_word_id prevents consecutive repeats (both unfiltered and category="noun")
+    for params_base in ({}, {"category": "noun"}):
+        allowed = noun_ids if params_base.get("category") == "noun" else all_ids
+        prev_id: int | None = None
+        for _ in range(10):
+            req_params = dict(params_base)
+            if prev_id is not None:
+                req_params["exclude_word_id"] = prev_id
+            resp = await cards_client.get("/api/cards/next", headers=headers, params=req_params)
+            assert resp.status_code == 200
+            wid = resp.json()["card"]["word_id"]
+            assert wid in allowed
+            if prev_id is not None:
+                assert wid != prev_id
+            prev_id = wid
+
+
+async def test_get_next_card_due_priority_preserved_and_equal_ties_shuffled(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_with_deck(db_session, USER_A_ID)
+
+    shared_due_at = FIXED_NOW - timedelta(hours=1)
+    # 1 due card with strictly higher lapses -> MUST always win priority
+    w_top, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="der Vorrang",
+        translation_ua="пріоритет",
+        part_of_speech="noun",
+        state=2,
+        stability=4.0,
+        difficulty=5.0,
+        due_at=FIXED_NOW - timedelta(minutes=5),
+        reps=5,
+        lapses=3,
+        last_review=FIXED_NOW - timedelta(days=2),
+    )
+
+    # 8 due cards with identical (lapses=1, difficulty=6.0, due_at=shared_due_at)
+    tied_ids: set[int] = set()
+    for idx in range(8):
+        word, _ = await _add_word_card(
+            db_session,
+            user_id=USER_A_ID,
+            deck_id=deck.id,
+            word_de=f"das Wort{idx}",
+            translation_ua=f"слово {idx}",
+            part_of_speech="noun",
+            state=2,
+            stability=4.0,
+            difficulty=6.0,
+            due_at=shared_due_at,
+            reps=3,
+            lapses=1,
+            last_review=FIXED_NOW - timedelta(days=2),
+        )
+        tied_ids.add(word.id)
+    await db_session.commit()
+    top_id = w_top.id
+
+    headers = build_tma_headers(USER_A_ID)
+
+    # 1. Higher lapses card is ALWAYS returned first across repeated calls
+    for _ in range(10):
+        resp = await cards_client.get("/api/cards/next", headers=headers)
+        assert resp.status_code == 200
+        assert resp.json()["due_count"] == 9
+        assert resp.json()["card"]["word_id"] == top_id
+
+    # 2. Excluding top_id exposes the 8 tied due cards -> shuffled via func.random()
+    seen_tied: set[int] = set()
+    for _ in range(15):
+        resp = await cards_client.get(
+            "/api/cards/next",
+            headers=headers,
+            params={"exclude_word_id": top_id},
+        )
+        assert resp.status_code == 200
+        wid = resp.json()["card"]["word_id"]
+        assert wid in tied_ids
+        seen_tied.add(wid)
+    assert len(seen_tied) > 1
+
+    # 3. Push top_id into future -> exclude_word_id prevents consecutive repeats among ties
+    top_card = await db_session.get(UserWordFSRS, (USER_A_ID, top_id))
+    assert top_card is not None
+    top_card.due_at = FIXED_NOW + timedelta(days=5)
+    await db_session.commit()
+
+    prev_id: int | None = None
+    for _ in range(10):
+        params = {"exclude_word_id": prev_id} if prev_id is not None else {}
+        resp = await cards_client.get("/api/cards/next", headers=headers, params=params)
+        assert resp.status_code == 200
+        wid = resp.json()["card"]["word_id"]
+        assert wid in tied_ids
+        if prev_id is not None:
+            assert wid != prev_id
+        prev_id = wid
+
+
+async def test_get_next_card_returns_grammar_note_with_category_fallback_and_user_isolation(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_with_deck(db_session, USER_A_ID)
+    _, deck_b = await _seed_user_with_deck(db_session, USER_B_ID)
+
+    note_a = "Dativ (jdm. gratulieren zu + Dat.) — über Maße & Grüße"
+    note_b = "sich interessieren für + Akk."
+
+    w_a_verb, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="gratulieren",
+        translation_ua="вітати",
+        part_of_speech="verb",
+        partizip_ii="hat gratuliert",
+        cefr_level="A2",
+        example_de="Ich **gratuliere** dir zum Geburtstag.",
+        grammar_note=note_a,
+        state=0,
+        reps=0,
+        due_at=FIXED_NOW,
+    )
+    w_a_noun, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="der Tisch",
+        translation_ua="стіл",
+        part_of_speech="noun",
+        grammar_note=None,
+        state=0,
+        reps=0,
+        due_at=FIXED_NOW,
+    )
+    w_b_verb, _ = await _add_word_card(
+        db_session,
+        user_id=USER_B_ID,
+        deck_id=deck_b.id,
+        word_de="sich interessieren",
+        translation_ua="цікавитися",
+        part_of_speech="verb",
+        grammar_note=note_b,
+        state=0,
+        reps=0,
+        due_at=FIXED_NOW,
+    )
+    await db_session.commit()
+
+    headers_a = build_tma_headers(USER_A_ID)
+    headers_b = build_bot_headers(USER_B_ID)
+
+    # User A verb returns exact grammar_note verbatim
+    resp_verb = await cards_client.get(
+        "/api/cards/next",
+        headers=headers_a,
+        params={"category": "verb"},
+    )
+    assert resp_verb.status_code == 200
+    verb_card = resp_verb.json()["card"]
+    assert set(verb_card.keys()) == EXPECTED_CARD_ITEM_KEYS
+    assert verb_card["word_id"] == w_a_verb.id
+    assert verb_card["grammar_note"] == note_a
+
+    # Single-card fallback within category="verb" returns same card, is_practice_ahead=False
+    resp_verb_fallback = await cards_client.get(
+        "/api/cards/next",
+        headers=headers_a,
+        params={
+            "category": "verb",
+            "practice_ahead": "true",
+            "exclude_word_id": w_a_verb.id,
+        },
+    )
+    assert resp_verb_fallback.status_code == 200
+    assert resp_verb_fallback.json()["is_practice_ahead"] is False
+    assert resp_verb_fallback.json()["card"]["word_id"] == w_a_verb.id
+    assert resp_verb_fallback.json()["card"]["grammar_note"] == note_a
+
+    # User A noun returns grammar_note=None
+    resp_noun = await cards_client.get(
+        "/api/cards/next",
+        headers=headers_a,
+        params={"category": "noun"},
+    )
+    assert resp_noun.status_code == 200
+    noun_card = resp_noun.json()["card"]
+    assert set(noun_card.keys()) == EXPECTED_CARD_ITEM_KEYS
+    assert noun_card["word_id"] == w_a_noun.id
+    assert noun_card["grammar_note"] is None
+
+    # User B sees only User B's card & grammar_note
+    resp_b = await cards_client.get("/api/cards/next", headers=headers_b)
+    assert resp_b.status_code == 200
+    card_b = resp_b.json()["card"]
+    assert set(card_b.keys()) == EXPECTED_CARD_ITEM_KEYS
+    assert card_b["word_id"] == w_b_verb.id
+    assert card_b["grammar_note"] == note_b

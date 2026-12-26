@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from sqlalchemy import delete, select, text
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
@@ -297,6 +297,7 @@ async def test_postgres_column_types_match_specification(db_session: AsyncSessio
     assert columns[("words", "partizip_ii")] == ("text", "YES")
     assert columns[("words", "cefr_level")] == ("character varying", "YES")
     assert columns[("words", "example_de")] == ("text", "YES")
+    assert columns[("words", "grammar_note")] == ("character varying", "YES")
     assert columns[("user_word_fsrs", "last_review")][1] == "YES"
     assert columns[("sessions", "target_topic")][1] == "YES"
     for col_name in (
@@ -952,3 +953,65 @@ async def test_deleting_user_cascades_personal_data_and_preserves_shared_deck(
     # Shared deck and its system words must remain intact
     assert await db_session.get(Deck, shared_deck_id) is not None
     assert await db_session.get(Word, word_id) is not None
+
+
+async def test_word_grammar_note_accepts_null_and_200_chars_and_rejects_over_200(
+    db_session: AsyncSession,
+) -> None:
+    user = User(telegram_id=LARGE_TELEGRAM_ID_A)
+    db_session.add(user)
+    await db_session.flush()
+
+    deck = Deck(owner_id=user.telegram_id, title="Grammar Note Deck", level="B1")
+    db_session.add(deck)
+    await db_session.commit()
+    deck_id = deck.id
+
+    exact_200 = ("sich interessieren für + Akk. — äöüß " * 6)[:200]
+    assert len(exact_200) == 200
+
+    w_null = Word(
+        deck_id=deck_id,
+        word_de="der Tisch",
+        translation_ua="стіл",
+        grammar_note=None,
+        source="text",
+    )
+    w_umlauts = Word(
+        deck_id=deck_id,
+        word_de="sich interessieren",
+        translation_ua="цікавитися",
+        grammar_note="sich interessieren für + Akk. (über Größe & Maß)",
+        source="text",
+    )
+    w_exact_200 = Word(
+        deck_id=deck_id,
+        word_de="gratulieren",
+        translation_ua="вітати",
+        grammar_note=exact_200,
+        source="text",
+    )
+    db_session.add_all([w_null, w_umlauts, w_exact_200])
+    await db_session.commit()
+
+    fetched_null = await db_session.get(Word, w_null.id)
+    fetched_umlauts = await db_session.get(Word, w_umlauts.id)
+    fetched_200 = await db_session.get(Word, w_exact_200.id)
+    assert fetched_null is not None and fetched_null.grammar_note is None
+    assert fetched_umlauts is not None
+    assert fetched_umlauts.grammar_note == "sich interessieren für + Akk. (über Größe & Maß)"
+    assert fetched_200 is not None and fetched_200.grammar_note == exact_200
+
+    # 201 characters must be rejected by PostgreSQL VARCHAR(200)
+    db_session.add(
+        Word(
+            deck_id=deck_id,
+            word_de="warten",
+            translation_ua="чекати",
+            grammar_note="a" * 201,
+            source="text",
+        ),
+    )
+    with pytest.raises(DBAPIError, match=r"value too long for type character varying\(200\)"):
+        await db_session.flush()
+    await db_session.rollback()

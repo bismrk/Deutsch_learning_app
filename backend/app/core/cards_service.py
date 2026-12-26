@@ -219,7 +219,7 @@ async def _fetch_due_card(
             UserWordFSRS.lapses.desc(),
             UserWordFSRS.difficulty.desc(),
             UserWordFSRS.due_at.asc(),
-            UserWordFSRS.word_id.asc(),
+            func.random(),
         )
         .limit(1)
     )
@@ -244,7 +244,7 @@ async def _fetch_new_card(
         select(UserWordFSRS, Word)
         .join(Word, Word.id == UserWordFSRS.word_id)
         .where(*filters)
-        .order_by(UserWordFSRS.word_id.asc())
+        .order_by(func.random())
         .limit(1)
     )
     row = (await db.execute(stmt)).first()
@@ -285,6 +285,7 @@ def _build_card_item(card: UserWordFSRS, word: Word, *, now_utc: datetime) -> Ca
         partizip_ii=word.partizip_ii,
         cefr_level=word.cefr_level,
         example_de=word.example_de,
+        grammar_note=word.grammar_note,
         state=card.state,
         stability=card.stability,
         difficulty=card.difficulty,

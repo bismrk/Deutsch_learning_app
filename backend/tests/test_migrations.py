@@ -366,9 +366,9 @@ async def test_cefr_and_example_de_migration_cycle_preserves_existing_words_and_
                 )
             ).scalar_one()
 
-        # 2. Upgrade to head -> columns + CHECK constraint added, existing row preserved with NULLs
-        up_head = alembic_runner(test_database_url, "upgrade", "head")
-        assert up_head.returncode == 0, f"STDERR:\n{up_head.stderr}\nSTDOUT:\n{up_head.stdout}"
+        # 2. Upgrade to adb2da60a944 -> columns + CHECK constraint added, existing row preserved
+        up_cefr = alembic_runner(test_database_url, "upgrade", "adb2da60a944")
+        assert up_cefr.returncode == 0, f"STDERR:\n{up_cefr.stderr}\nSTDOUT:\n{up_cefr.stdout}"
 
         cols_after_up = await _fetch_words_columns(test_database_url)
         assert cols_after_up["cefr_level"] == ("character varying", "YES")
@@ -452,6 +452,149 @@ async def test_cefr_and_example_de_migration_cycle_preserves_existing_words_and_
         assert cols_after_reup["example_de"] == ("text", "YES")
         constraints_after_reup = await _fetch_words_check_constraints(test_database_url)
         assert "ck_words_cefr_level_valid" in constraints_after_reup
+
+        check_res = alembic_runner(test_database_url, "check")
+        assert check_res.returncode == 0, (
+            f"STDERR:\n{check_res.stderr}\nSTDOUT:\n{check_res.stdout}"
+        )
+    finally:
+        alembic_runner(test_database_url, "upgrade", "head")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
+            )
+        await engine.dispose()
+
+
+async def test_grammar_note_migration_cycle_preserves_existing_words_and_alembic_check(
+    test_database_url: str,
+    alembic_runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    migration_user_id = 9_880_000_003
+    engine = create_async_db_engine(test_database_url, poolclass=NullPool)
+    try:
+        # 1. Start at previous revision adb2da60a944 (before words.grammar_note)
+        down_prev = alembic_runner(test_database_url, "downgrade", "adb2da60a944")
+        assert down_prev.returncode == 0, (
+            f"STDERR:\n{down_prev.stderr}\nSTDOUT:\n{down_prev.stdout}"
+        )
+
+        cols_before = await _fetch_words_columns(test_database_url)
+        assert "grammar_note" not in cols_before
+
+        # Seed an existing word row on revision adb2da60a944
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
+            )
+            await conn.execute(
+                text("INSERT INTO users (telegram_id) VALUES (:uid)"),
+                {"uid": migration_user_id},
+            )
+            deck_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO decks (owner_id, title, level) "
+                        "VALUES (:uid, 'Grammar Note Migration Deck', 'A2') RETURNING id",
+                    ),
+                    {"uid": migration_user_id},
+                )
+            ).scalar_one()
+            word_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO words (deck_id, word_de, translation_ua, "
+                        "part_of_speech, partizip_ii, cefr_level, example_de) "
+                        "VALUES (:deck_id, 'gratulieren', 'вітати', 'verb', 'hat gratuliert', "
+                        "'A2', 'Ich **gratuliere** dir zum Geburtstag.') "
+                        "RETURNING id",
+                    ),
+                    {"deck_id": deck_id},
+                )
+            ).scalar_one()
+
+        # 2. Upgrade to head -> words.grammar_note VARCHAR(200) NULL added, row preserved with NULL
+        up_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert up_head.returncode == 0, f"STDERR:\n{up_head.stderr}\nSTDOUT:\n{up_head.stdout}"
+
+        cols_after_up = await _fetch_words_columns(test_database_url)
+        assert cols_after_up["grammar_note"] == ("character varying", "YES")
+
+        async with engine.begin() as conn:
+            col_len = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT character_maximum_length
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = 'words'
+                          AND column_name = 'grammar_note'
+                        """,
+                    ),
+                )
+            ).scalar_one()
+            assert col_len == 200
+
+            row = (
+                await conn.execute(
+                    text(
+                        "SELECT word_de, translation_ua, part_of_speech, partizip_ii, "
+                        "cefr_level, example_de, grammar_note FROM words WHERE id = :wid",
+                    ),
+                    {"wid": word_id},
+                )
+            ).one()
+            assert row.word_de == "gratulieren"
+            assert row.translation_ua == "вітати"
+            assert row.part_of_speech == "verb"
+            assert row.partizip_ii == "hat gratuliert"
+            assert row.cefr_level == "A2"
+            assert row.example_de == "Ich **gratuliere** dir zum Geburtstag."
+            assert row.grammar_note is None
+
+            await conn.execute(
+                text(
+                    "UPDATE words SET grammar_note = 'Dativ (jdm. gratulieren zu + Dat.)' "
+                    "WHERE id = :wid",
+                ),
+                {"wid": word_id},
+            )
+
+        # 3. Downgrade -1 -> words.grammar_note dropped, existing row preserved intact
+        down_one = alembic_runner(test_database_url, "downgrade", "-1")
+        assert down_one.returncode == 0, f"STDERR:\n{down_one.stderr}\nSTDOUT:\n{down_one.stdout}"
+
+        cols_after_down = await _fetch_words_columns(test_database_url)
+        assert "grammar_note" not in cols_after_down
+
+        async with engine.connect() as conn:
+            preserved = (
+                await conn.execute(
+                    text(
+                        "SELECT word_de, translation_ua, part_of_speech, partizip_ii, "
+                        "cefr_level, example_de FROM words WHERE id = :wid",
+                    ),
+                    {"wid": word_id},
+                )
+            ).one()
+            assert preserved.word_de == "gratulieren"
+            assert preserved.translation_ua == "вітати"
+            assert preserved.part_of_speech == "verb"
+            assert preserved.partizip_ii == "hat gratuliert"
+            assert preserved.cefr_level == "A2"
+            assert preserved.example_de == "Ich **gratuliere** dir zum Geburtstag."
+
+        # 4. Re-upgrade to head and verify `alembic check` passes cleanly
+        reup_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert reup_head.returncode == 0, (
+            f"STDERR:\n{reup_head.stderr}\nSTDOUT:\n{reup_head.stdout}"
+        )
+
+        cols_after_reup = await _fetch_words_columns(test_database_url)
+        assert cols_after_reup["grammar_note"] == ("character varying", "YES")
 
         check_res = alembic_runner(test_database_url, "check")
         assert check_res.returncode == 0, (

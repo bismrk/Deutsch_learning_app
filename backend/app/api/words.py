@@ -499,6 +499,7 @@ async def list_words(
             partizip_ii=word.partizip_ii,
             cefr_level=word.cefr_level,
             example_de=word.example_de,
+            grammar_note=word.grammar_note,
             source=word.source,  # type: ignore[arg-type]
             state=card.state if card is not None else 0,
             stability=card.stability if card is not None else 0.0,

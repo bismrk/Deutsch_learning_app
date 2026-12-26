@@ -37,6 +37,7 @@ from app.core.vocab_enrichment import (
     AUTO_ENRICH_MAX_WORDS,
     DEFAULT_ENRICH_BATCH_SIZE,
     MAX_EXAMPLE_DE_LENGTH,
+    MAX_GRAMMAR_NOTE_LENGTH,
     EnrichmentResult,
     WordEnrichmentBatchResponse,
     WordEnrichmentLLMItem,
@@ -46,6 +47,7 @@ from app.core.vocab_enrichment import (
     normalize_cefr_level,
     normalize_part_of_speech,
     sanitize_example_de,
+    sanitize_grammar_note,
     sanitize_partizip_ii,
     select_word_ids_for_enrichment,
 )
@@ -182,6 +184,7 @@ async def _add_word(
     partizip_ii: str | None = None,
     cefr_level: str | None = None,
     example_de: str | None = None,
+    grammar_note: str | None = None,
 ) -> Word:
     word = Word(
         deck_id=deck_id,
@@ -191,6 +194,7 @@ async def _add_word(
         partizip_ii=partizip_ii,
         cefr_level=cefr_level,
         example_de=example_de,
+        grammar_note=grammar_note,
         source="text",
     )
     db_session.add(word)
@@ -344,6 +348,47 @@ def test_sanitize_example_de(raw: str | None, expected: str | None) -> None:
     assert sanitize_example_de(raw) == expected
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Dativ (jdm. gratulieren zu + Dat.)", "Dativ (jdm. gratulieren zu + Dat.)"),
+        ("sich + Akk. (sich bewegen)", "sich + Akk. (sich bewegen)"),
+        ("auf + Akk. (auf jdn./etw. warten)", "auf + Akk. (auf jdn./etw. warten)"),
+        ("sich interessieren für + Akk.", "sich interessieren für + Akk."),
+        (
+            "  Dativ\n\t(jdm.  helfen   —  über   Maße & Grüße) \r\n ",
+            "Dativ (jdm. helfen — über Maße & Grüße)",
+        ),
+        ("a" * MAX_GRAMMAR_NOTE_LENGTH, "a" * MAX_GRAMMAR_NOTE_LENGTH),
+        ("  " + "a" * 100 + "   \n\t   " + "b" * 99 + "  ", "a" * 100 + " " + "b" * 99),
+        ("a" * (MAX_GRAMMAR_NOTE_LENGTH + 1), None),
+        (None, None),
+        ("", None),
+        ("   \n\t  ", None),
+        ("none", None),
+        ("None", None),
+        ("NONE", None),
+        ("null", None),
+        ("NULL", None),
+        ("n/a", None),
+        ("N/A", None),
+        ("  n/a  ", None),
+        ("na", None),
+        ("NA", None),
+        ("-", None),
+        ("—", None),
+        ("–", None),
+        ("...", None),
+        ("123", None),
+        ("немає", None),
+        ("відсутній", None),
+    ],
+)
+def test_sanitize_grammar_note(raw: str | None, expected: str | None) -> None:
+    assert MAX_GRAMMAR_NOTE_LENGTH == 200
+    assert sanitize_grammar_note(raw) == expected
+
+
 def test_enrichment_pydantic_schemas_are_strict() -> None:
     valid = WordEnrichmentBatchResponse.model_validate(
         {
@@ -354,6 +399,7 @@ def test_enrichment_pydantic_schemas_are_strict() -> None:
                     "partizip_ii": "hat gegeben",
                     "cefr_level": "A1",
                     "example_de": "Ich **gebe** dir das Buch.",
+                    "grammar_note": "Dativ + Akk. (jdm. etw. geben)",
                 },
                 {
                     "word_id": 2,
@@ -361,6 +407,7 @@ def test_enrichment_pydantic_schemas_are_strict() -> None:
                     "partizip_ii": None,
                     "cefr_level": "A2",
                     "example_de": "Der **Zug** kommt gleich.",
+                    "grammar_note": None,
                 },
                 {"word_id": 3, "part_of_speech": "other"},
             ],
@@ -369,8 +416,11 @@ def test_enrichment_pydantic_schemas_are_strict() -> None:
     assert len(valid.items) == 3
     assert valid.items[0].cefr_level == "A1"
     assert valid.items[0].example_de == "Ich **gebe** dir das Buch."
+    assert valid.items[0].grammar_note == "Dativ + Akk. (jdm. etw. geben)"
+    assert valid.items[1].grammar_note is None
     assert valid.items[2].cefr_level is None
     assert valid.items[2].example_de is None
+    assert valid.items[2].grammar_note is None
 
     with pytest.raises(ValidationError):
         WordEnrichmentBatchResponse.model_validate({"items": [], "unexpected": 1})
@@ -396,6 +446,16 @@ def test_enrichment_pydantic_schemas_are_strict() -> None:
             {"word_id": 1, "part_of_speech": "verb", "example_de": ["not a string"]},
         )
 
+    with pytest.raises(ValidationError):
+        WordEnrichmentLLMItem.model_validate(
+            {"word_id": 1, "part_of_speech": "verb", "grammar_note": 123},
+        )
+
+    with pytest.raises(ValidationError):
+        WordEnrichmentLLMItem.model_validate(
+            {"word_id": 1, "part_of_speech": "verb", "grammar_note": ["Dativ"]},
+        )
+
 
 def test_build_enrichment_prompts_instructs_ukrainian_perfekt_cefr_and_examples() -> None:
     words = [
@@ -408,16 +468,18 @@ def test_build_enrichment_prompts_instructs_ukrainian_perfekt_cefr_and_examples(
             partizip_ii=None,
             cefr_level=None,
             example_de=None,
+            grammar_note=None,
         ),
         Word(
             id=11,
             deck_id=1,
-            word_de="der Zug",
-            translation_ua="потяг",
-            part_of_speech="noun",
-            partizip_ii=None,
+            word_de="gratulieren",
+            translation_ua="вітати",
+            part_of_speech="verb",
+            partizip_ii="hat gratuliert",
             cefr_level="A2",
             example_de=None,
+            grammar_note="Dativ (jdm. gratulieren zu + Dat.)",
         ),
     ]
     system_prompt, user_prompt = build_enrichment_prompts(words)
@@ -427,12 +489,19 @@ def test_build_enrichment_prompts_instructs_ukrainian_perfekt_cefr_and_examples(
     assert "ist <Partizip II>" in system_prompt
     assert "cefr_level" in system_prompt
     assert "example_de" in system_prompt
+    assert "grammar_note" in system_prompt
+    assert "Dativ (jdm. gratulieren zu + Dat.)" in system_prompt
+    assert "sich + Akk. (sich bewegen)" in system_prompt
+    assert "sich interessieren für + Akk." in system_prompt
+    assert "auf + Akk. (auf jdn./etw. warten)" in system_prompt
+    assert "Dativ (jdm. helfen)" in system_prompt
     assert "**...**" in system_prompt
     for pos in ("verb", "noun", "adjective", "adverb", "phrase", "other"):
         assert pos in system_prompt
     for cefr in ("A1", "A2", "B1", "B2", "C1", "C2"):
         assert cefr in system_prompt
 
+    assert "grammar_note" in user_prompt
     parsed_words = _extract_prompt_words(user_prompt)
     assert parsed_words == [
         {
@@ -443,15 +512,17 @@ def test_build_enrichment_prompts_instructs_ukrainian_perfekt_cefr_and_examples(
             "partizip_ii": None,
             "cefr_level": None,
             "example_de": None,
+            "grammar_note": None,
         },
         {
             "word_id": 11,
-            "word_de": "der Zug",
-            "translation_ua": "потяг",
-            "part_of_speech": "noun",
-            "partizip_ii": None,
+            "word_de": "gratulieren",
+            "translation_ua": "вітати",
+            "part_of_speech": "verb",
+            "partizip_ii": "hat gratuliert",
             "cefr_level": "A2",
             "example_de": None,
+            "grammar_note": "Dativ (jdm. gratulieren zu + Dat.)",
         },
     ]
 
@@ -1519,3 +1590,298 @@ async def test_sync_sheets_auto_enriches_all_four_fields_without_overwriting_4co
             assert by_word["lesen"]["partizip_ii"] == "hat gelesen"
             assert by_word["lesen"]["cefr_level"] == "A1"
             assert by_word["lesen"]["example_de"] == "Ich **lese** eine Zeitung."
+
+
+# ---------------------------------------------------------------------------
+# Issue #35: grammar_note enrichment, non-overwrite, sanitization, idempotency
+# ---------------------------------------------------------------------------
+
+
+async def test_enrich_grammar_note_non_overwrite_sanitization_idempotency_and_user_isolation(
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_and_deck(db_session, USER_A_ID)
+    _, deck_b = await _seed_user_and_deck(db_session, USER_B_ID)
+
+    # 1. Existing non-empty grammar_note (missing example_de) -> MUST NOT overwrite grammar_note
+    w_existing_note = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="helfen",
+        translation_ua="допомагати",
+        part_of_speech="verb",
+        partizip_ii="hat geholfen",
+        cefr_level="A1",
+        example_de=None,
+        grammar_note="Dativ (jdm. helfen)",
+    )
+    # 2. Existing non-empty grammar_note where LLM returns null -> MUST NOT overwrite with None
+    w_existing_note_null_llm = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="warten",
+        translation_ua="чекати",
+        part_of_speech="verb",
+        partizip_ii="hat gewartet",
+        cefr_level="A1",
+        example_de=None,
+        grammar_note="auf + Akk. (auf jdn./etw. warten)",
+    )
+    # 3. Blank/whitespace-only grammar_note -> filled with sanitized value
+    w_blank_note = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="gratulieren",
+        translation_ua="вітати",
+        part_of_speech=None,
+        grammar_note="   \t ",
+    )
+    # 4. Placeholder / overlong grammar_note from LLM -> sanitized to None without DB error
+    w_placeholder_note = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="der Tisch",
+        translation_ua="стіл",
+        part_of_speech=None,
+        grammar_note=None,
+    )
+    w_overlong_note = await _add_word(
+        db_session,
+        deck_id=deck_a.id,
+        word_de="die Straße",
+        translation_ua="вулиця",
+        part_of_speech=None,
+        grammar_note="   ",
+    )
+    # 5. Foreign user's word -> MUST NEVER be touched even if injected by LLM
+    w_user_b = await _add_word(
+        db_session,
+        deck_id=deck_b.id,
+        word_de="sich bewegen",
+        translation_ua="рухатися",
+        part_of_speech=None,
+        grammar_note=None,
+    )
+    await db_session.commit()
+
+    def _handler(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        by_id = {entry["word_id"]: entry for entry in batch}
+        assert set(by_id.keys()) == {
+            w_existing_note.id,
+            w_existing_note_null_llm.id,
+            w_blank_note.id,
+            w_placeholder_note.id,
+            w_overlong_note.id,
+        }
+        assert by_id[w_existing_note.id]["grammar_note"] == "Dativ (jdm. helfen)"
+        assert (
+            by_id[w_existing_note_null_llm.id]["grammar_note"]
+            == "auf + Akk. (auf jdn./etw. warten)"
+        )
+
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=w_existing_note.id,
+                    part_of_speech="verb",
+                    partizip_ii="hat geholfen",
+                    cefr_level="A1",
+                    example_de="Ich **helfe** dir gern.",
+                    grammar_note="Akkusativ (WRONG OVERWRITE)",
+                ),
+                # Duplicate word_id -> MUST be ignored
+                WordEnrichmentLLMItem(
+                    word_id=w_existing_note.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="C2",
+                    example_de="Duplikat.",
+                    grammar_note="Genitiv",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_existing_note_null_llm.id,
+                    part_of_speech="verb",
+                    partizip_ii="hat gewartet",
+                    cefr_level="A1",
+                    example_de="Ich **warte** auf den Bus.",
+                    grammar_note=None,  # MUST NOT clear existing grammar_note
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_blank_note.id,
+                    part_of_speech="verb",
+                    partizip_ii="hat gratuliert",
+                    cefr_level="A2",
+                    example_de="Ich **gratuliere** dir zum Geburtstag.",
+                    grammar_note="  Dativ\n\t(jdm.  gratulieren zu + Dat.)  ",
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_placeholder_note.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de="Der **Tisch** steht im Zimmer.",
+                    grammar_note="N/A",  # placeholder -> sanitized to None
+                ),
+                WordEnrichmentLLMItem(
+                    word_id=w_overlong_note.id,
+                    part_of_speech="noun",
+                    partizip_ii=None,
+                    cefr_level="A1",
+                    example_de="Die **Straße** ist sehr breit.",
+                    grammar_note="Dativ " + ("x" * 210),  # > 200 chars -> sanitized to None
+                ),
+                # Foreign user's word injected by LLM -> MUST be ignored
+                WordEnrichmentLLMItem(
+                    word_id=w_user_b.id,
+                    part_of_speech="verb",
+                    partizip_ii="hat sich bewegt",
+                    cefr_level="A2",
+                    example_de="Er **bewegt** sich schnell.",
+                    grammar_note="sich + Akk. (sich bewegen)",
+                ),
+            ],
+        )
+
+    fake_llm = FakeEnrichmentLLM(handler=_handler)
+    result = await enrich_user_vocabulary(
+        db_session,
+        fake_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    assert result == EnrichmentResult(processed=5, verbs_updated=1, remaining=0)
+    assert len(fake_llm.calls) == 1
+
+    for w in (
+        w_existing_note,
+        w_existing_note_null_llm,
+        w_blank_note,
+        w_placeholder_note,
+        w_overlong_note,
+        w_user_b,
+    ):
+        await db_session.refresh(w)
+
+    assert w_existing_note.grammar_note == "Dativ (jdm. helfen)"
+    assert w_existing_note.example_de == "Ich **helfe** dir gern."
+    assert w_existing_note_null_llm.grammar_note == "auf + Akk. (auf jdn./etw. warten)"
+    assert w_existing_note_null_llm.example_de == "Ich **warte** auf den Bus."
+    assert w_blank_note.grammar_note == "Dativ (jdm. gratulieren zu + Dat.)"
+    assert w_placeholder_note.grammar_note is None
+    assert w_overlong_note.grammar_note is None
+
+    # Foreign user's word untouched
+    assert w_user_b.part_of_speech is None
+    assert w_user_b.grammar_note is None
+
+    # Idempotency check: even though w_placeholder_note & w_overlong_note have grammar_note IS NULL,
+    # repeated calls via service AND endpoint MUST perform ZERO LLM calls and return all zeros!
+    def _forbid(_batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        raise AssertionError("LLM must not be called for already-enriched words with NULL grammar")
+
+    forbid_llm = FakeEnrichmentLLM(handler=_forbid)
+    second_result = await enrich_user_vocabulary(
+        db_session,
+        forbid_llm,  # type: ignore[arg-type]
+        user_id=USER_A_ID,
+    )
+    assert second_result == EnrichmentResult(processed=0, verbs_updated=0, remaining=0)
+    assert forbid_llm.calls == []
+
+    test_app = _build_test_client_app(db_session, llm_override=forbid_llm)
+    async with AsyncClient(
+        transport=ASGITransport(app=test_app),
+        base_url="http://testserver",
+    ) as client:
+        ep_resp = await client.post(
+            "/api/words/enrich-partizip",
+            headers=build_tma_headers(USER_A_ID),
+        )
+    assert ep_resp.status_code == 200
+    assert ep_resp.json() == {"processed": 0, "verbs_updated": 0, "remaining": 0}
+    assert forbid_llm.calls == []
+
+
+async def test_auto_enrichment_on_import_and_sync_sheets_populates_grammar_note(
+    db_session: AsyncSession,
+) -> None:
+    def _classify(batch: list[dict[str, Any]], _idx: int) -> WordEnrichmentBatchResponse:
+        mapping = {
+            "gratulieren": (
+                "verb",
+                "hat gratuliert",
+                "A2",
+                "Ich **gratuliere** dir zum Geburtstag.",
+                "Dativ (jdm. gratulieren zu + Dat.)",
+            ),
+            "sich bewegen": (
+                "verb",
+                "hat sich bewegt",
+                "A2",
+                "Man sollte sich täglich **bewegen**.",
+                "sich + Akk. (sich bewegen)",
+            ),
+            "der Tisch": (
+                "noun",
+                None,
+                "A1",
+                "Der **Tisch** ist neu.",
+                None,
+            ),
+        }
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=item["word_id"],
+                    part_of_speech=mapping[item["word_de"]][0],
+                    partizip_ii=mapping[item["word_de"]][1],
+                    cefr_level=mapping[item["word_de"]][2],
+                    example_de=mapping[item["word_de"]][3],
+                    grammar_note=mapping[item["word_de"]][4],
+                )
+                for item in batch
+            ],
+        )
+
+    fake_llm = FakeEnrichmentLLM(handler=_classify)
+    test_app = _build_test_client_app(
+        db_session,
+        llm_override=fake_llm,
+        llm_api_key="configured-key",
+    )
+
+    sheets_url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/edit"
+    export_url = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv"
+    with respx.mock(assert_all_called=True) as mock_http:
+        mock_http.get(export_url).mock(
+            return_value=httpx.Response(
+                200,
+                text="word_de,translation_ua\nsich bewegen,рухатися\n",
+                headers={"content-type": "text/csv; charset=utf-8"},
+            ),
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            imp_resp = await client.post(
+                "/api/words/import",
+                headers=build_tma_headers(USER_A_ID),
+                json={"text": "gratulieren - вітати\nder Tisch - стіл\n"},
+            )
+            assert imp_resp.status_code == 200
+            assert imp_resp.json() == {"imported": 2, "duplicates": 0, "skipped": 0}
+
+            sync_resp = await client.post(
+                "/api/words/sync-sheets",
+                headers=build_tma_headers(USER_A_ID),
+                json={"sheets_url": sheets_url},
+            )
+            assert sync_resp.status_code == 200
+            assert sync_resp.json() == {"imported": 1, "duplicates": 0, "skipped": 0}
+
+            list_resp = await client.get("/api/words", headers=build_tma_headers(USER_A_ID))
+            assert list_resp.status_code == 200
+            by_word = {item["word_de"]: item for item in list_resp.json()["items"]}
+            assert by_word["gratulieren"]["grammar_note"] == "Dativ (jdm. gratulieren zu + Dat.)"
+            assert by_word["sich bewegen"]["grammar_note"] == "sich + Akk. (sich bewegen)"
+            assert by_word["der Tisch"]["grammar_note"] is None
