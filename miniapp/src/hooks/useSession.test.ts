@@ -437,4 +437,136 @@ describe("useSession", () => {
     });
     expect(result.current.error).toMatch(/Не вдалося розпочати/i);
   });
+
+  it("clears isHintLoading and ignores stale hint when submitAnswer supersedes an in-flight requestHint, allowing hints on the next exercise", async () => {
+    let resolveStaleHint!: (value: SessionHintResponse) => void;
+    const startSession = vi.fn().mockResolvedValue(makeStartResponse());
+    const requestSessionHint = vi
+      .fn<(sessionId: number) => Promise<SessionHintResponse>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<SessionHintResponse>((resolve) => {
+            resolveStaleHint = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        hint_ua: "Для дієслова руху fahren вживайте sein.",
+        used_hint: true,
+      });
+    const submitSessionAnswer = vi.fn().mockResolvedValue({
+      session_id: 55,
+      attempt_id: 501,
+      status: "active",
+      completed_exercises: 1,
+      total_exercises: 2,
+      used_hint: false,
+      evaluation: EVALUATION_OK,
+      next_attempt_id: 502,
+      next_exercise: EXERCISE_2,
+      summary: null,
+    } satisfies SessionAnswerResponse);
+
+    const { result } = renderHook(() =>
+      useSession({
+        startSession,
+        requestSessionHint,
+        submitSessionAnswer,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.startSession();
+    });
+
+    // Trigger in-flight hint request on exercise 1
+    let staleHintPromise!: Promise<SessionHintResponse | null>;
+    act(() => {
+      staleHintPromise = result.current.requestHint();
+    });
+    expect(result.current.isHintLoading).toBe(true);
+    expect(requestSessionHint).toHaveBeenCalledTimes(1);
+
+    // Submit answer before hint resolves -> supersedes hint and clears isHintLoading
+    await act(async () => {
+      await result.current.submitAnswer("Ich habe eine Fahrkarte gekauft.");
+    });
+    expect(result.current.isHintLoading).toBe(false);
+    expect(result.current.isSubmitting).toBe(false);
+    expect(result.current.currentExercise).toEqual(EXERCISE_2);
+    expect(result.current.attemptId).toBe(502);
+    expect(result.current.usedHint).toBe(false);
+    expect(result.current.hintUa).toBeNull();
+
+    // Now the stale hint resolves -> must be ignored and keep isHintLoading === false
+    await act(async () => {
+      resolveStaleHint({
+        hint_ua: "Застаріла підказка з першої вправи.",
+        used_hint: true,
+      });
+      expect(await staleHintPromise).toBeNull();
+    });
+    expect(result.current.isHintLoading).toBe(false);
+    expect(result.current.usedHint).toBe(false);
+    expect(result.current.hintUa).toBeNull();
+
+    // Calling requestHint on the next exercise must work cleanly
+    await act(async () => {
+      const nextHint = await result.current.requestHint();
+      expect(nextHint).toEqual({
+        hint_ua: "Для дієслова руху fahren вживайте sein.",
+        used_hint: true,
+      });
+    });
+    expect(requestSessionHint).toHaveBeenCalledTimes(2);
+    expect(result.current.isHintLoading).toBe(false);
+    expect(result.current.usedHint).toBe(true);
+    expect(result.current.hintUa).toBe(
+      "Для дієслова руху fahren вживайте sein.",
+    );
+  });
+
+  it("synchronously transitions statusRef to loading on startSession/restoreActiveSession so same-tick actions are blocked", async () => {
+    let resolveRestart!: (value: SessionStartResponse) => void;
+    const startSession = vi
+      .fn<() => Promise<SessionStartResponse>>()
+      .mockResolvedValueOnce(makeStartResponse())
+      .mockImplementationOnce(
+        () =>
+          new Promise<SessionStartResponse>((resolve) => {
+            resolveRestart = resolve;
+          }),
+      );
+    const requestSessionHint = vi.fn();
+    const submitSessionAnswer = vi.fn();
+
+    const { result } = renderHook(() =>
+      useSession({
+        startSession,
+        requestSessionHint,
+        submitSessionAnswer,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.startSession();
+    });
+    expect(result.current.status).toBe("active");
+
+    // Start a new session and immediately attempt hint/answer in the same tick
+    act(() => {
+      void result.current.startSession();
+      void result.current.requestHint();
+      void result.current.submitAnswer("Hallo");
+    });
+    expect(requestSessionHint).not.toHaveBeenCalled();
+    expect(submitSessionAnswer).not.toHaveBeenCalled();
+    expect(result.current.status).toBe("loading");
+
+    await act(async () => {
+      resolveRestart(makeStartResponse({ session_id: 56 }));
+      await Promise.resolve();
+    });
+    expect(result.current.status).toBe("active");
+    expect(result.current.sessionId).toBe(56);
+  });
 });

@@ -137,6 +137,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
   const restoreActiveSession =
     useCallback(async (): Promise<ActiveSessionResponse | null> => {
       const currentRequestId = ++requestIdRef.current;
+      statusRef.current = "loading";
       isHintLoadingRef.current = false;
       isSubmittingRef.current = false;
       isAbandoningRef.current = false;
@@ -216,6 +217,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
       payload?: SessionStartRequest,
     ): Promise<SessionStartResponse | null> => {
       const currentRequestId = ++requestIdRef.current;
+      statusRef.current = "loading";
       isHintLoadingRef.current = false;
       isSubmittingRef.current = false;
       isAbandoningRef.current = false;
@@ -361,9 +363,11 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
       }
 
       const currentRequestId = ++requestIdRef.current;
+      isHintLoadingRef.current = false;
       isSubmittingRef.current = true;
       commitState((prev) => ({
         ...prev,
+        isHintLoading: false,
         isSubmitting: true,
         error: null,
       }));
@@ -397,6 +401,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
           hintUa: null,
           lastEvaluation: data.evaluation,
           summary: data.summary,
+          isHintLoading: false,
           isSubmitting: false,
           error: null,
         }));
@@ -412,6 +417,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
         );
         commitState((prev) => ({
           ...prev,
+          isHintLoading: false,
           isSubmitting: false,
           error: message,
         }));
@@ -439,6 +445,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
 
       commitState((prev) => ({
         ...prev,
+        isLoading: false,
         isAbandoning: true,
         isHintLoading: false,
         isSubmitting: false,
