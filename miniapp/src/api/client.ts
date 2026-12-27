@@ -1,5 +1,6 @@
 import { getTelegramInitData } from "../telegram";
 import type {
+  ActiveSessionResponse,
   CardCategoriesResponse,
   CardRating,
   CardReviewRequest,
@@ -9,6 +10,12 @@ import type {
   GetWordsParams,
   NextCardResponse,
   RadarStatsResponse,
+  SessionAbandonResponse,
+  SessionAnswerRequest,
+  SessionAnswerResponse,
+  SessionHintResponse,
+  SessionStartRequest,
+  SessionStartResponse,
   SheetsSyncRequest,
   UserProfile,
   UserSettingsUpdate,
@@ -19,6 +26,8 @@ import type {
 export type ApiErrorCode =
   | "unauthorized"
   | "validation"
+  | "not_found"
+  | "conflict"
   | "rate_limit"
   | "server"
   | "network"
@@ -62,6 +71,16 @@ export interface ApiClient {
     wordId: number,
     rating: CardRating,
   ) => Promise<CardReviewResponse>;
+  startSession: (
+    payload?: SessionStartRequest,
+  ) => Promise<SessionStartResponse>;
+  getActiveSession: () => Promise<ActiveSessionResponse>;
+  requestSessionHint: (sessionId: number) => Promise<SessionHintResponse>;
+  submitSessionAnswer: (
+    sessionId: number,
+    userAnswer: string,
+  ) => Promise<SessionAnswerResponse>;
+  abandonSession: (sessionId: number) => Promise<SessionAbandonResponse>;
 }
 
 function normalizeInitData(raw: string | null | undefined): string | null {
@@ -95,10 +114,29 @@ async function extractErrorDetail(response: Response): Promise<string | undefine
 }
 
 function mapHttpError(status: number, detail?: string): ApiError {
+  if (status === 400) {
+    return new ApiError(
+      detail ?? "Некоректний запит. Перевірте введені дані.",
+      { status, code: "http", detail },
+    );
+  }
   if (status === 401) {
     return new ApiError(
       "Помилка авторизації Telegram. Відкрийте застосунок повторно з бота.",
       { status, code: "unauthorized", detail },
+    );
+  }
+  if (status === 404) {
+    return new ApiError(detail ?? "Запитуваний ресурс не знайдено.", {
+      status,
+      code: "not_found",
+      detail,
+    });
+  }
+  if (status === 409) {
+    return new ApiError(
+      detail ?? "Конфлікт стану. Оновіть дані та спробуйте ще раз.",
+      { status, code: "conflict", detail },
     );
   }
   if (status === 422) {
@@ -272,6 +310,41 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         },
       );
     },
+
+    startSession: (payload?: SessionStartRequest) =>
+      request<SessionStartResponse>("/sessions/start", {
+        method: "POST",
+        ...(payload !== undefined ? { body: payload } : {}),
+      }),
+
+    getActiveSession: () => request<ActiveSessionResponse>("/sessions/active"),
+
+    requestSessionHint: (sessionId: number) =>
+      request<SessionHintResponse>(
+        `/sessions/${encodeURIComponent(String(sessionId))}/hint`,
+        {
+          method: "POST",
+        },
+      ),
+
+    submitSessionAnswer: (sessionId: number, userAnswer: string) => {
+      const body: SessionAnswerRequest = { user_answer: userAnswer };
+      return request<SessionAnswerResponse>(
+        `/sessions/${encodeURIComponent(String(sessionId))}/answer`,
+        {
+          method: "POST",
+          body,
+        },
+      );
+    },
+
+    abandonSession: (sessionId: number) =>
+      request<SessionAbandonResponse>(
+        `/sessions/${encodeURIComponent(String(sessionId))}/abandon`,
+        {
+          method: "POST",
+        },
+      ),
   };
 }
 
@@ -291,3 +364,12 @@ export const getNextCard = (params?: GetNextCardParams) =>
   apiClient.getNextCard(params);
 export const reviewCard = (wordId: number, rating: CardRating) =>
   apiClient.reviewCard(wordId, rating);
+export const startSession = (payload?: SessionStartRequest) =>
+  apiClient.startSession(payload);
+export const getActiveSession = () => apiClient.getActiveSession();
+export const requestSessionHint = (sessionId: number) =>
+  apiClient.requestSessionHint(sessionId);
+export const submitSessionAnswer = (sessionId: number, userAnswer: string) =>
+  apiClient.submitSessionAnswer(sessionId, userAnswer);
+export const abandonSession = (sessionId: number) =>
+  apiClient.abandonSession(sessionId);

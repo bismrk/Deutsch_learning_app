@@ -1,7 +1,24 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, createApiClient, getCardCategories } from "./client";
-import type { NextCardResponse, WordListResponse } from "./types";
+import {
+  abandonSession,
+  ApiError,
+  createApiClient,
+  getActiveSession,
+  getCardCategories,
+  requestSessionHint,
+  startSession,
+  submitSessionAnswer,
+} from "./client";
+import type {
+  ActiveSessionResponse,
+  NextCardResponse,
+  SessionAbandonResponse,
+  SessionAnswerResponse,
+  SessionHintResponse,
+  SessionStartResponse,
+  WordListResponse,
+} from "./types";
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -757,5 +774,390 @@ describe("api/client", () => {
     const words = await client.getWords();
     expect(words.items[0]?.translation_en).toBe("Late shift");
     expect(words.items[1]?.translation_en).toBeNull();
+  });
+
+  it("calls all 5 session endpoints with proper paths, payloads, Authorization, and Content-Type handling", async () => {
+    const sampleExercise = {
+      exercise_type: "translation" as const,
+      level: "A2" as const,
+      grammar_topic: "Perfekt",
+      target_word_ids: [10],
+      instruction_ua: "Перекладіть речення німецькою.",
+      task_text: "Я поїхав потягом.",
+    };
+    const startResponse: SessionStartResponse = {
+      session_id: 42,
+      mode: "topic",
+      target_topic: "Perfekt",
+      total_exercises: 5,
+      completed_exercises: 0,
+      current_exercise_number: 1,
+      status: "active",
+      created_at: "2026-12-01T10:00:00Z",
+      attempt_id: 100,
+      used_hint: false,
+      exercise: sampleExercise,
+    };
+    const activeResponse: ActiveSessionResponse = {
+      ...startResponse,
+      used_hint: true,
+      hint_ua: "Використайте допоміжне дієслово sein.",
+    };
+    const hintResponse: SessionHintResponse = {
+      hint_ua: "Використайте допоміжне дієслово sein.",
+      used_hint: true,
+    };
+    const answerResponse: SessionAnswerResponse = {
+      session_id: 42,
+      attempt_id: 100,
+      status: "active",
+      completed_exercises: 1,
+      total_exercises: 5,
+      used_hint: true,
+      evaluation: {
+        is_correct: true,
+        grammar_score: 95,
+        corrected_answer: "Ich bin mit dem Zug gefahren.",
+        word_ratings: [
+          {
+            word_id: 10,
+            word_de: "der Zug",
+            fsrs_rating: 2,
+            note_ua: "Використано підказку.",
+          },
+        ],
+        errors: [],
+        youtube_topic: "Perfekt mit sein und haben",
+        summary_ua: "Чудова робота!",
+      },
+      next_attempt_id: 101,
+      next_exercise: {
+        ...sampleExercise,
+        exercise_type: "fill_blank",
+        task_text: "Ich ___ nach Berlin gefahren.",
+      },
+      summary: null,
+    };
+    const abandonResponse: SessionAbandonResponse = {
+      session_id: 42,
+      status: "abandoned",
+      completed_exercises: 1,
+      total_exercises: 5,
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeJsonResponse(startResponse, 201))
+      .mockResolvedValueOnce(makeJsonResponse(startResponse, 201))
+      .mockResolvedValueOnce(makeJsonResponse(activeResponse))
+      .mockResolvedValueOnce(makeJsonResponse(hintResponse))
+      .mockResolvedValueOnce(makeJsonResponse(answerResponse))
+      .mockResolvedValueOnce(makeJsonResponse(abandonResponse));
+
+    const client = createApiClient({
+      getInitData: () => "session_init_data",
+      fetchImpl: fetchMock,
+    });
+
+    await client.startSession();
+    await client.startSession({
+      mode: "topic",
+      target_topic: "Perfekt",
+      total_exercises: 5,
+    });
+    const active = await client.getActiveSession();
+    const hint = await client.requestSessionHint(42);
+    const answer = await client.submitSessionAnswer(
+      42,
+      "Ich bin mit dem Zug gefahren.",
+    );
+    const abandoned = await client.abandonSession(42);
+
+    expect(active.hint_ua).toBe("Використайте допоміжне дієслово sein.");
+    expect(hint.used_hint).toBe(true);
+    expect(answer.evaluation.grammar_score).toBe(95);
+    expect(abandoned.status).toBe("abandoned");
+
+    // 1. startSession() without payload -> no Content-Type, no body
+    const [startEmptyUrl, startEmptyInit] = fetchMock.mock.calls[0]!;
+    expect(startEmptyUrl).toBe("/api/sessions/start");
+    expect(startEmptyInit?.method).toBe("POST");
+    expect(startEmptyInit?.body).toBeUndefined();
+    const startEmptyHeaders = new Headers(startEmptyInit?.headers);
+    expect(startEmptyHeaders.get("Authorization")).toBe("tma session_init_data");
+    expect(startEmptyHeaders.has("Content-Type")).toBe(false);
+
+    // 2. startSession(payload) -> JSON body + Content-Type
+    const [startUrl, startInit] = fetchMock.mock.calls[1]!;
+    expect(startUrl).toBe("/api/sessions/start");
+    expect(startInit?.method).toBe("POST");
+    expect(startInit?.body).toBe(
+      JSON.stringify({
+        mode: "topic",
+        target_topic: "Perfekt",
+        total_exercises: 5,
+      }),
+    );
+    expect(new Headers(startInit?.headers).get("Content-Type")).toBe(
+      "application/json",
+    );
+
+    // 3. getActiveSession() -> GET, no Content-Type
+    const [activeUrl, activeInit] = fetchMock.mock.calls[2]!;
+    expect(activeUrl).toBe("/api/sessions/active");
+    expect(activeInit?.method).toBe("GET");
+    expect(new Headers(activeInit?.headers).has("Content-Type")).toBe(false);
+    expect(new Headers(activeInit?.headers).get("Authorization")).toBe(
+      "tma session_init_data",
+    );
+
+    // 4. requestSessionHint(42) -> POST /sessions/42/hint, no body/Content-Type
+    const [hintUrl, hintInit] = fetchMock.mock.calls[3]!;
+    expect(hintUrl).toBe("/api/sessions/42/hint");
+    expect(hintInit?.method).toBe("POST");
+    expect(hintInit?.body).toBeUndefined();
+    expect(new Headers(hintInit?.headers).has("Content-Type")).toBe(false);
+
+    // 5. submitSessionAnswer(42, text) -> POST /sessions/42/answer with { user_answer }
+    const [answerUrl, answerInit] = fetchMock.mock.calls[4]!;
+    expect(answerUrl).toBe("/api/sessions/42/answer");
+    expect(answerInit?.method).toBe("POST");
+    expect(answerInit?.body).toBe(
+      JSON.stringify({ user_answer: "Ich bin mit dem Zug gefahren." }),
+    );
+    expect(new Headers(answerInit?.headers).get("Content-Type")).toBe(
+      "application/json",
+    );
+
+    // 6. abandonSession(42) -> POST /sessions/42/abandon, no body/Content-Type
+    const [abandonUrl, abandonInit] = fetchMock.mock.calls[5]!;
+    expect(abandonUrl).toBe("/api/sessions/42/abandon");
+    expect(abandonInit?.method).toBe("POST");
+    expect(abandonInit?.body).toBeUndefined();
+    expect(new Headers(abandonInit?.headers).has("Content-Type")).toBe(false);
+  });
+
+  it("omits Authorization header for session methods when initData is empty and exposes working named exports", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          session_id: 7,
+          mode: "mix",
+          target_topic: null,
+          total_exercises: 3,
+          completed_exercises: 0,
+          current_exercise_number: 1,
+          status: "active",
+          created_at: "2026-12-01T10:00:00Z",
+          attempt_id: 1,
+          used_hint: false,
+          exercise: {
+            exercise_type: "translation",
+            level: "A1",
+            grammar_topic: "Präsens",
+            target_word_ids: [1],
+            instruction_ua: "Перекладіть.",
+            task_text: "Привіт.",
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          session_id: 7,
+          mode: "mix",
+          target_topic: null,
+          total_exercises: 3,
+          completed_exercises: 0,
+          current_exercise_number: 1,
+          status: "active",
+          created_at: "2026-12-01T10:00:00Z",
+          attempt_id: 1,
+          used_hint: false,
+          exercise: {
+            exercise_type: "translation",
+            level: "A1",
+            grammar_topic: "Präsens",
+            target_word_ids: [1],
+            instruction_ua: "Перекладіть.",
+            task_text: "Привіт.",
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({ hint_ua: "Підказка", used_hint: true }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          session_id: 7,
+          attempt_id: 1,
+          status: "completed",
+          completed_exercises: 1,
+          total_exercises: 1,
+          used_hint: true,
+          evaluation: {
+            is_correct: true,
+            grammar_score: 100,
+            corrected_answer: "Hallo.",
+            word_ratings: [],
+            errors: [],
+            youtube_topic: "",
+            summary_ua: "Супер!",
+          },
+          next_attempt_id: null,
+          next_exercise: null,
+          summary: {
+            total_exercises: 1,
+            correct_count: 1,
+            avg_grammar_score: 100,
+            weak_topics: [],
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeJsonResponse({
+          session_id: 7,
+          status: "abandoned",
+          completed_exercises: 0,
+          total_exercises: 3,
+        }),
+      );
+
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      await startSession({ mode: "mix" });
+      await getActiveSession();
+      await requestSessionHint(7);
+      await submitSessionAnswer(7, "Hallo.");
+      await abandonSession(7);
+
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+      for (const [, init] of fetchMock.mock.calls) {
+        expect(new Headers(init?.headers).has("Authorization")).toBe(false);
+      }
+      expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/sessions/start");
+      expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/sessions/active");
+      expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/sessions/7/hint");
+      expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/sessions/7/answer");
+      expect(fetchMock.mock.calls[4]?.[0]).toBe("/api/sessions/7/abandon");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("maps 400, 401, 404, 409, 422, 429, 5xx, and network errors on session endpoints to typed ApiError with Ukrainian messages", async () => {
+    const cases: Array<{
+      status: number;
+      body?: unknown;
+      expectedCode: ApiError["code"];
+      messagePattern: RegExp;
+    }> = [
+      {
+        status: 400,
+        body: { detail: "Ваш словник порожній." },
+        expectedCode: "http",
+        messagePattern: /словник порожній/i,
+      },
+      {
+        status: 400,
+        body: {},
+        expectedCode: "http",
+        messagePattern: /Некоректний запит/i,
+      },
+      {
+        status: 401,
+        body: { detail: "Invalid initData" },
+        expectedCode: "unauthorized",
+        messagePattern: /авторизації/i,
+      },
+      {
+        status: 404,
+        body: { detail: "Активну тренувальну сесію не знайдено." },
+        expectedCode: "not_found",
+        messagePattern: /не знайдено/i,
+      },
+      {
+        status: 404,
+        body: {},
+        expectedCode: "not_found",
+        messagePattern: /не знайдено/i,
+      },
+      {
+        status: 409,
+        body: { detail: "У вас уже є активна тренувальна сесія." },
+        expectedCode: "conflict",
+        messagePattern: /активна тренувальна сесія/i,
+      },
+      {
+        status: 409,
+        body: {},
+        expectedCode: "conflict",
+        messagePattern: /Конфлікт стану/i,
+      },
+      {
+        status: 422,
+        body: { detail: "target_topic is required" },
+        expectedCode: "validation",
+        messagePattern: /target_topic/i,
+      },
+      {
+        status: 429,
+        body: { detail: "Daily limit exceeded" },
+        expectedCode: "rate_limit",
+        messagePattern: /ліміт/i,
+      },
+      {
+        status: 502,
+        body: { detail: "Bad gateway" },
+        expectedCode: "server",
+        messagePattern: /Помилка сервера/i,
+      },
+      {
+        status: 503,
+        body: { detail: "Unavailable" },
+        expectedCode: "server",
+        messagePattern: /Помилка сервера/i,
+      },
+    ];
+
+    for (const testCase of cases) {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(makeJsonResponse(testCase.body, testCase.status));
+      const client = createApiClient({
+        getInitData: () => "tok",
+        fetchImpl: fetchMock,
+      });
+
+      await expect(client.startSession()).rejects.toSatisfy(
+        (error: unknown) => {
+          expect(error).toBeInstanceOf(ApiError);
+          const apiError = error as ApiError;
+          expect(apiError.status).toBe(testCase.status);
+          expect(apiError.code).toBe(testCase.expectedCode);
+          expect(apiError.message).toMatch(testCase.messagePattern);
+          return true;
+        },
+      );
+    }
+
+    const networkFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new TypeError("Offline"));
+    const networkClient = createApiClient({
+      getInitData: () => "tok",
+      fetchImpl: networkFetch,
+    });
+
+    await expect(networkClient.submitSessionAnswer(1, "Hallo")).rejects.toSatisfy(
+      (error: unknown) => {
+        expect(error).toBeInstanceOf(ApiError);
+        const apiError = error as ApiError;
+        expect(apiError.status).toBe(0);
+        expect(apiError.code).toBe("network");
+        expect(apiError.message).toMatch(/з'єднання/i);
+        return true;
+      },
+    );
   });
 });

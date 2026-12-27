@@ -173,3 +173,116 @@ export interface CardReviewResponse {
   last_review: string;
   next_interval_label_ua: string;
 }
+
+export type ExerciseType =
+  | "translation"
+  | "fill_blank"
+  | "find_error"
+  | "combine_sentences";
+
+export interface ExercisePublic {
+  exercise_type: ExerciseType;
+  level: UserLevel;
+  grammar_topic: string;
+  target_word_ids: number[];
+  instruction_ua: string;
+  task_text: string;
+}
+
+export interface WordRating {
+  word_id: number;
+  word_de: string;
+  fsrs_rating: CardRating;
+  note_ua: string;
+}
+
+export interface ExerciseError {
+  wrong_part: string;
+  correct_part: string;
+  explanation_ua: string;
+}
+
+export interface ExerciseEvaluation {
+  is_correct: boolean;
+  grammar_score: number;
+  corrected_answer: string;
+  word_ratings: WordRating[];
+  errors: ExerciseError[];
+  youtube_topic: string;
+  summary_ua: string;
+}
+
+export type SessionMode = "mix" | "topic";
+
+export type SessionStatus = "active" | "completed" | "abandoned";
+
+export interface SessionStartRequest {
+  mode?: SessionMode;
+  target_topic?: string | null;
+  total_exercises?: number | null;
+}
+
+export interface SessionStartResponse {
+  session_id: number;
+  mode: SessionMode;
+  target_topic: string | null;
+  total_exercises: number;
+  completed_exercises: number;
+  current_exercise_number: number;
+  status: SessionStatus;
+  created_at: string;
+  attempt_id: number;
+  used_hint: boolean;
+  exercise: ExercisePublic;
+}
+
+export interface ActiveSessionResponse {
+  session_id: number;
+  mode: SessionMode;
+  target_topic: string | null;
+  total_exercises: number;
+  completed_exercises: number;
+  current_exercise_number: number;
+  status: SessionStatus;
+  created_at: string;
+  attempt_id: number;
+  used_hint: boolean;
+  exercise: ExercisePublic;
+  hint_ua?: string | null;
+}
+
+export interface SessionHintResponse {
+  hint_ua: string;
+  used_hint: true;
+}
+
+export interface SessionAnswerRequest {
+  user_answer: string;
+}
+
+export interface SessionSummary {
+  total_exercises: number;
+  correct_count: number;
+  avg_grammar_score: number;
+  weak_topics: string[];
+}
+
+export interface SessionAnswerResponse {
+  session_id: number;
+  attempt_id: number;
+  status: SessionStatus;
+  completed_exercises: number;
+  total_exercises: number;
+  used_hint: boolean;
+  evaluation: ExerciseEvaluation;
+  next_attempt_id: number | null;
+  next_exercise: ExercisePublic | null;
+  summary: SessionSummary | null;
+}
+
+export interface SessionAbandonResponse {
+  session_id: number;
+  status: "abandoned";
+  completed_exercises: number;
+  total_exercises: number;
+}
