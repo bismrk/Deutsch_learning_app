@@ -269,7 +269,12 @@ describe("App", () => {
     await waitFor(() => {
       expect(screen.getByText("Оберіть частину мови")).toBeTruthy();
     });
-    expect(screen.queryByTestId("radar-canvas")).toBeNull();
+    expect(
+      screen.getByTestId("radar-canvas").closest(".tab-panel")?.hasAttribute("hidden"),
+    ).toBe(true);
+    expect(
+      screen.getByText("Оберіть частину мови").closest(".tab-panel")?.hasAttribute("hidden"),
+    ).toBe(false);
 
     // Select a category and load the card
     fireEvent.click(screen.getByRole("button", { name: /Іменники/ }));
@@ -307,7 +312,9 @@ describe("App", () => {
         screen.getByRole("heading", { name: "Параметри навчання та нагадувань" }),
       ).toBeTruthy();
     });
-    expect(screen.queryByText("der Bahnhof")).toBeNull();
+    expect(
+      screen.getByText("der Bahnhof").closest(".tab-panel")?.hasAttribute("hidden"),
+    ).toBe(true);
 
     // Switch back to Статистика
     fireEvent.click(statsTab);
@@ -317,8 +324,122 @@ describe("App", () => {
     ).toBeTruthy();
 
     await waitFor(() => {
+      expect(
+        screen.getByTestId("radar-canvas").closest(".tab-panel")?.hasAttribute("hidden"),
+      ).toBe(false);
+    });
+  });
+
+  it("lazy-mounts only 'stats' initially and does not fetch unvisited tabs on startup", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === "/api/stats/radar") {
+        return makeJsonResponse(SAMPLE_RADAR_STATS);
+      }
+      throw new Error(`Unexpected eager fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = render(<App />);
+
+    await waitFor(() => {
       expect(screen.getByTestId("radar-canvas")).toBeTruthy();
     });
+
+    const panels = container.querySelectorAll(".tab-panel");
+    expect(panels).toHaveLength(1);
+    expect(panels[0]?.getAttribute("data-tab")).toBe("stats");
+    expect(panels[0]?.hasAttribute("hidden")).toBe(false);
+
+    const fetchedUrls = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(fetchedUrls).toEqual(["/api/stats/radar"]);
+  });
+
+  it("preserves CardsPage state (selected category, draft answer, and open card back) across cards -> stats -> cards without refetching", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === "/api/stats/radar") {
+        return makeJsonResponse(SAMPLE_RADAR_STATS);
+      }
+      if (url === "/api/cards/categories") {
+        return makeJsonResponse(SAMPLE_CARD_CATEGORIES);
+      }
+      if (url === "/api/cards/next?category=noun") {
+        return makeJsonResponse(SAMPLE_NEXT_CARD);
+      }
+      if (url === "/api/words") {
+        return makeJsonResponse(SAMPLE_WORDS_LIST);
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("radar-canvas")).toBeTruthy();
+    });
+
+    const nav = screen.getByRole("navigation", { name: "Основна навігація" });
+    const statsTab = within(nav).getByRole("button", { name: "Статистика" });
+    const cardsTab = within(nav).getByRole("button", { name: "Картки" });
+    const dictionaryTab = within(nav).getByRole("button", { name: "Словник" });
+
+    // Open Cards, pick Noun category, type a draft answer
+    fireEvent.click(cardsTab);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Іменники/ })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Іменники/ }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Введіть слово німецькою")).toBeTruthy();
+    });
+    const input = screen.getByLabelText(
+      "Введіть слово німецькою",
+    ) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "der Bahn" } });
+    expect(input.value).toBe("der Bahn");
+
+    // Switch away to Stats and Dictionary, then return to Cards
+    fireEvent.click(statsTab);
+    expect(input.closest(".tab-panel")?.hasAttribute("hidden")).toBe(true);
+
+    fireEvent.click(dictionaryTab);
+    await waitFor(() => {
+      expect(screen.getByText("der Bahnhof")).toBeTruthy();
+    });
+
+    fireEvent.click(cardsTab);
+    expect(input.closest(".tab-panel")?.hasAttribute("hidden")).toBe(false);
+    expect(
+      (screen.getByLabelText("Введіть слово німецькою") as HTMLInputElement)
+        .value,
+    ).toBe("der Bahn");
+
+    // Reveal the card back, switch to Stats and back to Cards -> back remains open
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+    expect(screen.getByTestId("flashcard-back")).toBeTruthy();
+
+    fireEvent.click(statsTab);
+    expect(
+      screen.getByTestId("flashcard-back").closest(".tab-panel")?.hasAttribute("hidden"),
+    ).toBe(true);
+
+    fireEvent.click(cardsTab);
+    expect(
+      screen.getByTestId("flashcard-back").closest(".tab-panel")?.hasAttribute("hidden"),
+    ).toBe(false);
+
+    // Categories and next card were each fetched only once (no remount)
+    const categoryCalls = fetchMock.mock.calls.filter(
+      ([url]) => String(url) === "/api/cards/categories",
+    );
+    const nextCardCalls = fetchMock.mock.calls.filter(
+      ([url]) => String(url) === "/api/cards/next?category=noun",
+    );
+    expect(categoryCalls).toHaveLength(1);
+    expect(nextCardCalls).toHaveLength(1);
   });
 
   it("navigates from empty Cards state directly to Dictionary tab", async () => {

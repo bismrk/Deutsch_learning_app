@@ -26,6 +26,9 @@ const TAB_SUBTITLES: Record<AppTab, string> = {
 function AppShell() {
   const { setThemeMode } = useTheme();
   const [activeTab, setActiveTab] = useState<AppTab>("stats");
+  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<AppTab>>(
+    () => new Set<AppTab>(["stats"]),
+  );
   const userChangedThemeRef = useRef(false);
   const hasTelegramAuth = getTelegramInitData() !== null;
 
@@ -55,6 +58,18 @@ function AppShell() {
     userChangedThemeRef.current = true;
   }, []);
 
+  const handleSelectTab = useCallback((tab: AppTab) => {
+    setActiveTab(tab);
+    setVisitedTabs((prev) => {
+      if (prev.has(tab)) {
+        return prev;
+      }
+      const next = new Set(prev);
+      next.add(tab);
+      return next;
+    });
+  }, []);
+
   return (
     <div className="app-layout">
       <main className="app-shell">
@@ -63,19 +78,47 @@ function AppShell() {
           <p className="app-subtitle">{TAB_SUBTITLES[activeTab]}</p>
         </header>
 
-        {activeTab === "stats" ? <StatsPage /> : null}
-        {activeTab === "cards" ? (
-          <CardsPage
-            onNavigateToDictionary={() => setActiveTab("dictionary")}
-          />
+        {visitedTabs.has("stats") ? (
+          <div
+            className="tab-panel"
+            data-tab="stats"
+            hidden={activeTab !== "stats"}
+          >
+            <StatsPage />
+          </div>
         ) : null}
-        {activeTab === "dictionary" ? <DictionaryPage /> : null}
-        {activeTab === "settings" ? (
-          <SettingsPage onUserThemeChange={handleUserThemeChange} />
+        {visitedTabs.has("cards") ? (
+          <div
+            className="tab-panel"
+            data-tab="cards"
+            hidden={activeTab !== "cards"}
+          >
+            <CardsPage
+              onNavigateToDictionary={() => handleSelectTab("dictionary")}
+            />
+          </div>
+        ) : null}
+        {visitedTabs.has("dictionary") ? (
+          <div
+            className="tab-panel"
+            data-tab="dictionary"
+            hidden={activeTab !== "dictionary"}
+          >
+            <DictionaryPage />
+          </div>
+        ) : null}
+        {visitedTabs.has("settings") ? (
+          <div
+            className="tab-panel"
+            data-tab="settings"
+            hidden={activeTab !== "settings"}
+          >
+            <SettingsPage onUserThemeChange={handleUserThemeChange} />
+          </div>
         ) : null}
       </main>
 
-      <BottomNav activeTab={activeTab} onSelectTab={setActiveTab} />
+      <BottomNav activeTab={activeTab} onSelectTab={handleSelectTab} />
     </div>
   );
 }
