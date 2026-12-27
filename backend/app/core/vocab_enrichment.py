@@ -19,7 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
 from app.core.llm_service import LLMError, LLMService
-from app.core.rate_limit import DailyLLMLimitExceededError, check_and_increment_llm_quota
+from app.core.rate_limit import (
+    DailyLLMLimitExceededError,
+    check_and_increment_llm_quota,
+    ensure_llm_quota_available,
+)
 from app.core.sheets_sync import normalize_word_key
 from app.db.base import dispose_engine, get_session_factory
 from app.db.models import Deck, Word
@@ -391,6 +395,7 @@ async def _load_user_words_by_ids(
     *,
     user_id: int,
     word_ids: Sequence[int],
+    populate_existing: bool = False,
 ) -> list[Word]:
     if not word_ids:
         return []
@@ -403,6 +408,8 @@ async def _load_user_words_by_ids(
         )
         .order_by(Word.id.asc())
     )
+    if populate_existing:
+        stmt = stmt.execution_options(populate_existing=True)
     return list((await db.execute(stmt)).scalars().all())
 
 
@@ -590,14 +597,42 @@ async def enrich_user_vocabulary(
 
     for start in range(0, len(candidate_ids), batch_size):
         chunk_ids = candidate_ids[start : start + batch_size]
+
+        # Phase 1: short read-only batch load + prompt prep + read-only quota pre-check.
         batch_words = await _load_user_words_by_ids(
             db,
             user_id=user_id,
             word_ids=chunk_ids,
+            populate_existing=True,
         )
         if not batch_words:
             continue
 
+        system_prompt, user_prompt = build_enrichment_prompts(batch_words)
+        if enforce_quota:
+            try:
+                await ensure_llm_quota_available(
+                    db,
+                    user_id,
+                    required_calls=1,
+                    settings=settings,
+                    today=now,
+                )
+            except DailyLLMLimitExceededError:
+                await db.rollback()
+                raise
+
+        await db.commit()
+
+        # Phase 2: external LLM call strictly outside any open DB transaction.
+        batch_response = await llm_service.generate_structured(
+            response_model=WordEnrichmentBatchResponse,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=0.0,
+        )
+
+        # Phase 3: short write transaction with atomic quota deduction and fresh reload.
         try:
             if enforce_quota:
                 await check_and_increment_llm_quota(
@@ -607,25 +642,29 @@ async def enrich_user_vocabulary(
                     today=now,
                 )
 
-            system_prompt, user_prompt = build_enrichment_prompts(batch_words)
-            batch_response = await llm_service.generate_structured(
-                response_model=WordEnrichmentBatchResponse,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=0.0,
-            )
-
-            rename_deck_ids = _collect_article_rename_deck_ids(batch_words, batch_response)
-            existing_keys_by_deck = await _load_existing_word_keys_by_deck(
+            fresh_batch_words = await _load_user_words_by_ids(
                 db,
-                deck_ids=rename_deck_ids,
+                user_id=user_id,
+                word_ids=chunk_ids,
+                populate_existing=True,
             )
+            if fresh_batch_words:
+                rename_deck_ids = _collect_article_rename_deck_ids(
+                    fresh_batch_words,
+                    batch_response,
+                )
+                existing_keys_by_deck = await _load_existing_word_keys_by_deck(
+                    db,
+                    deck_ids=rename_deck_ids,
+                )
+                batch_processed, batch_verbs = _apply_batch_enrichment(
+                    fresh_batch_words,
+                    batch_response,
+                    existing_keys_by_deck=existing_keys_by_deck,
+                )
+            else:
+                batch_processed, batch_verbs = 0, 0
 
-            batch_processed, batch_verbs = _apply_batch_enrichment(
-                batch_words,
-                batch_response,
-                existing_keys_by_deck=existing_keys_by_deck,
-            )
             await db.commit()
             total_processed += batch_processed
             total_verbs_updated += batch_verbs

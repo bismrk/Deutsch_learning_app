@@ -81,6 +81,14 @@ def _validate_user_id(user_id: object) -> int:
     return int(user_id)
 
 
+def _validate_required_calls(required_calls: object) -> int:
+    if isinstance(required_calls, bool) or not isinstance(required_calls, int):
+        raise ValueError(f"required_calls must be an integer, got {required_calls!r}.")
+    if required_calls < 1:
+        raise ValueError(f"required_calls must be at least 1, got {required_calls}.")
+    return int(required_calls)
+
+
 def _resolve_daily_limit(
     daily_limit: int | None,
     settings: Settings | None,
@@ -93,6 +101,63 @@ def _resolve_daily_limit(
     if daily_limit < 0:
         raise ValueError(f"daily_limit must be non-negative, got {daily_limit}.")
     return int(daily_limit)
+
+
+async def ensure_llm_quota_available(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    required_calls: int = 1,
+    daily_limit: int | None = None,
+    settings: Settings | None = None,
+    today: date | datetime | None = None,
+) -> LLMQuotaStatus:
+    """Read-only pre-check that ``user_id`` has enough daily LLM quota remaining.
+
+    Executes a plain ``SELECT`` on ``users`` without ``FOR UPDATE`` and performs zero
+    mutations (never creates a missing user row and never modifies ``daily_llm_calls``
+    or ``llm_calls_reset_date``). Accounts for UTC day rollover when computing the
+    effective usage count and raises ``DailyLLMLimitExceededError`` (HTTP 429) if
+    ``daily_limit == 0`` or ``effective_calls + required_calls > daily_limit``.
+    """
+    validated_user_id = _validate_user_id(user_id)
+    validated_required_calls = _validate_required_calls(required_calls)
+    resolved_today = resolve_utc_date(today)
+    resolved_limit = _resolve_daily_limit(daily_limit, settings)
+
+    stmt = select(User.daily_llm_calls, User.llm_calls_reset_date).where(
+        User.telegram_id == validated_user_id,
+    )
+    row = (await db.execute(stmt)).one_or_none()
+
+    if row is None:
+        effective_calls = 0
+        effective_reset_date = resolved_today
+    else:
+        stored_calls, stored_reset_date = row
+        needs_reset = stored_reset_date is None or stored_reset_date < resolved_today
+        if needs_reset:
+            effective_calls = 0
+            effective_reset_date = resolved_today
+        else:
+            effective_calls = stored_calls
+            effective_reset_date = stored_reset_date
+
+    if resolved_limit == 0 or effective_calls + validated_required_calls > resolved_limit:
+        raise DailyLLMLimitExceededError(
+            user_id=validated_user_id,
+            daily_llm_calls=effective_calls,
+            daily_llm_limit=resolved_limit,
+            reset_date=effective_reset_date,
+        )
+
+    return LLMQuotaStatus(
+        user_id=validated_user_id,
+        daily_llm_calls=effective_calls,
+        daily_llm_limit=resolved_limit,
+        remaining=resolved_limit - effective_calls,
+        reset_date=effective_reset_date,
+    )
 
 
 async def check_and_increment_llm_quota(
@@ -129,10 +194,7 @@ async def check_and_increment_llm_quota(
     if user is None:
         user, _ = await ensure_user_initialized(db, validated_user_id, for_update=True)
 
-    needs_reset = (
-        user.llm_calls_reset_date is None
-        or user.llm_calls_reset_date < resolved_today
-    )
+    needs_reset = user.llm_calls_reset_date is None or user.llm_calls_reset_date < resolved_today
     if needs_reset:
         user.daily_llm_calls = 0
         user.llm_calls_reset_date = resolved_today
@@ -191,5 +253,6 @@ __all__ = [
     "LLMQuotaStatus",
     "check_and_increment_llm_quota",
     "enforce_daily_llm_limit",
+    "ensure_llm_quota_available",
     "resolve_utc_date",
 ]

@@ -82,9 +82,7 @@ def choose_grammar_topic(
     last_topic = previous_topics[-1] if previous_topics else None
     min_count = min(counts.values())
 
-    candidates = [
-        topic for topic in catalog if counts[topic] == min_count and topic != last_topic
-    ]
+    candidates = [topic for topic in catalog if counts[topic] == min_count and topic != last_topic]
     if candidates:
         return candidates[0]
 
@@ -220,6 +218,28 @@ async def generate_exercise_for_session(
     return generated, reconciled_ids
 
 
+def apply_hint_anticheat_to_evaluation(
+    evaluation: ExerciseEvaluation,
+    *,
+    used_hint: bool,
+) -> ExerciseEvaluation:
+    """Apply backend hint anti-cheat (``min(rating, 2)``) to ``evaluation.word_ratings``."""
+    if not used_hint or not evaluation.word_ratings:
+        return evaluation
+
+    capped_ratings = [
+        item.model_copy(
+            update={
+                "fsrs_rating": int(
+                    apply_hint_anticheat(item.fsrs_rating, used_hint=True),
+                ),
+            },
+        )
+        for item in evaluation.word_ratings
+    ]
+    return evaluation.model_copy(update={"word_ratings": capped_ratings})
+
+
 async def evaluate_attempt_answer(
     llm_service: LLMService,
     *,
@@ -280,9 +300,7 @@ def build_session_summary(completed_attempts: Sequence[Attempt]) -> SessionSumma
     total = len(completed_attempts)
     correct_count = sum(1 for attempt in completed_attempts if attempt.is_correct is True)
     scores = [
-        attempt.grammar_score
-        for attempt in completed_attempts
-        if attempt.grammar_score is not None
+        attempt.grammar_score for attempt in completed_attempts if attempt.grammar_score is not None
     ]
     avg_grammar_score = round(sum(scores) / len(scores), 1) if scores else 0.0
 
@@ -291,8 +309,7 @@ def build_session_summary(completed_attempts: Sequence[Attempt]) -> SessionSumma
 
     for index, attempt in enumerate(completed_attempts):
         is_weak = attempt.is_correct is False or (
-            attempt.grammar_score is not None
-            and attempt.grammar_score < WEAK_TOPIC_SCORE_THRESHOLD
+            attempt.grammar_score is not None and attempt.grammar_score < WEAK_TOPIC_SCORE_THRESHOLD
         )
         if not is_weak:
             continue
@@ -327,6 +344,7 @@ __all__ = [
     "MAX_WEAK_TOPICS",
     "TARGET_WORDS_PER_EXERCISE",
     "WEAK_TOPIC_SCORE_THRESHOLD",
+    "apply_hint_anticheat_to_evaluation",
     "build_session_summary",
     "choose_grammar_topic",
     "choose_next_exercise_type",
