@@ -144,6 +144,14 @@ class GeneratedExercise(_ExerciseCommon):
         return ExercisePublic.from_generated(self)
 
 
+class GeneratedExerciseBatch(BaseModel):
+    """Strict batch payload of LLM-generated exercises returned by a single structured call."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    exercises: list[GeneratedExercise] = Field(min_length=1)
+
+
 class WordRating(BaseModel):
     """Per-word FSRS rating (1–4) produced independently from overall grammar grading."""
 
@@ -198,6 +206,7 @@ __all__ = [
     "ExercisePublic",
     "ExerciseType",
     "GeneratedExercise",
+    "GeneratedExerciseBatch",
     "NonEmptyStr",
     "PositiveWordId",
     "TargetWord",

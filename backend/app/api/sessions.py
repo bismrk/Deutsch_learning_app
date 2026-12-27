@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated, Any, NoReturn
@@ -33,6 +34,7 @@ from app.core.rate_limit import (
     ensure_llm_quota_available,
 )
 from app.core.sessions_service import (
+    EXERCISE_GENERATION_BATCH_SIZE,
     apply_hint_anticheat_to_evaluation,
     build_session_summary,
     choose_grammar_topic,
@@ -40,7 +42,9 @@ from app.core.sessions_service import (
     collect_used_word_ids,
     evaluate_attempt_answer,
     generate_exercise_for_session,
+    generate_exercises_batch_for_session,
     load_attempt_target_words,
+    plan_session_exercises,
     select_words_for_exercise,
 )
 from app.db.base import get_db
@@ -142,8 +146,19 @@ async def _load_session_attempts(
 
 
 def _find_current_unfinished_attempt(attempts: Sequence[Attempt]) -> Attempt | None:
-    for attempt in reversed(attempts):
+    for attempt in attempts:
         if attempt.user_answer is None:
+            return attempt
+    return None
+
+
+def _find_next_unfinished_attempt(
+    attempts: Sequence[Attempt],
+    *,
+    after_attempt_id: int,
+) -> Attempt | None:
+    for attempt in attempts:
+        if attempt.id > after_attempt_id and attempt.user_answer is None:
             return attempt
     return None
 
@@ -162,11 +177,11 @@ async def start_session(
     now: Annotated[datetime, Depends(get_utc_now)],
     payload: Annotated[SessionStartRequest | None, Body()] = None,
 ) -> SessionStartResponse:
-    """Start a new training session and generate its first exercise."""
+    """Start a new training session and batch-generate all exercises for the set."""
     resolved_payload = payload if payload is not None else SessionStartRequest()
     resolved_settings = _resolve_active_settings(request, settings)
 
-    # Phase 1: short read + read-only quota pre-check (no FOR UPDATE held across LLM).
+    # Phase 1: short read + slot planning + read-only quota pre-check (no locks held across LLM).
     user, _ = await ensure_user_initialized(db, user_id, for_update=False)
 
     existing_active_id = (
@@ -189,38 +204,35 @@ async def start_session(
             ),
         )
 
-    selected_words = await select_words_for_exercise(
-        db,
-        user_id,
-        exclude_word_ids=None,
-        now=now,
-    )
-    if not selected_words:
-        await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Ваш словник порожній. Додайте хоча б одне слово перед початком тренування.",
-        )
-
     user_level: UserLevel = user.level  # type: ignore[assignment]
     total_exercises = (
         resolved_payload.total_exercises
         if resolved_payload.total_exercises is not None
         else user.exercises_per_set
     )
-    exercise_type = choose_next_exercise_type([])
-    grammar_topic = choose_grammar_topic(
+    plans = await plan_session_exercises(
+        db,
+        user_id,
+        total_exercises=total_exercises,
         level=user_level,
         mode=resolved_payload.mode,
         target_topic=resolved_payload.target_topic,
-        previous_topics=[],
+        now=now,
     )
+    if not plans:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ваш словник порожній. Додайте хоча б одне слово перед початком тренування.",
+        )
+
+    required_calls = math.ceil(total_exercises / EXERCISE_GENERATION_BATCH_SIZE)
 
     try:
         await ensure_llm_quota_available(
             db,
             user_id,
-            required_calls=1,
+            required_calls=required_calls,
             settings=resolved_settings,
             today=now,
         )
@@ -230,14 +242,12 @@ async def start_session(
 
     await db.commit()
 
-    # Phase 2: external LLM call strictly outside any open DB transaction.
+    # Phase 2: external batch LLM call(s) strictly outside any open DB transaction.
     try:
-        generated_exercise, word_ids = await generate_exercise_for_session(
+        generated_batch = await generate_exercises_batch_for_session(
             llm_service,
-            exercise_type=exercise_type,
             level=user_level,
-            grammar_topic=grammar_topic,
-            selected_words=selected_words,
+            plans=plans,
         )
     except LLMError as exc:
         _raise_http_for_llm_error(exc)
@@ -265,12 +275,13 @@ async def start_session(
                 ),
             )
 
-        await check_and_increment_llm_quota(
-            db,
-            user_id,
-            settings=resolved_settings,
-            today=now,
-        )
+        for _ in range(required_calls):
+            await check_and_increment_llm_quota(
+                db,
+                user_id,
+                settings=resolved_settings,
+                today=now,
+            )
 
         training_session = TrainingSession(
             user_id=user_id,
@@ -283,23 +294,27 @@ async def start_session(
         db.add(training_session)
         await db.flush()
 
-        first_attempt = Attempt(
-            session_id=training_session.id,
-            user_id=user_id,
-            word_ids=word_ids,
-            exercise_type=generated_exercise.exercise_type,
-            level=generated_exercise.level,
-            grammar_topic=generated_exercise.grammar_topic,
-            question_payload=generated_exercise.model_dump(),
-            user_answer=None,
-            used_hint=False,
-            is_correct=None,
-            grammar_score=None,
-            fsrs_ratings=None,
-            youtube_topic=None,
-            created_at=now,
-        )
-        db.add(first_attempt)
+        created_attempts: list[Attempt] = []
+        for generated_exercise, word_ids in generated_batch:
+            attempt = Attempt(
+                session_id=training_session.id,
+                user_id=user_id,
+                word_ids=word_ids,
+                exercise_type=generated_exercise.exercise_type,
+                level=generated_exercise.level,
+                grammar_topic=generated_exercise.grammar_topic,
+                question_payload=generated_exercise.model_dump(),
+                user_answer=None,
+                used_hint=False,
+                is_correct=None,
+                grammar_score=None,
+                fsrs_ratings=None,
+                youtube_topic=None,
+                created_at=now,
+            )
+            db.add(attempt)
+            created_attempts.append(attempt)
+
         await db.flush()
         await db.commit()
     except DailyLLMLimitExceededError:
@@ -312,6 +327,8 @@ async def start_session(
         await db.rollback()
         raise
 
+    first_attempt = created_attempts[0]
+    first_exercise = generated_batch[0][0]
     return SessionStartResponse(
         session_id=training_session.id,
         mode=training_session.mode,  # type: ignore[arg-type]
@@ -323,7 +340,7 @@ async def start_session(
         created_at=training_session.created_at,
         attempt_id=first_attempt.id,
         used_hint=False,
-        exercise=generated_exercise.to_public(),
+        exercise=first_exercise.to_public(),
     )
 
 
@@ -477,14 +494,16 @@ async def submit_session_answer(
     session_mode: SessionMode = training_session.mode  # type: ignore[assignment]
     session_target_topic = training_session.target_topic
 
-    user = (
-        await db.execute(
-            select(User)
-            .where(User.telegram_id == user_id)
-            .execution_options(populate_existing=True),
-        )
-    ).scalar_one()
-    user_level: UserLevel = user.level  # type: ignore[assignment]
+    pregenerated_next_attempt = (
+        None
+        if is_last_exercise
+        else _find_next_unfinished_attempt(attempts, after_attempt_id=expected_attempt_id)
+    )
+    needs_legacy_next_generation = (not is_last_exercise) and (pregenerated_next_attempt is None)
+    expected_next_attempt_id = (
+        pregenerated_next_attempt.id if pregenerated_next_attempt is not None else None
+    )
+    required_calls = 2 if needs_legacy_next_generation else 1
 
     current_exercise = GeneratedExercise.model_validate(current_attempt.question_payload)
     target_words = await load_attempt_target_words(
@@ -493,10 +512,20 @@ async def submit_session_answer(
         word_ids=expected_attempt_word_ids,
     )
 
+    user_level: UserLevel | None = None
     next_words: list[SelectedWord] = []
     next_exercise_type: ExerciseType | None = None
     next_grammar_topic: str | None = None
-    if not is_last_exercise:
+    if needs_legacy_next_generation:
+        user = (
+            await db.execute(
+                select(User)
+                .where(User.telegram_id == user_id)
+                .execution_options(populate_existing=True),
+            )
+        ).scalar_one()
+        user_level = user.level  # type: ignore[assignment]
+
         all_seen_attempts = [*completed_before, current_attempt]
         used_word_ids = collect_used_word_ids(all_seen_attempts)
         next_words = await select_words_for_exercise(
@@ -519,7 +548,7 @@ async def submit_session_answer(
         await ensure_llm_quota_available(
             db,
             user_id,
-            required_calls=1 if is_last_exercise else 2,
+            required_calls=required_calls,
             settings=resolved_settings,
             today=now,
         )
@@ -542,7 +571,8 @@ async def submit_session_answer(
 
         next_generated: GeneratedExercise | None = None
         next_word_ids: list[int] = []
-        if not is_last_exercise:
+        if needs_legacy_next_generation:
+            assert user_level is not None
             assert next_exercise_type is not None
             assert next_grammar_topic is not None
             next_generated, next_word_ids = await generate_exercise_for_session(
@@ -590,20 +620,26 @@ async def submit_session_answer(
                 detail="Поточну вправу вже оброблено або стан сесії змінився.",
             )
 
+        locked_next_attempt: Attempt | None = None
+        if not is_last_exercise and not needs_legacy_next_generation:
+            locked_next_attempt = _find_next_unfinished_attempt(
+                locked_attempts,
+                after_attempt_id=locked_current_attempt.id,
+            )
+            if locked_next_attempt is None or locked_next_attempt.id != expected_next_attempt_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Стан тренувальної сесії змінився. Оновіть поточну вправу.",
+                )
+
         effective_used_hint = bool(locked_current_attempt.used_hint)
         effective_evaluation = apply_hint_anticheat_to_evaluation(
             effective_evaluation,
             used_hint=effective_used_hint,
         )
 
-        # Atomically deduct quota for evaluation (and next exercise generation if not last).
-        await check_and_increment_llm_quota(
-            db,
-            user_id,
-            settings=resolved_settings,
-            today=now,
-        )
-        if not is_last_exercise:
+        # Atomically deduct quota (1 for pre-generated/final; 2 for legacy fallback).
+        for _ in range(required_calls):
             await check_and_increment_llm_quota(
                 db,
                 user_id,
@@ -648,25 +684,36 @@ async def submit_session_answer(
                 summary=summary,
             )
 
-        assert next_generated is not None
-        next_attempt = Attempt(
-            session_id=locked_session.id,
-            user_id=user_id,
-            word_ids=next_word_ids,
-            exercise_type=next_generated.exercise_type,
-            level=next_generated.level,
-            grammar_topic=next_generated.grammar_topic,
-            question_payload=next_generated.model_dump(),
-            user_answer=None,
-            used_hint=False,
-            is_correct=None,
-            grammar_score=None,
-            fsrs_ratings=None,
-            youtube_topic=None,
-            created_at=now,
-        )
-        db.add(next_attempt)
-        await db.flush()
+        if needs_legacy_next_generation:
+            assert next_generated is not None
+            next_attempt = Attempt(
+                session_id=locked_session.id,
+                user_id=user_id,
+                word_ids=next_word_ids,
+                exercise_type=next_generated.exercise_type,
+                level=next_generated.level,
+                grammar_topic=next_generated.grammar_topic,
+                question_payload=next_generated.model_dump(),
+                user_answer=None,
+                used_hint=False,
+                is_correct=None,
+                grammar_score=None,
+                fsrs_ratings=None,
+                youtube_topic=None,
+                created_at=now,
+            )
+            db.add(next_attempt)
+            await db.flush()
+            next_attempt_id = next_attempt.id
+            next_exercise_public = next_generated.to_public()
+        else:
+            assert locked_next_attempt is not None
+            next_exercise_model = GeneratedExercise.model_validate(
+                locked_next_attempt.question_payload,
+            )
+            next_attempt_id = locked_next_attempt.id
+            next_exercise_public = next_exercise_model.to_public()
+
         await db.commit()
     except DailyLLMLimitExceededError:
         await db.rollback()
@@ -686,8 +733,8 @@ async def submit_session_answer(
         total_exercises=locked_session.total_exercises,
         used_hint=effective_used_hint,
         evaluation=effective_evaluation,
-        next_attempt_id=next_attempt.id,
-        next_exercise=next_generated.to_public(),
+        next_attempt_id=next_attempt_id,
+        next_exercise=next_exercise_public,
         summary=None,
     )
 

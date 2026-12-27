@@ -21,6 +21,7 @@ from app.schemas.exercises import (
     ExercisePublic,
     ExerciseType,
     GeneratedExercise,
+    GeneratedExerciseBatch,
     TargetWord,
     WordRating,
 )
@@ -59,6 +60,7 @@ __all__ = [
     "ExercisePublic",
     "ExerciseType",
     "GeneratedExercise",
+    "GeneratedExerciseBatch",
     "NextCardResponse",
     "SheetsSyncRequest",
     "TargetWord",

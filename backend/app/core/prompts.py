@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
@@ -16,12 +17,23 @@ from app.schemas.exercises import (
     ExerciseEvaluation,
     ExerciseType,
     GeneratedExercise,
+    GeneratedExerciseBatch,
     TargetWord,
     WordRating,
 )
 from app.schemas.users import UserLevel
 
 TargetWordLike = TargetWord | Mapping[str, Any] | Any
+
+
+@dataclass(frozen=True, slots=True)
+class ExerciseSlotSpec:
+    """Typed specification of a single exercise slot inside a batch generation request."""
+
+    exercise_type: ExerciseType
+    grammar_topic: str
+    target_words: Sequence[TargetWordLike] | None = ()
+
 
 USER_ANSWER_OPEN_TAG = "<user_answer>"
 USER_ANSWER_CLOSE_TAG = "</user_answer>"
@@ -125,9 +137,7 @@ GENERATION_FEW_SHOT_EXAMPLES: Mapping[ExerciseType, GeneratedExercise] = Mapping
             level="B1",
             grammar_topic="Nebensätze mit weil",
             target_word_ids=[14, 29],
-            instruction_ua=(
-                "Переклади речення німецькою, використавши слова зі свого словника:"
-            ),
+            instruction_ua=("Переклади речення німецькою, використавши слова зі свого словника:"),
             task_text="Я запізнився на зустріч, тому що потяг мав затримку.",
             hint_ua=(
                 "Пам'ятай про порядок слів після сполучника weil: "
@@ -143,9 +153,7 @@ GENERATION_FEW_SHOT_EXAMPLES: Mapping[ExerciseType, GeneratedExercise] = Mapping
             grammar_topic="Wechselpräpositionen mit Dativ und Akkusativ (Wo? vs. Wohin?)",
             target_word_ids=[7],
             instruction_ua="Заповни пропуски правильними прийменником та артиклем:",
-            task_text=(
-                "Das Buch liegt ___ ___ Tisch, aber ich stelle die Lampe auf den Stuhl."
-            ),
+            task_text=("Das Buch liegt ___ ___ Tisch, aber ich stelle die Lampe auf den Stuhl."),
             hint_ua=(
                 "Дієслово liegen відповідає на питання Wo? (де?), "
                 "тому після прийменника auf потрібен Dativ."
@@ -161,9 +169,7 @@ GENERATION_FEW_SHOT_EXAMPLES: Mapping[ExerciseType, GeneratedExercise] = Mapping
             target_word_ids=[12],
             instruction_ua="Знайди й виправ одну граматичну помилку в реченні:",
             task_text="Gestern habe ich mit dem Zug nach Berlin gefahren.",
-            hint_ua=(
-                "Згадай, яке допоміжне дієслово вживається в Perfekt із дієсловами руху."
-            ),
+            hint_ua=("Згадай, яке допоміжне дієслово вживається в Perfekt із дієсловами руху."),
             reference_answer="Gestern bin ich mit dem Zug nach Berlin gefahren.",
         ),
         "combine_sentences": GeneratedExercise(
@@ -176,8 +182,7 @@ GENERATION_FEW_SHOT_EXAMPLES: Mapping[ExerciseType, GeneratedExercise] = Mapping
             ),
             task_text="Es regnet stark. Wir gehen heute spazieren. (obwohl)",
             hint_ua=(
-                "Сполучник obwohl вводить підрядне речення, "
-                "у якому дієслово переноситься в кінець."
+                "Сполучник obwohl вводить підрядне речення, у якому дієслово переноситься в кінець."
             ),
             reference_answer="Obwohl es stark regnet, gehen wir heute spazieren.",
         ),
@@ -188,9 +193,7 @@ EVALUATION_FEW_SHOT_EXAMPLES: tuple[ExerciseEvaluation, ...] = (
     ExerciseEvaluation(
         is_correct=False,
         grammar_score=65,
-        corrected_answer=(
-            "Ich bin zu spät zum Treffen gekommen, weil der Zug Verspätung hatte."
-        ),
+        corrected_answer=("Ich bin zu spät zum Treffen gekommen, weil der Zug Verspätung hatte."),
         word_ratings=[
             WordRating(
                 word_id=14,
@@ -430,6 +433,113 @@ def build_generation_prompts(
     return system_prompt, user_prompt
 
 
+def build_batch_generation_prompts(
+    *,
+    level: UserLevel,
+    slots: Sequence[ExerciseSlotSpec],
+) -> tuple[str, str]:
+    """Build ``(system_prompt, user_prompt)`` for generating a batch of German exercises.
+
+    Validates CEFR ``level``, non-empty ``slots``, every slot's ``exercise_type``,
+    ``grammar_topic``, and per-slot ``target_words`` uniqueness. Enforces a strict
+    ``{"exercises": [...]}`` JSON array of exact length ``len(slots)`` in slot order
+    while preserving all 4 exercise-type rules and hidden ``reference_answer``/``hint_ua``.
+    """
+    validated_level = _validate_level(level)
+    if isinstance(slots, (str, bytes)) or not slots:
+        raise ValueError("slots must be a non-empty sequence of ExerciseSlotSpec.")
+
+    normalized_slots: list[tuple[ExerciseType, str, tuple[TargetWord, ...]]] = []
+    unique_types: list[ExerciseType] = []
+    seen_types: set[ExerciseType] = set()
+
+    for slot in slots:
+        if not isinstance(slot, ExerciseSlotSpec):
+            raise ValueError("Each item in slots must be an ExerciseSlotSpec instance.")
+        validated_type = _validate_exercise_type(slot.exercise_type)
+        validated_topic = _validate_grammar_topic(slot.grammar_topic)
+        normalized_words = _normalize_target_words(slot.target_words)
+        normalized_slots.append((validated_type, validated_topic, normalized_words))
+        if validated_type not in seen_types:
+            seen_types.add(validated_type)
+            unique_types.append(validated_type)
+
+    slot_count = len(normalized_slots)
+    all_type_rules = "\n\n".join(_EXERCISE_TYPE_RULES[ex_type] for ex_type in EXERCISE_TYPES)
+    example_batch = GeneratedExerciseBatch(
+        exercises=[GENERATION_FEW_SHOT_EXAMPLES[ex_type] for ex_type in unique_types],
+    )
+    example_json = json.dumps(
+        example_batch.model_dump(),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+    system_prompt = (
+        "Ти — досвідчений викладач німецької мови для україномовних учнів рівнів A1–B1.\n"
+        f"Твоє завдання — згенерувати пакет із рівно {slot_count} вправ у форматі "
+        'суворого JSON {"exercises": [...]} у точному порядку переданих слотів.\n\n'
+        "Загальні правила якості:\n"
+        "1. Природна жива німецька мова без дослівних кальок і штучних конструкцій.\n"
+        f"2. Уся допоміжна лексика поза цільовими словами не повинна перевищувати рівень "
+        f"{validated_level}. {_LEVEL_GUIDANCE[validated_level]}\n"
+        "3. Поля українською мовою (instruction_ua, hint_ua) пиши чистою, природною "
+        "сучасною українською мовою без кальок, суржику та русизмів.\n"
+        "4. Поле reference_answer є прихованим еталонним варіантом для бекенду: воно "
+        "не показується учневі до перевірки й не має розкриватися в instruction_ua, "
+        "task_text або hint_ua.\n"
+        "5. Поле hint_ua має давати стислу граматичну підказку українською без прямого "
+        "розкриття готової відповіді.\n"
+        "6. Кожна вправа в пакеті має бути самостійною й унікальною за змістом: не "
+        "повторюй однакові речення між слотами.\n\n"
+        "Специфіка всіх 4 типів вправ:\n"
+        f"{all_type_rules}\n\n"
+        "Формат відповіді (суворий JSON):\n"
+        '- Поверни ЛИШЕ один валідний JSON-об\'єкт виду {"exercises": [...]} без '
+        "markdown-блоків (```json), без пояснень поза JSON і без зайвих полів.\n"
+        f'- Масив "exercises" має містити РІВНО {slot_count} елементів у точному '
+        f"порядку слотів 1–{slot_count}: для кожного слота exercise_type, level, "
+        "grammar_topic і target_word_ids повинні точно відповідати параметрам цього слота.\n"
+        "- Обов'язкові ключі кожного елемента масиву exercises: exercise_type, level, "
+        "grammar_topic, target_word_ids, instruction_ua, task_text, hint_ua, "
+        "reference_answer.\n"
+        "- Усі текстові поля мають бути непорожніми; target_word_ids має містити точні "
+        "цілочислові id цільових слів відповідного слота (або [], якщо цільові слова не "
+        "передані).\n\n"
+        "Приклад валідної JSON-відповіді:\n"
+        f"{example_json}"
+    )
+
+    slot_blocks: list[str] = []
+    for index, (slot_type, slot_topic, slot_words) in enumerate(normalized_slots, start=1):
+        expected_word_ids = [word.id for word in slot_words]
+        words_block = _format_target_words_block(
+            slot_words,
+            empty_field_name="target_word_ids",
+        )
+        slot_blocks.append(
+            f"Слот {index}:\n"
+            f"- exercise_type: {slot_type}\n"
+            f"- level: {validated_level}\n"
+            f"- grammar_topic: {slot_topic}\n"
+            f"- expected target_word_ids: {json.dumps(expected_word_ids)}\n"
+            f"{words_block}",
+        )
+
+    joined_slots = "\n\n".join(slot_blocks)
+    user_prompt = (
+        f"Згенеруй пакет із рівно {slot_count} вправ німецькою мовою рівня {validated_level} "
+        "у точному порядку перелічених нижче слотів:\n"
+        f"- level: {validated_level}\n"
+        f"- total_exercises: {slot_count}\n\n"
+        f"{joined_slots}\n\n"
+        f'Поверни строго один JSON-об\'єкт {{"exercises": [...]}} точної довжини '
+        f"{slot_count} у точному порядку слотів 1–{slot_count}."
+    )
+
+    return system_prompt, user_prompt
+
+
 def build_evaluation_prompts(
     exercise: GeneratedExercise | Mapping[str, Any],
     user_answer: str | None,
@@ -450,8 +560,7 @@ def build_evaluation_prompts(
     wrapped_user_answer = _wrap_user_answer(user_answer)
 
     few_shot_blocks = "\n\n".join(
-        f"Приклад {index}:\n"
-        f"{json.dumps(example.model_dump(), ensure_ascii=False, indent=2)}"
+        f"Приклад {index}:\n{json.dumps(example.model_dump(), ensure_ascii=False, indent=2)}"
         for index, example in enumerate(EVALUATION_FEW_SHOT_EXAMPLES, start=1)
     )
 
@@ -498,7 +607,7 @@ def build_evaluation_prompts(
         "4. Тема для YouTube (youtube_topic):\n"
         "   - Завжди генеруй короткий і конкретний пошуковий запит у полі youtube_topic "
         "(із зазначенням граматичного правила та рівня, наприклад: "
-        "\"Порядок слів у реченні з weil німецька B1\").\n"
+        '"Порядок слів у реченні з weil німецька B1").\n'
         "5. Розбір помилок (errors):\n"
         "   - Для кожної помилки вкажи wrong_part, correct_part і пояснення "
         "українською (explanation_ua).\n"
@@ -509,8 +618,8 @@ def build_evaluation_prompts(
         "виправлений фрагмент із corrected_answer (за можливості), щоб цей фрагмент "
         "точно підсвічувався в тексті правильної відповіді.\n"
         "   - Якщо відповідь правильна (is_correct = true) і помилок немає, повертай "
-        "порожній список \"errors\": [].\n"
-        "   - Якщо список цільових слів порожній, повертай \"word_ratings\": [].\n\n"
+        'порожній список "errors": [].\n'
+        '   - Якщо список цільових слів порожній, повертай "word_ratings": [].\n\n'
         "Формат відповіді (суворий JSON):\n"
         "- Поверни ЛИШЕ один валідний JSON-об'єкт без markdown-блоків (```json), "
         "без коментарів і без зайвих полів.\n"
@@ -545,9 +654,11 @@ __all__ = [
     "EVALUATION_FEW_SHOT_EXAMPLES",
     "GENERATION_FEW_SHOT_EXAMPLES",
     "GRAMMAR_TOPICS",
+    "ExerciseSlotSpec",
     "TargetWordLike",
     "USER_ANSWER_CLOSE_TAG",
     "USER_ANSWER_OPEN_TAG",
+    "build_batch_generation_prompts",
     "build_evaluation_prompts",
     "build_generation_prompts",
     "get_grammar_topics",
