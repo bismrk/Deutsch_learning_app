@@ -38,7 +38,7 @@ from app.core.sessions_service import (
     plan_session_exercises,
 )
 from app.db.base import create_async_db_engine, create_session_factory, get_db
-from app.db.models import Attempt, Deck, TrainingSession, User, UserWordFSRS, Word
+from app.db.models import Attempt, Deck, ReviewLog, TrainingSession, User, UserWordFSRS, Word
 from app.db.users import DEFAULT_DECK_LEVEL, DEFAULT_DECK_TITLE
 from app.main import create_app
 from app.schemas.exercises import (
@@ -3182,3 +3182,180 @@ async def test_hint_on_pregenerated_session_marks_only_current_attempt(
     assert ans_2.json()["used_hint"] is False
     assert ans_2.json()["next_attempt_id"] == attempt_ids[2]
     assert all(r["fsrs_rating"] == 4 for r in ans_2.json()["evaluation"]["word_ratings"])
+
+
+async def test_session_answer_writes_review_log_with_source_session_and_hint_anticheat(
+    sessions_client: AsyncClient,
+    db_session: AsyncSession,
+    fake_llm: FakeLLMService,
+) -> None:
+    await seed_user_with_words(
+        db_session,
+        telegram_id=USER_A_ID,
+        words_data=[
+            ("der Bahnhof", "вокзал"),
+            ("die Fahrkarte", "квиток"),
+            ("der Koffer", "валіза"),
+        ],
+    )
+    headers = build_bot_headers(USER_A_ID)
+
+    start_resp = await sessions_client.post(
+        "/api/sessions/start",
+        json={"total_exercises": 2},
+        headers=headers,
+    )
+    assert start_resp.status_code == 201
+    session_id = start_resp.json()["session_id"]
+
+    # Exercise 1: request hint, LLM returns raw rating 4 -> review_log records capped rating 2
+    fake_llm.custom_rating_override = 4
+    hint_resp = await sessions_client.post(f"/api/sessions/{session_id}/hint", headers=headers)
+    assert hint_resp.status_code == 200
+
+    ans_1 = await sessions_client.post(
+        f"/api/sessions/{session_id}/answer",
+        json={"user_answer": "Ich bin am Bahnhof."},
+        headers=headers,
+    )
+    assert ans_1.status_code == 200
+    rated_words_1 = [item["word_id"] for item in ans_1.json()["evaluation"]["word_ratings"]]
+    assert len(rated_words_1) >= 1
+
+    # Exercise 2: no hint, LLM returns raw rating 4 -> review_log records full rating 4
+    ans_2 = await sessions_client.post(
+        f"/api/sessions/{session_id}/answer",
+        json={"user_answer": "Die Fahrkarte ist im Koffer."},
+        headers=headers,
+    )
+    assert ans_2.status_code == 200
+    assert ans_2.json()["status"] == "completed"
+    rated_words_2 = [item["word_id"] for item in ans_2.json()["evaluation"]["word_ratings"]]
+    assert len(rated_words_2) >= 1
+
+    logs = (
+        (
+            await db_session.execute(
+                select(ReviewLog)
+                .where(ReviewLog.user_id == USER_A_ID)
+                .order_by(ReviewLog.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(logs) == len(rated_words_1) + len(rated_words_2)
+
+    first_batch_logs = logs[: len(rated_words_1)]
+    second_batch_logs = logs[len(rated_words_1) :]
+
+    for log, expected_wid in zip(first_batch_logs, rated_words_1, strict=True):
+        assert log.word_id == expected_wid
+        assert log.rating == 2  # anti-cheat capped 4 -> 2
+        assert log.source == "session"
+        assert log.state_before == 0
+        assert log.state_after in (1, 2)
+        assert log.reviewed_at == FIXED_NOW
+
+    for log, expected_wid in zip(second_batch_logs, rated_words_2, strict=True):
+        assert log.word_id == expected_wid
+        assert log.rating == 4
+        assert log.source == "session"
+        assert log.state_after in (1, 2)
+        assert log.reviewed_at == FIXED_NOW
+
+
+async def test_session_answer_409_429_and_phase3_exception_leave_zero_orphan_review_logs(
+    sessions_client: AsyncClient,
+    db_session: AsyncSession,
+    fake_llm: FakeLLMService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await seed_user_with_words(
+        db_session,
+        telegram_id=USER_A_ID,
+        words_data=[
+            ("das Flugzeug", "літак"),
+            ("der Flughafen", "аеропорт"),
+        ],
+    )
+    headers = build_bot_headers(USER_A_ID)
+
+    # 1. Start a 1-exercise session, then abandon it -> POST /answer returns 409 and 0 logs
+    start_abandoned = await sessions_client.post(
+        "/api/sessions/start",
+        json={"total_exercises": 1},
+        headers=headers,
+    )
+    assert start_abandoned.status_code == 201
+    abandoned_id = start_abandoned.json()["session_id"]
+
+    abandon_resp = await sessions_client.post(
+        f"/api/sessions/{abandoned_id}/abandon",
+        headers=headers,
+    )
+    assert abandon_resp.status_code == 200
+
+    resp_409 = await sessions_client.post(
+        f"/api/sessions/{abandoned_id}/answer",
+        json={"user_answer": "Zu spät."},
+        headers=headers,
+    )
+    assert resp_409.status_code == 409
+    assert (await db_session.execute(select(ReviewLog))).scalars().all() == []
+
+    # 2. Start a fresh 1-exercise session, exhaust daily LLM quota -> 429 and 0 logs
+    start_quota = await sessions_client.post(
+        "/api/sessions/start",
+        json={"total_exercises": 1},
+        headers=headers,
+    )
+    assert start_quota.status_code == 201
+    session_id = start_quota.json()["session_id"]
+
+    user_row = await db_session.get(User, USER_A_ID)
+    assert user_row is not None
+    user_row.daily_llm_calls = 50
+    user_row.llm_calls_reset_date = FIXED_NOW.date()
+    await db_session.commit()
+
+    resp_429 = await sessions_client.post(
+        f"/api/sessions/{session_id}/answer",
+        json={"user_answer": "Das Flugzeug landet."},
+        headers=headers,
+    )
+    assert resp_429.status_code == 429
+    assert (await db_session.execute(select(ReviewLog))).scalars().all() == []
+
+    # Restore quota for Phase 3 rollback test
+    user_row = await db_session.get(User, USER_A_ID)
+    assert user_row is not None
+    user_row.daily_llm_calls = 0
+    await db_session.commit()
+
+    # 3. Force an unexpected exception in Phase 3 AFTER apply_word_ratings(...) -> full rollback
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("simulated Phase 3 failure after apply_word_ratings")
+
+    monkeypatch.setattr("app.api.sessions.build_session_summary", _boom)
+
+    with pytest.raises(RuntimeError, match="simulated Phase 3 failure"):
+        await sessions_client.post(
+            f"/api/sessions/{session_id}/answer",
+            json={"user_answer": "Das Flugzeug landet am Flughafen."},
+            headers=headers,
+        )
+
+    db_session.expire_all()
+    assert (await db_session.execute(select(ReviewLog))).scalars().all() == []
+
+    cards = (
+        (
+            await db_session.execute(
+                select(UserWordFSRS).where(UserWordFSRS.user_id == USER_A_ID),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert all(card.reps == 0 and card.last_review is None for card in cards)

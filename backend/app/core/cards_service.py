@@ -500,6 +500,7 @@ async def review_user_card(
         user_id,
         [WordRatingInput(word_id=word_id, rating=rating)],
         used_hint=False,
+        source="cards",
         now=now_utc,
     )
     if not results:

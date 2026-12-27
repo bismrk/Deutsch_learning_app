@@ -14,18 +14,21 @@ from app.core.fsrs_engine import (
     CARD_STATE_NEW,
     CARD_STATE_RELEARNING,
     CARD_STATE_REVIEW,
+    VALID_REVIEW_SOURCES,
+    ReviewSource,
     WordRatingInput,
     apply_fsrs_card_to_orm,
     apply_hint_anticheat,
     apply_word_ratings,
     create_default_scheduler,
     fsrs_card_to_orm,
+    get_user_review_logs,
     is_new_card,
     orm_to_fsrs_card,
     review_card,
     select_target_words,
 )
-from app.db.models import Deck, User, UserWordFSRS, Word
+from app.db.models import Deck, ReviewLog, User, UserWordFSRS, Word
 
 FIXED_NOW = datetime(2026, 3, 15, 12, 0, 0, tzinfo=UTC)
 FIXED_EARLIER = datetime(2026, 3, 10, 9, 0, 0, tzinfo=UTC)
@@ -382,12 +385,7 @@ def test_review_card_all_four_ratings_monotonic_intervals_for_new_card() -> None
     assert results[3].state == CARD_STATE_LEARNING
     assert results[4].state == CARD_STATE_REVIEW
 
-    assert (
-        results[1].due_at
-        <= results[2].due_at
-        <= results[3].due_at
-        <= results[4].due_at
-    )
+    assert results[1].due_at <= results[2].due_at <= results[3].due_at <= results[4].due_at
     assert results[1].due_at < results[4].due_at
 
 
@@ -425,12 +423,7 @@ def test_review_card_monotonic_intervals_and_lapse_for_review_card() -> None:
         assert results[rating].state == CARD_STATE_REVIEW
         assert results[rating].lapses == 1
 
-    assert (
-        results[1].due_at
-        <= results[2].due_at
-        <= results[3].due_at
-        <= results[4].due_at
-    )
+    assert results[1].due_at <= results[2].due_at <= results[3].due_at <= results[4].due_at
     assert results[1].due_at < results[2].due_at < results[3].due_at < results[4].due_at
 
 
@@ -1331,11 +1324,465 @@ async def test_apply_word_ratings_validates_all_before_mutating_and_handles_empt
         )
 
     cards = (
-        await db_session.execute(
-            select(UserWordFSRS)
-            .where(UserWordFSRS.user_id == USER_A_ID)
-            .order_by(UserWordFSRS.word_id.asc()),
+        (
+            await db_session.execute(
+                select(UserWordFSRS)
+                .where(UserWordFSRS.user_id == USER_A_ID)
+                .order_by(UserWordFSRS.word_id.asc()),
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert [c.reps for c in cards] == [0, 0]
     assert [c.last_review for c in cards] == [None, None]
+
+
+# ---------------------------------------------------------------------------
+# ReviewLog atomic logging and get_user_review_logs tests
+# ---------------------------------------------------------------------------
+
+
+def test_review_source_constants_exported() -> None:
+    assert set(VALID_REVIEW_SOURCES) == {"cards", "session"}
+    assert isinstance(VALID_REVIEW_SOURCES, frozenset)
+    sample_cards: ReviewSource = "cards"
+    sample_session: ReviewSource = "session"
+    assert sample_cards in VALID_REVIEW_SOURCES
+    assert sample_session in VALID_REVIEW_SOURCES
+
+
+@pytest.mark.parametrize("bad_source", ["", "quiz", "Cards", "cards ", None, 1, True, False])
+async def test_apply_word_ratings_rejects_invalid_source_before_db_access(
+    bad_source: object,
+) -> None:
+    class _ForbidDB:
+        async def execute(self, *args: object, **kwargs: object) -> object:
+            raise AssertionError("DB must not be touched when source is invalid")
+
+        def add(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("DB must not be touched when source is invalid")
+
+        async def flush(self) -> None:
+            raise AssertionError("DB must not be touched when source is invalid")
+
+    # Even with empty ratings, invalid source must raise ValueError before DB access
+    with pytest.raises(ValueError, match="source"):
+        await apply_word_ratings(
+            _ForbidDB(),  # type: ignore[arg-type]
+            USER_A_ID,
+            [],
+            source=bad_source,  # type: ignore[arg-type]
+            now=FIXED_NOW,
+        )
+
+    with pytest.raises(ValueError, match="source"):
+        await apply_word_ratings(
+            _ForbidDB(),  # type: ignore[arg-type]
+            USER_A_ID,
+            [(1, 3)],
+            source=bad_source,  # type: ignore[arg-type]
+            now=FIXED_NOW,
+        )
+
+
+async def test_apply_word_ratings_logs_review_transitions_sources_and_utc_timestamps(
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_deck(db_session, USER_A_ID)
+    w_new, _ = await _seed_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="der Zug",
+        translation_ua="потяг",
+        state=CARD_STATE_NEW,
+        reps=0,
+        due_at=FIXED_EARLIER,
+    )
+    # Card with non-zero state column but reps=0 & last_review=None -> is_new_card() is True
+    w_unreviewed_flag, _ = await _seed_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="die Reise",
+        translation_ua="подорож",
+        state=CARD_STATE_LEARNING,
+        reps=0,
+        last_review=None,
+        due_at=FIXED_EARLIER,
+    )
+    await db_session.commit()
+
+    # 1. Default source="session" with non-UTC aware timestamp converted to UTC
+    kyiv_t1 = FIXED_NOW.astimezone(KYIV_WINTER_TZ)
+    res_1 = await apply_word_ratings(
+        db_session,
+        USER_A_ID,
+        [
+            WordRatingInput(word_id=w_new.id, rating=4),
+            WordRatingInput(word_id=w_unreviewed_flag.id, rating=3),
+        ],
+        now=kyiv_t1,
+    )
+    assert len(res_1) == 2
+
+    # 2. Follow-up review on w_new (now Review=2) with Again (1) -> Relearning (3), source="cards"
+    t2 = FIXED_NOW + timedelta(days=5)
+    res_2 = await apply_word_ratings(
+        db_session,
+        USER_A_ID,
+        [(w_new.id, 1)],
+        source="cards",
+        now=t2,
+    )
+    assert len(res_2) == 1
+    assert res_2[0].state == CARD_STATE_RELEARNING
+
+    await db_session.commit()
+
+    logs = (
+        (
+            await db_session.execute(
+                select(ReviewLog)
+                .where(ReviewLog.user_id == USER_A_ID)
+                .order_by(ReviewLog.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(logs) == 3
+
+    # Log 1: w_new New(0) -> Review(2) on Easy(4), source="session"
+    assert logs[0].word_id == w_new.id
+    assert logs[0].rating == 4
+    assert logs[0].source == "session"
+    assert logs[0].state_before == CARD_STATE_NEW
+    assert logs[0].state_after == res_1[0].state
+    assert logs[0].reviewed_at == FIXED_NOW
+
+    # Log 2: w_unreviewed_flag treated as CARD_STATE_NEW via is_new_card(...)
+    assert logs[1].word_id == w_unreviewed_flag.id
+    assert logs[1].rating == 3
+    assert logs[1].source == "session"
+    assert logs[1].state_before == CARD_STATE_NEW
+    assert logs[1].state_after == res_1[1].state
+    assert logs[1].reviewed_at == FIXED_NOW
+
+    # Log 3: w_new Review(2) -> Relearning(3) on Again(1), source="cards"
+    assert logs[2].word_id == w_new.id
+    assert logs[2].rating == 1
+    assert logs[2].source == "cards"
+    assert logs[2].state_before == res_1[0].state
+    assert logs[2].state_after == CARD_STATE_RELEARNING
+    assert logs[2].reviewed_at == t2
+
+
+async def test_apply_word_ratings_hint_anticheat_records_effective_rating_in_review_log(
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_deck(db_session, USER_A_ID)
+    words = []
+    for idx, word_de in enumerate(("eins", "zwei", "drei", "vier"), start=1):
+        word, _ = await _seed_word_card(
+            db_session,
+            user_id=USER_A_ID,
+            deck_id=deck.id,
+            word_de=word_de,
+            translation_ua=f"слово {idx}",
+            due_at=FIXED_EARLIER,
+            reps=0,
+        )
+        words.append(word)
+    await db_session.commit()
+
+    await apply_word_ratings(
+        db_session,
+        USER_A_ID,
+        [
+            WordRatingInput(word_id=words[0].id, rating=1),
+            WordRatingInput(word_id=words[1].id, rating=2),
+            WordRatingInput(word_id=words[2].id, rating=3),
+            WordRatingInput(word_id=words[3].id, rating=4),
+        ],
+        used_hint=True,
+        source="session",
+        now=FIXED_NOW,
+    )
+    await db_session.commit()
+
+    logs = (
+        (
+            await db_session.execute(
+                select(ReviewLog)
+                .where(ReviewLog.user_id == USER_A_ID)
+                .order_by(ReviewLog.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert [(log.word_id, log.rating, log.source) for log in logs] == [
+        (words[0].id, 1, "session"),
+        (words[1].id, 2, "session"),
+        (words[2].id, 2, "session"),
+        (words[3].id, 2, "session"),
+    ]
+
+
+async def test_apply_word_ratings_rollback_leaves_zero_orphan_review_logs(
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_deck(db_session, USER_A_ID)
+    word, _ = await _seed_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="das Fenster",
+        translation_ua="вікно",
+        due_at=FIXED_EARLIER,
+        reps=0,
+    )
+    await db_session.commit()
+    word_id = word.id
+
+    # Apply ratings (flushed inside transaction, NOT committed)
+    results = await apply_word_ratings(
+        db_session,
+        USER_A_ID,
+        [(word_id, 3)],
+        source="cards",
+        now=FIXED_NOW,
+    )
+    assert len(results) == 1
+
+    # Explicitly roll back the transaction -> 0 review_log rows and card remains unreviewed
+    await db_session.rollback()
+
+    logs = (
+        (await db_session.execute(select(ReviewLog).where(ReviewLog.user_id == USER_A_ID)))
+        .scalars()
+        .all()
+    )
+    assert logs == []
+
+    card = await db_session.get(UserWordFSRS, (USER_A_ID, word_id))
+    assert card is not None
+    assert card.reps == 0
+    assert card.last_review is None
+
+
+async def test_apply_word_ratings_ignores_foreign_missing_and_out_of_int32_ids_for_review_log(
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_deck(db_session, USER_A_ID)
+    _, deck_b = await _seed_user_deck(db_session, USER_B_ID)
+
+    w_a, _ = await _seed_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="der Hund",
+        translation_ua="собака",
+        due_at=FIXED_EARLIER,
+        reps=0,
+    )
+    w_b, _ = await _seed_word_card(
+        db_session,
+        user_id=USER_B_ID,
+        deck_id=deck_b.id,
+        word_de="die Katze",
+        translation_ua="кішка",
+        due_at=FIXED_EARLIER,
+        reps=0,
+    )
+    await db_session.commit()
+
+    # Batch with ONLY invalid/foreign/missing/out-of-int32 word_ids -> 0 review logs
+    res_none = await apply_word_ratings(
+        db_session,
+        USER_A_ID,
+        [
+            (w_b.id, 4),
+            (999_999_991, 3),
+            (0, 3),
+            (-7, 2),
+            (2_147_483_648, 3),
+            (9_999_999_999, 4),
+        ],
+        source="cards",
+        now=FIXED_NOW,
+    )
+    assert res_none == []
+    await db_session.commit()
+
+    all_logs = (await db_session.execute(select(ReviewLog))).scalars().all()
+    assert all_logs == []
+
+    # Mixed batch with 1 owned word + foreign/missing/out-of-int32 -> exactly 1 ReviewLog
+    res_mixed = await apply_word_ratings(
+        db_session,
+        USER_A_ID,
+        [
+            (w_b.id, 4),
+            (0, 3),
+            (2_147_483_648, 3),
+            (w_a.id, 3),
+            (999_999_992, 1),
+        ],
+        source="session",
+        now=FIXED_NOW,
+    )
+    assert [r.word_id for r in res_mixed] == [w_a.id]
+    await db_session.commit()
+
+    all_logs = (await db_session.execute(select(ReviewLog))).scalars().all()
+    assert len(all_logs) == 1
+    assert all_logs[0].user_id == USER_A_ID
+    assert all_logs[0].word_id == w_a.id
+
+
+async def test_get_user_review_logs_filtering_bounds_ordering_isolation_and_validation(
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_deck(db_session, USER_A_ID)
+    _, deck_b = await _seed_user_deck(db_session, USER_B_ID)
+
+    w_a1, _ = await _seed_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="der Berg",
+        translation_ua="гора",
+    )
+    w_a2, _ = await _seed_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="das Meer",
+        translation_ua="море",
+    )
+    w_b1, _ = await _seed_word_card(
+        db_session,
+        user_id=USER_B_ID,
+        deck_id=deck_b.id,
+        word_de="der Fluss",
+        translation_ua="річка",
+    )
+    await db_session.commit()
+
+    # Empty history returns []
+    assert await get_user_review_logs(db_session, USER_A_ID) == []
+
+    t1 = datetime(2026, 3, 10, 8, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 3, 12, 10, 0, 0, tzinfo=UTC)
+    t3 = datetime(2026, 3, 15, 12, 0, 0, tzinfo=UTC)
+
+    log_a1 = ReviewLog(
+        user_id=USER_A_ID,
+        word_id=w_a1.id,
+        rating=3,
+        source="cards",
+        state_before=0,
+        state_after=1,
+        reviewed_at=t1,
+    )
+    log_a2_first = ReviewLog(
+        user_id=USER_A_ID,
+        word_id=w_a1.id,
+        rating=4,
+        source="session",
+        state_before=1,
+        state_after=2,
+        reviewed_at=t2,
+    )
+    log_a2_second = ReviewLog(
+        user_id=USER_A_ID,
+        word_id=w_a2.id,
+        rating=2,
+        source="cards",
+        state_before=0,
+        state_after=1,
+        reviewed_at=t2,
+    )
+    log_a3 = ReviewLog(
+        user_id=USER_A_ID,
+        word_id=w_a2.id,
+        rating=3,
+        source="session",
+        state_before=1,
+        state_after=2,
+        reviewed_at=t3,
+    )
+    log_b1 = ReviewLog(
+        user_id=USER_B_ID,
+        word_id=w_b1.id,
+        rating=4,
+        source="cards",
+        state_before=0,
+        state_after=2,
+        reviewed_at=t2,
+    )
+    db_session.add_all([log_a1, log_a2_first, log_a2_second, log_a3, log_b1])
+    await db_session.commit()
+
+    # Deterministic ordering: reviewed_at DESC, id DESC + strict user_id isolation
+    all_a = await get_user_review_logs(db_session, USER_A_ID)
+    assert [row.id for row in all_a] == [log_a3.id, log_a2_second.id, log_a2_first.id, log_a1.id]
+    assert all(row.user_id == USER_A_ID for row in all_a)
+
+    # Inclusive UTC bounds (including non-UTC tz conversion)
+    bounded = await get_user_review_logs(
+        db_session,
+        USER_A_ID,
+        since=t1.astimezone(KYIV_WINTER_TZ),
+        until=t2.astimezone(KYIV_WINTER_TZ),
+    )
+    assert [row.id for row in bounded] == [log_a2_second.id, log_a2_first.id, log_a1.id]
+
+    exact_point = await get_user_review_logs(db_session, USER_A_ID, since=t2, until=t2)
+    assert [row.id for row in exact_point] == [log_a2_second.id, log_a2_first.id]
+
+    # since > until returns []
+    assert await get_user_review_logs(db_session, USER_A_ID, since=t3, until=t1) == []
+
+    # source filter
+    cards_only = await get_user_review_logs(db_session, USER_A_ID, source="cards")
+    assert [row.id for row in cards_only] == [log_a2_second.id, log_a1.id]
+
+    session_only = await get_user_review_logs(db_session, USER_A_ID, source="session")
+    assert [row.id for row in session_only] == [log_a3.id, log_a2_first.id]
+
+    # word_id and limit filters + out-of-int32 word_id returns []
+    word_filtered = await get_user_review_logs(db_session, USER_A_ID, word_id=w_a1.id)
+    assert [row.id for row in word_filtered] == [log_a2_first.id, log_a1.id]
+
+    limited = await get_user_review_logs(db_session, USER_A_ID, limit=2)
+    assert [row.id for row in limited] == [log_a3.id, log_a2_second.id]
+
+    assert await get_user_review_logs(db_session, USER_A_ID, word_id=0) == []
+    assert await get_user_review_logs(db_session, USER_A_ID, word_id=2_147_483_648) == []
+
+    # Validation errors: naive datetimes, invalid source, invalid limit
+    with pytest.raises(ValueError, match="since must be a timezone-aware"):
+        await get_user_review_logs(db_session, USER_A_ID, since=datetime(2026, 3, 10, 8, 0, 0))
+
+    with pytest.raises(ValueError, match="until must be a timezone-aware"):
+        await get_user_review_logs(db_session, USER_A_ID, until=datetime(2026, 3, 15, 12, 0, 0))
+
+    for bad_source in ("", "quiz", 1, True):
+        with pytest.raises(ValueError, match="source"):
+            await get_user_review_logs(
+                db_session,
+                USER_A_ID,
+                source=bad_source,  # type: ignore[arg-type]
+            )
+
+    for bad_limit in (0, -5, True):
+        with pytest.raises(ValueError, match="limit"):
+            await get_user_review_logs(
+                db_session,
+                USER_A_ID,
+                limit=bad_limit,  # type: ignore[arg-type]
+            )

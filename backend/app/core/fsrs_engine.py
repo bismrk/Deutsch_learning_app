@@ -11,7 +11,7 @@ from fsrs import Card, Rating, Scheduler, State
 from sqlalchemy import and_, case, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import UserWordFSRS, Word
+from app.db.models import ReviewLog, UserWordFSRS, Word
 
 CARD_STATE_NEW = 0
 CARD_STATE_LEARNING = int(State.Learning)
@@ -34,6 +34,8 @@ HINT_MAX_RATING = int(Rating.Hard)
 _PG_INT32_MAX = 2_147_483_647
 
 PriorityTier = Literal["overdue", "new", "upcoming"]
+ReviewSource = Literal["cards", "session"]
+VALID_REVIEW_SOURCES: frozenset[str] = frozenset({"cards", "session"})
 
 _TIER_CODE_TO_NAME: dict[int, PriorityTier] = {
     1: "overdue",
@@ -108,6 +110,14 @@ def _validate_int_not_bool(value: object, *, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{field_name} must be an integer, got {value!r}")
     return int(value)
+
+
+def _validate_review_source(source: object) -> ReviewSource:
+    if not isinstance(source, str) or source not in VALID_REVIEW_SOURCES:
+        raise ValueError(
+            f"source must be one of {sorted(VALID_REVIEW_SOURCES)}, got {source!r}",
+        )
+    return source  # type: ignore[return-value]
 
 
 def apply_hint_anticheat(rating: int | Rating, *, used_hint: bool = False) -> Rating:
@@ -262,9 +272,7 @@ def apply_fsrs_card_to_orm(
     )
 
     is_unreviewed_card = (
-        last_review_utc is None
-        and fsrs_card.stability is None
-        and fsrs_card.difficulty is None
+        last_review_utc is None and fsrs_card.stability is None and fsrs_card.difficulty is None
     )
 
     if is_unreviewed_card:
@@ -472,16 +480,19 @@ async def apply_word_ratings(
     ratings: Mapping[int, int] | Sequence[tuple[int, int] | WordRatingInput],
     *,
     used_hint: bool = False,
+    source: ReviewSource = "session",
     now: datetime | None = None,
     scheduler: Scheduler | None = None,
 ) -> list[WordRatingResult]:
-    """Apply FSRS ratings to a batch of words owned by ``user_id``.
+    """Apply FSRS ratings to a batch of words owned by ``user_id`` and log each review.
 
-    Validates all ratings and ``now`` before touching the database. Strictly filters
-    ``UserWordFSRS`` rows by ``user_id`` so foreign or non-existent ``word_id`` values
-    never modify another user's cards. Flushes updated rows without committing so the
-    caller retains full transactional control.
+    Validates ``source``, all ratings, and ``now`` before touching the database. Strictly
+    filters ``UserWordFSRS`` rows by ``user_id`` so foreign or non-existent ``word_id``
+    values never modify another user's cards or write ``ReviewLog`` rows. Flushes updated
+    cards and new ``ReviewLog`` rows together without committing so the caller retains full
+    transactional control.
     """
+    validated_source = _validate_review_source(source)
     now_utc = _resolve_now_utc(now)
     validated_entries = _normalize_ratings_batch(ratings, used_hint=used_hint)
     if not validated_entries:
@@ -514,12 +525,24 @@ async def apply_word_ratings(
         card_row = cards_by_word_id.get(word_id)
         if card_row is None:
             continue
+        state_before = CARD_STATE_NEW if is_new_card(card_row) else int(card_row.state)
         review_card(
             card_row,
             effective_rating,
             used_hint=False,
             now=now_utc,
             scheduler=active_scheduler,
+        )
+        db.add(
+            ReviewLog(
+                user_id=user_id,
+                word_id=card_row.word_id,
+                rating=int(effective_rating),
+                source=validated_source,
+                state_before=state_before,
+                state_after=int(card_row.state),
+                reviewed_at=now_utc,
+            ),
         )
         updated_any = True
         assert card_row.last_review is not None
@@ -544,6 +567,63 @@ async def apply_word_ratings(
     return results
 
 
+async def get_user_review_logs(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    source: ReviewSource | None = None,
+    word_id: int | None = None,
+    limit: int | None = None,
+) -> list[ReviewLog]:
+    """Fetch ``ReviewLog`` rows strictly for ``user_id`` with inclusive UTC bounds.
+
+    Validates timezone-aware ``since`` / ``until``, ``source``, ``word_id``, and ``limit``
+    before querying. Orders deterministically by ``reviewed_at DESC, id DESC`` and returns
+    ``[]`` when no rows match or when ``since > until``.
+    """
+    since_utc = _ensure_utc(since, field_name="since") if since is not None else None
+    until_utc = _ensure_utc(until, field_name="until") if until is not None else None
+    validated_source = _validate_review_source(source) if source is not None else None
+
+    validated_word_id: int | None = None
+    if word_id is not None:
+        validated_word_id = _validate_int_not_bool(word_id, field_name="word_id")
+
+    validated_limit: int | None = None
+    if limit is not None:
+        validated_limit = _validate_int_not_bool(limit, field_name="limit")
+        if validated_limit < 1:
+            raise ValueError(f"limit must be a positive integer, got {validated_limit}")
+
+    if since_utc is not None and until_utc is not None and since_utc > until_utc:
+        return []
+
+    if validated_word_id is not None and not (1 <= validated_word_id <= _PG_INT32_MAX):
+        return []
+
+    filters = [ReviewLog.user_id == user_id]
+    if since_utc is not None:
+        filters.append(ReviewLog.reviewed_at >= since_utc)
+    if until_utc is not None:
+        filters.append(ReviewLog.reviewed_at <= until_utc)
+    if validated_source is not None:
+        filters.append(ReviewLog.source == validated_source)
+    if validated_word_id is not None:
+        filters.append(ReviewLog.word_id == validated_word_id)
+
+    stmt = (
+        select(ReviewLog)
+        .where(*filters)
+        .order_by(ReviewLog.reviewed_at.desc(), ReviewLog.id.desc())
+    )
+    if validated_limit is not None:
+        stmt = stmt.limit(validated_limit)
+
+    return list((await db.execute(stmt)).scalars().all())
+
+
 __all__ = [
     "CARD_STATE_LEARNING",
     "CARD_STATE_NEW",
@@ -552,7 +632,9 @@ __all__ = [
     "HINT_MAX_RATING",
     "MAX_RATING",
     "MIN_RATING",
+    "VALID_REVIEW_SOURCES",
     "PriorityTier",
+    "ReviewSource",
     "SelectedWord",
     "WordRatingInput",
     "WordRatingResult",
@@ -561,6 +643,7 @@ __all__ = [
     "apply_word_ratings",
     "create_default_scheduler",
     "fsrs_card_to_orm",
+    "get_user_review_logs",
     "is_new_card",
     "orm_to_fsrs_card",
     "review_card",

@@ -20,7 +20,7 @@ from app.core.scoring import (
     count_overdue_active_cards,
     extract_fsrs_rating_counts,
 )
-from app.db.models import Attempt, Deck, TrainingSession, User, UserWordFSRS, Word
+from app.db.models import Attempt, Deck, ReviewLog, TrainingSession, User, UserWordFSRS, Word
 from app.schemas.stats import RADAR_AXIS_LABELS_UA, RADAR_AXIS_ORDER
 
 FIXED_NOW = datetime(2026, 5, 15, 12, 0, 0, tzinfo=UTC)
@@ -39,8 +39,7 @@ def test_vocab_score_empty_returns_zero() -> None:
 def test_vocab_score_handles_none_zero_and_caps_stability_at_21_days() -> None:
     # None and 0.0 contribute 0 effective words
     assert (
-        calculate_vocab_score([None, None, 0.0], good_or_easy_count_30d=0, total_reviews_30d=0)
-        == 0
+        calculate_vocab_score([None, None, 0.0], good_or_easy_count_30d=0, total_reviews_30d=0) == 0
     )
 
     # Stability > 21 days is capped at 1.0 effective word (same result as 21.0)
@@ -286,8 +285,7 @@ def test_count_active_days_respects_user_timezone_midnight_boundary() -> None:
     assert count_active_days(across_utc_midnight, timezone_name="UTC", now=FIXED_NOW) == 2
     assert count_active_days(across_utc_midnight, timezone_name="Europe/Kyiv", now=FIXED_NOW) == 1
     assert (
-        count_active_days(across_utc_midnight, timezone_name="America/New_York", now=FIXED_NOW)
-        == 1
+        count_active_days(across_utc_midnight, timezone_name="America/New_York", now=FIXED_NOW) == 1
     )
 
 
@@ -558,3 +556,474 @@ async def test_compute_user_radar_enforces_40_attempt_limit_30d_and_14d_windows(
     assert scores["writing"] == 0
     assert scores["listening"] == 0
     assert radar.weak_topics == []
+
+
+async def test_compute_user_radar_uses_review_log_for_30d_recall_combining_cards_and_session(
+    db_session: AsyncSession,
+) -> None:
+    user = User(telegram_id=USER_SCORING_ID, level="B1", timezone="UTC")
+    deck = Deck(owner_id=USER_SCORING_ID, title="Recall Deck", level="B1")
+    db_session.add_all([user, deck])
+    await db_session.flush()
+
+    word = Word(deck_id=deck.id, word_de="die Lösung", translation_ua="рішення", source="text")
+    db_session.add(word)
+    await db_session.flush()
+
+    card = UserWordFSRS(
+        user_id=USER_SCORING_ID,
+        word_id=word.id,
+        state=2,
+        stability=21.0,
+        difficulty=4.0,
+        due_at=FIXED_NOW + timedelta(days=7),
+        reps=5,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+    session = TrainingSession(
+        user_id=USER_SCORING_ID,
+        mode="mix",
+        total_exercises=1,
+        status="completed",
+        created_at=FIXED_NOW - timedelta(days=3),
+    )
+    db_session.add_all([card, session])
+    await db_session.flush()
+
+    # Legacy Attempt JSONB has rating=1 (0% recall) — must be superseded by review_log!
+    db_session.add(
+        Attempt(
+            session_id=session.id,
+            user_id=USER_SCORING_ID,
+            word_ids=[word.id],
+            exercise_type="translation",
+            level="B1",
+            grammar_topic="Relativsätze",
+            question_payload={"task_text": "q"},
+            user_answer="a",
+            is_correct=False,
+            grammar_score=50,
+            fsrs_ratings=[{"word_id": word.id, "fsrs_rating": 1}],
+            created_at=FIXED_NOW - timedelta(days=3),
+        ),
+    )
+
+    # 4 review_log entries in [cutoff_30d, FIXED_NOW] across both cards & session:
+    # ratings 3 (cards), 4 (session), 3 (cards), 2 (session) -> 3/4 Good/Easy = 0.75 recall
+    db_session.add_all(
+        [
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word.id,
+                rating=3,
+                source="cards",
+                state_before=0,
+                state_after=1,
+                reviewed_at=FIXED_NOW - timedelta(days=25),
+            ),
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word.id,
+                rating=4,
+                source="session",
+                state_before=1,
+                state_after=2,
+                reviewed_at=FIXED_NOW - timedelta(days=10),
+            ),
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word.id,
+                rating=3,
+                source="cards",
+                state_before=2,
+                state_after=2,
+                reviewed_at=FIXED_NOW - timedelta(days=2),
+            ),
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word.id,
+                rating=2,
+                source="session",
+                state_before=2,
+                state_after=2,
+                reviewed_at=FIXED_NOW - timedelta(days=1),
+            ),
+        ],
+    )
+    await db_session.flush()
+
+    radar = await compute_user_radar(db_session, USER_SCORING_ID, now=FIXED_NOW)
+    scores = radar.scores_by_axis()
+
+    # 1 mastered word -> volume_part = (1/1500)**0.5; recall_part = 3/4 = 0.75
+    expected_vocab = round(100 * (0.75 * ((1.0 / 1500.0) ** 0.5) + 0.25 * 0.75))
+    assert scores["vocab"] == expected_vocab
+
+
+async def test_compute_user_radar_falls_back_to_attempt_fsrs_ratings_when_no_30d_review_logs(
+    db_session: AsyncSession,
+) -> None:
+    user = User(telegram_id=USER_SCORING_ID, level="B1", timezone="UTC")
+    deck = Deck(owner_id=USER_SCORING_ID, title="Fallback Deck", level="B1")
+    db_session.add_all([user, deck])
+    await db_session.flush()
+
+    word = Word(deck_id=deck.id, word_de="das Ziel", translation_ua="мета", source="text")
+    db_session.add(word)
+    await db_session.flush()
+
+    card = UserWordFSRS(
+        user_id=USER_SCORING_ID,
+        word_id=word.id,
+        state=2,
+        stability=21.0,
+        difficulty=4.0,
+        due_at=FIXED_NOW + timedelta(days=7),
+        reps=3,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=2),
+    )
+    session = TrainingSession(
+        user_id=USER_SCORING_ID,
+        mode="mix",
+        total_exercises=1,
+        status="completed",
+        created_at=FIXED_NOW - timedelta(days=5),
+    )
+    db_session.add_all([card, session])
+    await db_session.flush()
+
+    # Attempt inside 30d window with 1/2 Good/Easy = 0.5 recall
+    db_session.add(
+        Attempt(
+            session_id=session.id,
+            user_id=USER_SCORING_ID,
+            word_ids=[word.id],
+            exercise_type="translation",
+            level="B1",
+            grammar_topic="Passiv",
+            question_payload={"task_text": "q"},
+            user_answer="a",
+            is_correct=True,
+            grammar_score=80,
+            fsrs_ratings=[
+                {"word_id": word.id, "fsrs_rating": 4},
+                {"word_id": word.id, "fsrs_rating": 1},
+            ],
+            created_at=FIXED_NOW - timedelta(days=5),
+        ),
+    )
+
+    # Out-of-window review_log rows (older than 30d and in the future) must NOT suppress fallback
+    db_session.add_all(
+        [
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word.id,
+                rating=1,
+                source="cards",
+                state_before=0,
+                state_after=1,
+                reviewed_at=FIXED_NOW - timedelta(days=30, seconds=1),
+            ),
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word.id,
+                rating=1,
+                source="cards",
+                state_before=1,
+                state_after=1,
+                reviewed_at=FIXED_NOW + timedelta(seconds=1),
+            ),
+        ],
+    )
+    await db_session.flush()
+
+    radar = await compute_user_radar(db_session, USER_SCORING_ID, now=FIXED_NOW)
+    scores = radar.scores_by_axis()
+
+    expected_vocab = round(100 * (0.75 * ((1.0 / 1500.0) ** 0.5) + 0.25 * 0.5))
+    assert scores["vocab"] == expected_vocab
+
+
+async def test_compute_user_radar_combines_cards_and_attempts_for_14d_active_days_deduped(
+    db_session: AsyncSession,
+) -> None:
+    # Europe/Kyiv in May is UTC+3 (EEST)
+    user = User(telegram_id=USER_SCORING_ID, level="A2", timezone="Europe/Kyiv")
+    deck = Deck(owner_id=USER_SCORING_ID, title="Consistency Deck", level="A2")
+    db_session.add_all([user, deck])
+    await db_session.flush()
+
+    word = Word(deck_id=deck.id, word_de="die Übung", translation_ua="вправа", source="text")
+    db_session.add(word)
+    await db_session.flush()
+
+    card = UserWordFSRS(
+        user_id=USER_SCORING_ID,
+        word_id=word.id,
+        state=2,
+        stability=10.5,
+        difficulty=5.0,
+        due_at=FIXED_NOW + timedelta(days=5),
+        reps=4,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=1),
+    )
+    session = TrainingSession(
+        user_id=USER_SCORING_ID,
+        mode="mix",
+        total_exercises=1,
+        status="completed",
+        created_at=datetime(2026, 5, 13, 22, 30, 0, tzinfo=UTC),
+    )
+    db_session.add_all([card, session])
+    await db_session.flush()
+
+    # Local Kyiv day 2026-05-14:
+    # - Attempt at 2026-05-13 22:30 UTC == 2026-05-14 01:30 Europe/Kyiv
+    # - ReviewLog (cards) at 2026-05-14 08:00 UTC == 2026-05-14 11:00 Europe/Kyiv
+    # - ReviewLog (session) at 2026-05-14 18:00 UTC == 2026-05-14 21:00 Europe/Kyiv
+    # All three fall on ONE local Kyiv day (2026-05-14) -> must NOT double count!
+    db_session.add(
+        Attempt(
+            session_id=session.id,
+            user_id=USER_SCORING_ID,
+            word_ids=[word.id],
+            exercise_type="translation",
+            level="A2",
+            grammar_topic="Perfekt",
+            question_payload={"task_text": "q"},
+            user_answer="a",
+            is_correct=True,
+            grammar_score=100,
+            fsrs_ratings=[{"word_id": word.id, "fsrs_rating": 3}],
+            created_at=datetime(2026, 5, 13, 22, 30, 0, tzinfo=UTC),
+        ),
+    )
+    db_session.add_all(
+        [
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word.id,
+                rating=3,
+                source="cards",
+                state_before=1,
+                state_after=2,
+                reviewed_at=datetime(2026, 5, 14, 8, 0, 0, tzinfo=UTC),
+            ),
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word.id,
+                rating=4,
+                source="session",
+                state_before=2,
+                state_after=2,
+                reviewed_at=datetime(2026, 5, 14, 18, 0, 0, tzinfo=UTC),
+            ),
+            # 3 additional cards-only days with zero Attempts -> raises active days to 4!
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word.id,
+                rating=3,
+                source="cards",
+                state_before=0,
+                state_after=1,
+                reviewed_at=datetime(2026, 5, 10, 9, 0, 0, tzinfo=UTC),
+            ),
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word.id,
+                rating=4,
+                source="cards",
+                state_before=1,
+                state_after=2,
+                reviewed_at=datetime(2026, 5, 11, 9, 0, 0, tzinfo=UTC),
+            ),
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word.id,
+                rating=3,
+                source="cards",
+                state_before=2,
+                state_after=2,
+                reviewed_at=datetime(2026, 5, 12, 9, 0, 0, tzinfo=UTC),
+            ),
+        ],
+    )
+    await db_session.flush()
+
+    radar = await compute_user_radar(db_session, USER_SCORING_ID, now=FIXED_NOW)
+    scores = radar.scores_by_axis()
+
+    # 4 distinct local Kyiv days (May 10, 11, 12, 14), 0 overdue out of 1 active card
+    expected_consistency = round(100 * (0.6 * (4.0 / 12.0) + 0.4 * 1.0))
+    assert scores["consistency"] == expected_consistency
+
+
+async def test_compute_user_radar_review_log_boundaries_future_cutoff_and_user_isolation(
+    db_session: AsyncSession,
+) -> None:
+    user_b_id = USER_SCORING_ID + 1
+    user_a = User(telegram_id=USER_SCORING_ID, level="B1", timezone="UTC")
+    user_b = User(telegram_id=user_b_id, level="B1", timezone="UTC")
+    deck_a = Deck(owner_id=USER_SCORING_ID, title="Deck A", level="B1")
+    deck_b = Deck(owner_id=user_b_id, title="Deck B", level="B1")
+    db_session.add_all([user_a, user_b, deck_a, deck_b])
+    await db_session.flush()
+
+    word_a = Word(deck_id=deck_a.id, word_de="der Wald", translation_ua="ліс", source="text")
+    word_b = Word(deck_id=deck_b.id, word_de="die Wiese", translation_ua="луг", source="text")
+    db_session.add_all([word_a, word_b])
+    await db_session.flush()
+
+    db_session.add_all(
+        [
+            UserWordFSRS(
+                user_id=USER_SCORING_ID,
+                word_id=word_a.id,
+                state=2,
+                stability=21.0,
+                difficulty=4.0,
+                due_at=FIXED_NOW + timedelta(days=5),
+                reps=2,
+                lapses=0,
+                last_review=FIXED_NOW - timedelta(days=1),
+            ),
+            UserWordFSRS(
+                user_id=user_b_id,
+                word_id=word_b.id,
+                state=2,
+                stability=21.0,
+                difficulty=4.0,
+                due_at=FIXED_NOW + timedelta(days=5),
+                reps=5,
+                lapses=0,
+                last_review=FIXED_NOW,
+            ),
+        ],
+    )
+
+    cutoff_30d = FIXED_NOW - timedelta(days=30)
+    cutoff_14d = FIXED_NOW - timedelta(days=14)
+
+    db_session.add_all(
+        [
+            # User A: exact cutoff_30d (included in 30d recall, rating=3)
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word_a.id,
+                rating=3,
+                source="cards",
+                state_before=0,
+                state_after=1,
+                reviewed_at=cutoff_30d,
+            ),
+            # User A: 1s before cutoff_30d (excluded from 30d recall)
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word_a.id,
+                rating=1,
+                source="cards",
+                state_before=0,
+                state_after=1,
+                reviewed_at=cutoff_30d - timedelta(seconds=1),
+            ),
+            # User A: exact cutoff_14d (included in 14d active days & 30d recall, rating=1)
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word_a.id,
+                rating=1,
+                source="cards",
+                state_before=1,
+                state_after=1,
+                reviewed_at=cutoff_14d,
+            ),
+            # User A: 1s before cutoff_14d (out of 14d active days, inside 30d recall, rating=4)
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word_a.id,
+                rating=4,
+                source="cards",
+                state_before=1,
+                state_after=2,
+                reviewed_at=cutoff_14d - timedelta(seconds=1),
+            ),
+            # User A: exact now_utc (included in 14d active days & 30d recall, rating=4)
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word_a.id,
+                rating=4,
+                source="session",
+                state_before=2,
+                state_after=2,
+                reviewed_at=FIXED_NOW,
+            ),
+            # User A: 1s in the future (excluded from both 30d recall & 14d active days)
+            ReviewLog(
+                user_id=USER_SCORING_ID,
+                word_id=word_a.id,
+                rating=1,
+                source="cards",
+                state_before=2,
+                state_after=3,
+                reviewed_at=FIXED_NOW + timedelta(seconds=1),
+            ),
+            # User B: lots of logs on different days -> must NEVER affect User A
+            ReviewLog(
+                user_id=user_b_id,
+                word_id=word_b.id,
+                rating=1,
+                source="cards",
+                state_before=0,
+                state_after=1,
+                reviewed_at=FIXED_NOW - timedelta(days=2),
+            ),
+            ReviewLog(
+                user_id=user_b_id,
+                word_id=word_b.id,
+                rating=1,
+                source="cards",
+                state_before=1,
+                state_after=1,
+                reviewed_at=FIXED_NOW - timedelta(days=3),
+            ),
+            ReviewLog(
+                user_id=user_b_id,
+                word_id=word_b.id,
+                rating=1,
+                source="cards",
+                state_before=1,
+                state_after=1,
+                reviewed_at=FIXED_NOW - timedelta(days=4),
+            ),
+        ],
+    )
+    await db_session.flush()
+
+    radar_a = await compute_user_radar(db_session, USER_SCORING_ID, now=FIXED_NOW)
+    scores_a = radar_a.scores_by_axis()
+
+    # Included in 30d recall for User A:
+    # - cutoff_30d (rating=3, good)
+    # - cutoff_14d - 1s (rating=4, good)
+    # - cutoff_14d (rating=1, bad)
+    # - FIXED_NOW (rating=4, good)
+    # Total = 4, Good/Easy = 3 -> recall = 0.75
+    expected_vocab_a = round(100 * (0.75 * ((1.0 / 1500.0) ** 0.5) + 0.25 * 0.75))
+    assert scores_a["vocab"] == expected_vocab_a
+
+    # Included in 14d active days for User A: cutoff_14d (May 1) and FIXED_NOW (May 15) = 2 days
+    expected_consistency_a = round(100 * (0.6 * (2.0 / 12.0) + 0.4 * 1.0))
+    assert scores_a["consistency"] == expected_consistency_a
+
+    # Completely unknown user C still gets 0 across all axes despite User A & B having logs
+    radar_c = await compute_user_radar(db_session, USER_SCORING_ID + 999, now=FIXED_NOW)
+    assert radar_c.scores_by_axis() == {
+        "vocab": 0,
+        "grammar": 0,
+        "consistency": 0,
+        "writing": 0,
+        "listening": 0,
+    }

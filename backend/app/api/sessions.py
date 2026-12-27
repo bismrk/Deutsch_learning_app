@@ -653,6 +653,7 @@ async def submit_session_answer(
                 user_id,
                 raw_rating_inputs,
                 used_hint=effective_used_hint,
+                source="session",
                 now=now,
             )
 

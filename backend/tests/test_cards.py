@@ -28,7 +28,7 @@ from app.core.cards_service import (
 )
 from app.core.fsrs_engine import review_card
 from app.db.base import get_db
-from app.db.models import Attempt, Deck, TrainingSession, User, UserWordFSRS, Word
+from app.db.models import Attempt, Deck, ReviewLog, TrainingSession, User, UserWordFSRS, Word
 from app.db.users import DEFAULT_DECK_LEVEL, DEFAULT_DECK_TITLE
 from app.main import create_app
 from app.schemas.cards import (
@@ -2851,3 +2851,144 @@ async def test_get_next_card_returns_translation_en_with_null_and_user_isolation
     # Invalid/missing auth still returns 401
     resp_unauth = await cards_client.get("/api/cards/next")
     assert resp_unauth.status_code == 401
+
+
+async def test_card_review_writes_review_log_with_source_cards_and_state_transitions(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_with_deck(db_session, USER_A_ID)
+    w_a, card_a = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="die Brücke",
+        translation_ua="міст",
+        part_of_speech="noun",
+        state=0,
+        reps=0,
+        due_at=FIXED_NOW,
+    )
+    await db_session.commit()
+
+    headers_a = build_tma_headers(USER_A_ID)
+
+    # 1. Review new card with Easy (4) -> state_before=0, state_after=2 (Review), source="cards"
+    resp_1 = await cards_client.post(
+        f"/api/cards/{w_a.id}/review",
+        json={"rating": 4},
+        headers=headers_a,
+    )
+    assert resp_1.status_code == 200
+    body_1 = resp_1.json()
+    assert body_1["rating"] == 4
+    assert body_1["state"] == 2
+
+    # 2. Second review on the same card with Again (1) -> state_before=2, state_after=3 (Relearning)
+    resp_2 = await cards_client.post(
+        f"/api/cards/{w_a.id}/review",
+        json={"rating": 1},
+        headers=headers_a,
+    )
+    assert resp_2.status_code == 200
+    body_2 = resp_2.json()
+    assert body_2["rating"] == 1
+    assert body_2["state"] == 3
+
+    logs = (
+        (
+            await db_session.execute(
+                select(ReviewLog)
+                .where(ReviewLog.user_id == USER_A_ID)
+                .order_by(ReviewLog.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(logs) == 2
+
+    assert logs[0].word_id == w_a.id
+    assert logs[0].rating == 4
+    assert logs[0].source == "cards"
+    assert logs[0].state_before == 0
+    assert logs[0].state_after == 2
+    assert logs[0].reviewed_at == FIXED_NOW
+
+    assert logs[1].word_id == w_a.id
+    assert logs[1].rating == 1
+    assert logs[1].source == "cards"
+    assert logs[1].state_before == 2
+    assert logs[1].state_after == 3
+    assert logs[1].reviewed_at == FIXED_NOW
+
+
+async def test_readonly_card_endpoints_previews_and_invalid_review_ids_never_write_review_log(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_with_deck(db_session, USER_A_ID)
+    _, deck_b = await _seed_user_with_deck(db_session, USER_B_ID)
+
+    w_a_upcoming, card_a_upcoming = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="der Hafen",
+        translation_ua="порт",
+        part_of_speech="noun",
+        state=2,
+        stability=10.0,
+        difficulty=5.0,
+        reps=3,
+        lapses=0,
+        last_review=FIXED_NOW - timedelta(days=2),
+        due_at=FIXED_NOW + timedelta(days=8),
+    )
+    w_b, _ = await _add_word_card(
+        db_session,
+        user_id=USER_B_ID,
+        deck_id=deck_b.id,
+        word_de="das Schiff",
+        translation_ua="корабель",
+        part_of_speech="noun",
+        state=0,
+        reps=0,
+        due_at=FIXED_NOW,
+    )
+    await db_session.commit()
+
+    headers_a = build_tma_headers(USER_A_ID)
+
+    # Read-only build_interval_previews
+    previews = build_interval_previews(card_a_upcoming, now=FIXED_NOW)
+    assert len(previews) == 4
+
+    # Read-only GET /api/cards/categories and /api/cards/next (with practice_ahead & category)
+    resp_cats = await cards_client.get("/api/cards/categories", headers=headers_a)
+    assert resp_cats.status_code == 200
+
+    resp_next_empty = await cards_client.get("/api/cards/next", headers=headers_a)
+    assert resp_next_empty.status_code == 200
+    assert resp_next_empty.json()["card"] is None
+
+    resp_practice_ahead = await cards_client.get(
+        "/api/cards/next",
+        headers=headers_a,
+        params={"practice_ahead": "true", "category": "noun"},
+    )
+    assert resp_practice_ahead.status_code == 200
+    assert resp_practice_ahead.json()["card"]["word_id"] == w_a_upcoming.id
+    assert resp_practice_ahead.json()["is_practice_ahead"] is True
+
+    # Foreign word_id, non-existent word_id, and out-of-int32 word_id must NOT write review_log
+    for bad_word_id in (w_b.id, 999_999_991, 2_147_483_648, 0):
+        resp_err = await cards_client.post(
+            f"/api/cards/{bad_word_id}/review",
+            json={"rating": 3},
+            headers=headers_a,
+        )
+        assert resp_err.status_code in (404, 422)
+
+    all_logs = (await db_session.execute(select(ReviewLog))).scalars().all()
+    assert all_logs == []

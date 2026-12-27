@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Attempt, User, UserWordFSRS
+from app.db.models import Attempt, ReviewLog, User, UserWordFSRS
 from app.schemas.stats import (
     RADAR_AXIS_LABELS_UA,
     RadarAxis,
@@ -183,8 +183,7 @@ def calculate_grammar_score(attempts: Sequence[GrammarAttemptInput]) -> int:
         return 0
 
     weighted_scores = [
-        attempt.grammar_score * LEVEL_WEIGHTS.get(attempt.level, 0.0)
-        for attempt in recent
+        attempt.grammar_score * LEVEL_WEIGHTS.get(attempt.level, 0.0) for attempt in recent
     ]
     base_grammar = sum(weighted_scores) / max(1, len(weighted_scores))
 
@@ -460,9 +459,29 @@ async def compute_user_radar(
         )
     ).all()
 
-    good_or_easy_30d, total_reviews_30d = extract_fsrs_rating_counts(
-        [row.fsrs_ratings for row in recent_rows],
-    )
+    review_log_rows = (
+        await db.execute(
+            select(
+                ReviewLog.rating,
+                ReviewLog.reviewed_at,
+            )
+            .where(
+                ReviewLog.user_id == user_id,
+                ReviewLog.reviewed_at >= cutoff_30d,
+                ReviewLog.reviewed_at <= now_utc,
+            )
+            .order_by(ReviewLog.reviewed_at.desc(), ReviewLog.id.desc()),
+        )
+    ).all()
+
+    if review_log_rows:
+        total_reviews_30d = len(review_log_rows)
+        good_or_easy_30d = sum(1 for row in review_log_rows if row.rating >= VOCAB_GOOD_RATING_MIN)
+    else:
+        good_or_easy_30d, total_reviews_30d = extract_fsrs_rating_counts(
+            [row.fsrs_ratings for row in recent_rows],
+        )
+
     vocab_score = calculate_vocab_score(
         card_stabilities,
         good_or_easy_count_30d=good_or_easy_30d,
@@ -470,8 +489,12 @@ async def compute_user_radar(
     )
 
     rows_14d = [row for row in recent_rows if _ensure_utc(row.created_at) >= cutoff_14d]
+    logs_14d = [row for row in review_log_rows if _ensure_utc(row.reviewed_at) >= cutoff_14d]
     active_days_14d = count_active_days(
-        [row.created_at for row in rows_14d],
+        [
+            *[row.created_at for row in rows_14d],
+            *[row.reviewed_at for row in logs_14d],
+        ],
         timezone_name=timezone_name,
         now=now_utc,
     )
