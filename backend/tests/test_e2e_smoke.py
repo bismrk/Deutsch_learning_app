@@ -32,6 +32,7 @@ from app.schemas.exercises import (
     ExerciseEvaluation,
     ExerciseType,
     GeneratedExercise,
+    GeneratedExerciseBatch,
     WordRating,
 )
 
@@ -50,6 +51,7 @@ _LEVEL_RE = re.compile(r"- level:\s*(A1|A2|B1)")
 _TOPIC_RE = re.compile(r"- grammar_topic:\s*(.+)")
 _WORD_IDS_RE = re.compile(r"- expected target_word_ids:\s*(\[[^\]]*\])")
 _WORD_LINE_RE = re.compile(r"- id=(\d+)\s*\|\s*word_de=([^|]+?)\s*\|\s*translation_ua=")
+_SLOT_SPLIT_RE = re.compile(r"(?=^Слот \d+:)", re.MULTILINE)
 
 
 def _build_tma_headers(
@@ -123,6 +125,18 @@ class DeterministicSmokeLLM:
             self.generation_calls += 1
             return self._build_exercise(prompt_text, self.generation_calls)
 
+        if response_model is GeneratedExerciseBatch:
+            self.generation_calls += 1
+            slot_chunks = [
+                chunk for chunk in _SLOT_SPLIT_RE.split(prompt_text) if chunk.startswith("Слот ")
+            ]
+            assert slot_chunks, "Expected slot sections in batch generation prompt"
+            exercises = [
+                self._build_exercise(slot_text, idx)
+                for idx, slot_text in enumerate(slot_chunks, start=1)
+            ]
+            return GeneratedExerciseBatch(exercises=exercises)
+
         if response_model is ExerciseEvaluation:
             self.evaluation_calls += 1
             return self._build_evaluation(prompt_text, self.evaluation_calls)
@@ -174,9 +188,7 @@ class DeterministicSmokeLLM:
             for match in _WORD_LINE_RE.finditer(prompt_text)
         ]
         grammar_score = (
-            self.evaluation_scores[idx - 1]
-            if idx - 1 < len(self.evaluation_scores)
-            else 85
+            self.evaluation_scores[idx - 1] if idx - 1 < len(self.evaluation_scores) else 85
         )
         word_ratings = [
             WordRating(
@@ -294,8 +306,10 @@ async def test_mvp_full_e2e_smoke_flow(
         assert me_tma_resp.json()["telegram_id"] == USER_A_ID
 
         decks_a = (
-            await db_session.execute(select(Deck).where(Deck.owner_id == USER_A_ID))
-        ).scalars().all()
+            (await db_session.execute(select(Deck).where(Deck.owner_id == USER_A_ID)))
+            .scalars()
+            .all()
+        )
         assert len(decks_a) == 1
         assert decks_a[0].title == DEFAULT_DECK_TITLE
 
@@ -425,13 +439,17 @@ async def test_mvp_full_e2e_smoke_flow(
         assert expected_hard.stability < expected_easy.stability
 
         fsrs_cards_1 = (
-            await db_session.execute(
-                select(UserWordFSRS).where(
-                    UserWordFSRS.user_id == USER_A_ID,
-                    UserWordFSRS.word_id.in_(attempt_1_word_ids),
-                ),
+            (
+                await db_session.execute(
+                    select(UserWordFSRS).where(
+                        UserWordFSRS.user_id == USER_A_ID,
+                        UserWordFSRS.word_id.in_(attempt_1_word_ids),
+                    ),
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         assert len(fsrs_cards_1) == len(attempt_1_word_ids)
         for card in fsrs_cards_1:
             assert card.reps == 1
@@ -457,12 +475,10 @@ async def test_mvp_full_e2e_smoke_flow(
         assert answer_2_data["summary"]["total_exercises"] == 2
         assert answer_2_data["summary"]["correct_count"] == 2
         assert answer_2_data["summary"]["avg_grammar_score"] == pytest.approx(87.5)
-        assert all(
-            item["fsrs_rating"] == 4 for item in answer_2_data["evaluation"]["word_ratings"]
-        )
+        assert all(item["fsrs_rating"] == 4 for item in answer_2_data["evaluation"]["word_ratings"])
 
-        # Confirm mocked LLM was called (2 generations + 2 evaluations), zero external network calls
-        assert fake_llm.generation_calls == 2
+        # Confirm mocked LLM was called (1 batch generation + 2 evaluations), zero network calls
+        assert fake_llm.generation_calls == 1
         assert fake_llm.evaluation_calls == 2
 
         # 7. Updated GET /api/stats/radar reflects completed attempts & FSRS progress

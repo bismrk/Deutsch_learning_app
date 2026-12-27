@@ -30,10 +30,12 @@ from app.core.llm_service import LLMInvalidResponseError, LLMUnavailableError
 from app.core.prompts import GRAMMAR_TOPICS
 from app.core.rate_limit import check_and_increment_llm_quota
 from app.core.sessions_service import (
+    EXERCISE_GENERATION_BATCH_SIZE,
     apply_hint_anticheat_to_evaluation,
     build_session_summary,
     choose_grammar_topic,
     choose_next_exercise_type,
+    plan_session_exercises,
 )
 from app.db.base import create_async_db_engine, create_session_factory, get_db
 from app.db.models import Attempt, Deck, TrainingSession, User, UserWordFSRS, Word
@@ -45,6 +47,7 @@ from app.schemas.exercises import (
     ExerciseEvaluation,
     ExerciseType,
     GeneratedExercise,
+    GeneratedExerciseBatch,
     WordRating,
 )
 from app.schemas.sessions import SessionAnswerRequest, SessionStartRequest
@@ -62,6 +65,7 @@ _LEVEL_RE = re.compile(r"- level:\s*(A1|A2|B1)")
 _TOPIC_RE = re.compile(r"- grammar_topic:\s*(.+)")
 _WORD_IDS_RE = re.compile(r"- expected target_word_ids:\s*(\[[^\]]*\])")
 _WORD_LINE_RE = re.compile(r"- id=(\d+)\s*\|\s*word_de=([^|]+?)\s*\|\s*translation_ua=")
+_SLOT_SPLIT_RE = re.compile(r"(?=^Слот \d+:)", re.MULTILINE)
 
 
 def build_tma_headers(
@@ -132,6 +136,10 @@ class FakeLLMService:
     evaluation_script: list[dict[str, Any]] = field(default_factory=list)
     extra_rating_word_ids: list[int] = field(default_factory=list)
     custom_rating_override: int | None = None
+    batch_drop_last: bool = False
+    batch_duplicate_last: bool = False
+    batch_type_override_at: dict[int, ExerciseType] = field(default_factory=dict)
+    batch_hallucinate_word_ids: list[int] | None = None
 
     async def generate_structured(
         self,
@@ -163,6 +171,11 @@ class FakeLLMService:
             self.generation_counter += 1
             return self._build_generated_exercise(prompt_text, self.generation_counter)
 
+        if response_model is GeneratedExerciseBatch:
+            if self.generation_errors:
+                raise self.generation_errors.pop(0)
+            return self._build_generated_batch(prompt_text)
+
         if response_model is ExerciseEvaluation:
             if self.evaluation_errors:
                 raise self.evaluation_errors.pop(0)
@@ -171,16 +184,54 @@ class FakeLLMService:
 
         raise AssertionError(f"Unexpected response_model: {response_model!r}")
 
-    def _build_generated_exercise(self, prompt_text: str, index: int) -> GeneratedExercise:
+    def _build_generated_batch(self, prompt_text: str) -> GeneratedExerciseBatch:
+        slot_chunks = [
+            chunk for chunk in _SLOT_SPLIT_RE.split(prompt_text) if chunk.startswith("Слот ")
+        ]
+        assert slot_chunks, "Expected slot sections in batch generation user prompt"
+
+        exercises: list[GeneratedExercise] = []
+        for slot_idx, slot_text in enumerate(slot_chunks):
+            self.generation_counter += 1
+            override_type = self.batch_type_override_at.get(slot_idx)
+            exercise = self._build_generated_exercise(
+                slot_text,
+                self.generation_counter,
+                override_type=override_type,
+            )
+            if self.batch_hallucinate_word_ids is not None:
+                exercise = exercise.model_copy(
+                    update={"target_word_ids": list(self.batch_hallucinate_word_ids)},
+                )
+            exercises.append(exercise)
+
+        if self.batch_drop_last and len(exercises) > 1:
+            exercises.pop()
+        elif self.batch_duplicate_last and exercises:
+            exercises.append(exercises[-1])
+
+        return GeneratedExerciseBatch(exercises=exercises)
+
+    def _build_generated_exercise(
+        self,
+        prompt_text: str,
+        index: int,
+        *,
+        override_type: ExerciseType | None = None,
+    ) -> GeneratedExercise:
         ex_type_match = _EXERCISE_TYPE_RE.search(prompt_text)
         level_match = _LEVEL_RE.search(prompt_text)
         topic_match = _TOPIC_RE.search(prompt_text)
         ids_match = _WORD_IDS_RE.search(prompt_text)
 
         exercise_type: ExerciseType = (
-            ex_type_match.group(1)  # type: ignore[assignment]
-            if ex_type_match
-            else "translation"
+            override_type
+            if override_type is not None
+            else (
+                ex_type_match.group(1)  # type: ignore[assignment]
+                if ex_type_match
+                else "translation"
+            )
         )
         level = level_match.group(1) if level_match else "A1"
         grammar_topic = topic_match.group(1).strip() if topic_match else "Präsens"
@@ -696,15 +747,23 @@ async def test_full_5_exercise_lifecycle_alternation_hiding_and_summary(
     assert "SECRET_REF_" not in start_resp.text
     assert "SECRET_HINT_UA_" not in start_resp.text
 
-    # DB attempt stores full payload including hidden reference_answer & hint_ua
-    first_attempt_db = (
-        await db_session.execute(
-            select(Attempt).where(Attempt.id == start_body["attempt_id"]),
+    # DB stores all 5 pre-generated attempts in slot order with hidden reference_answer & hint_ua
+    seeded_attempts_db = (
+        (
+            await db_session.execute(
+                select(Attempt).where(Attempt.session_id == session_id).order_by(Attempt.id.asc()),
+            )
         )
-    ).scalar_one()
-    assert "reference_answer" in first_attempt_db.question_payload
-    assert "hint_ua" in first_attempt_db.question_payload
-    assert first_attempt_db.user_answer is None
+        .scalars()
+        .all()
+    )
+    assert len(seeded_attempts_db) == 5
+    assert seeded_attempts_db[0].id == start_body["attempt_id"]
+    for attempt_row in seeded_attempts_db:
+        assert "reference_answer" in attempt_row.question_payload
+        assert "hint_ua" in attempt_row.question_payload
+        assert attempt_row.user_answer is None
+        assert attempt_row.used_hint is False
 
     exercise_types: list[str] = [start_body["exercise"]["exercise_type"]]
     exercise_topics: list[str] = [start_body["exercise"]["grammar_topic"]]
@@ -767,8 +826,24 @@ async def test_full_5_exercise_lifecycle_alternation_hiding_and_summary(
     # Step 2 (score 50) was worse than step 4 (score 60)
     assert summary["weak_topics"] == [exercise_topics[1], exercise_topics[3]]
 
-    # Exact LLM call count: 1 start + 4*(eval+gen) + 1 final eval = 10
-    assert len(fake_llm.calls) == 10
+    # Exact LLM call count: 1 batch /start + 5 /answer evaluations = 6 (saved 4 calls vs legacy 10)
+    assert len(fake_llm.calls) == 6
+    assert [call.response_model for call in fake_llm.calls] == [
+        GeneratedExerciseBatch,
+        ExerciseEvaluation,
+        ExerciseEvaluation,
+        ExerciseEvaluation,
+        ExerciseEvaluation,
+        ExerciseEvaluation,
+    ]
+    user_after_set = (
+        await db_session.execute(
+            select(User)
+            .where(User.telegram_id == USER_A_ID)
+            .execution_options(populate_existing=True),
+        )
+    ).scalar_one()
+    assert user_after_set.daily_llm_calls == 6
 
     # Active session is now gone (404)
     active_after = await sessions_client.get("/api/sessions/active", headers=headers)
@@ -1208,7 +1283,8 @@ async def test_daily_llm_quota_429_on_start_and_answer_without_losing_progress(
         assert sessions_count == []
 
     # 2. Now allow daily_llm_limit = 2 starting from 0 calls:
-    # start takes 1 call (1/2); answer #1 on a 2-exercise set needs 2 calls -> 429 rollback!
+    # start takes 1 batch call (1/2) pre-generating both exercises;
+    # answer #1 uses ONLY 1 call (2/2) -> 200; answer #2 needs 1 call -> 429 rollback!
     user = (
         await db_session.execute(select(User).where(User.telegram_id == USER_A_ID))
     ).scalar_one()
@@ -1226,19 +1302,30 @@ async def test_daily_llm_quota_429_on_start_and_answer_without_losing_progress(
         )
         assert resp_start.status_code == 201
         session_id = resp_start.json()["session_id"]
-        attempt_id = resp_start.json()["attempt_id"]
         assert len(fake_llm.calls) == 1
 
-        # Non-final answer requires 2 LLM calls (eval + next gen), but only 1 remains -> 429
-        resp_ans_429 = await client.post(
+        # Pre-generated answer #1 requires only 1 LLM call (evaluation) -> succeeds (2/2)
+        resp_ans_1 = await client.post(
             f"/api/sessions/{session_id}/answer",
             json={"user_answer": "Der Tisch ist neu."},
             headers=headers,
         )
-        assert resp_ans_429.status_code == 429
-        assert len(fake_llm.calls) == 1  # No wasted LLM call
+        assert resp_ans_1.status_code == 200
+        assert resp_ans_1.json()["status"] == "active"
+        attempt_2_id = resp_ans_1.json()["next_attempt_id"]
+        assert attempt_2_id is not None
+        assert len(fake_llm.calls) == 2
 
-        # Verify rollback: quota remains 1, attempt remains unfinished, active session intact
+        # Answer #2 needs 1 LLM call, but quota is now 2/2 -> 429 without calling LLM
+        resp_ans_429 = await client.post(
+            f"/api/sessions/{session_id}/answer",
+            json={"user_answer": "Der Stuhl ist alt."},
+            headers=headers,
+        )
+        assert resp_ans_429.status_code == 429
+        assert len(fake_llm.calls) == 2  # No wasted LLM call
+
+        # Verify rollback: quota remains 2, attempt #2 remains unfinished, active session intact
         refreshed_user = (
             await db_session.execute(
                 select(User)
@@ -1246,12 +1333,12 @@ async def test_daily_llm_quota_429_on_start_and_answer_without_losing_progress(
                 .execution_options(populate_existing=True),
             )
         ).scalar_one()
-        assert refreshed_user.daily_llm_calls == 1
+        assert refreshed_user.daily_llm_calls == 2
 
         refreshed_attempt = (
             await db_session.execute(
                 select(Attempt)
-                .where(Attempt.id == attempt_id)
+                .where(Attempt.id == attempt_2_id)
                 .execution_options(populate_existing=True),
             )
         ).scalar_one()
@@ -1259,7 +1346,7 @@ async def test_daily_llm_quota_429_on_start_and_answer_without_losing_progress(
 
         active_resp = await client.get("/api/sessions/active", headers=headers)
         assert active_resp.status_code == 200
-        assert active_resp.json()["attempt_id"] == attempt_id
+        assert active_resp.json()["attempt_id"] == attempt_2_id
 
     # 3. Single remaining quota call IS enough for a 1-exercise final answer (eval only)
     await seed_user_with_words(
@@ -1348,7 +1435,7 @@ async def test_llm_failures_rollback_cleanly_preserving_transactional_invariant(
     session_id = start_resp.json()["session_id"]
     attempt_1_id = start_resp.json()["attempt_id"]
 
-    # 4. Evaluation itself fails with LLMUnavailableError -> 503 with full rollback
+    # 4. Evaluation fails with LLMUnavailableError -> 503 with full rollback
     fake_llm.evaluation_errors.append(LLMUnavailableError("Provider 503 on evaluation"))
     fail_eval_503 = await sessions_client.post(
         f"/api/sessions/{session_id}/answer",
@@ -1357,43 +1444,33 @@ async def test_llm_failures_rollback_cleanly_preserving_transactional_invariant(
     )
     assert fail_eval_503.status_code == 503
 
-    # 5. Evaluation succeeds, but NEXT-exercise generation fails with LLMUnavailableError -> 503!
-    # The entire transaction MUST roll back so no active session lacks an unfinished attempt,
-    # and FSRS cards are NOT mutated prematurely.
-    fake_llm.generation_errors.append(LLMUnavailableError("Downstream 503 on next exercise"))
-    fail_next_503 = await sessions_client.post(
+    # 5. Evaluation fails with LLMInvalidResponseError -> 502 with full rollback
+    fake_llm.evaluation_errors.append(LLMInvalidResponseError("Invalid JSON on evaluation"))
+    fail_eval_502 = await sessions_client.post(
         f"/api/sessions/{session_id}/answer",
         json={"user_answer": "Das Fenster ist offen."},
         headers=headers,
     )
-    assert fail_next_503.status_code == 503
+    assert fail_eval_502.status_code == 502
 
-    # Also verify LLMInvalidResponseError on next-exercise generation -> 502 with full rollback
-    fake_llm.generation_errors.append(LLMInvalidResponseError("Invalid JSON on next exercise"))
-    fail_next_502 = await sessions_client.post(
-        f"/api/sessions/{session_id}/answer",
-        json={"user_answer": "Das Fenster ist offen."},
-        headers=headers,
-    )
-    assert fail_next_502.status_code == 502
-
-    # Check DB invariants after all rollbacks:
+    # Check DB invariants after all rollbacks: both pre-generated attempts stay untouched
     attempts_after = (
         (
             await db_session.execute(
                 select(Attempt)
                 .where(Attempt.session_id == session_id)
+                .order_by(Attempt.id.asc())
                 .execution_options(populate_existing=True),
             )
         )
         .scalars()
         .all()
     )
-    assert len(attempts_after) == 1
+    assert len(attempts_after) == 2
     assert attempts_after[0].id == attempt_1_id
-    assert attempts_after[0].user_answer is None
-    assert attempts_after[0].is_correct is None
-    assert attempts_after[0].fsrs_ratings is None
+    assert all(attempt.user_answer is None for attempt in attempts_after)
+    assert all(attempt.is_correct is None for attempt in attempts_after)
+    assert all(attempt.fsrs_ratings is None for attempt in attempts_after)
 
     cards_after = (
         (
@@ -1739,7 +1816,7 @@ async def test_start_and_answer_release_db_transaction_and_row_locks_during_llm_
             active_session_id_box["session_id"] = start_resp.json()["session_id"]
             active_session_id_box["attempt_id"] = start_resp.json()["attempt_id"]
 
-            # Answer #1 triggers 2 LLM calls: ExerciseEvaluation + GeneratedExercise
+            # Answer #1 triggers ONLY 1 LLM call: ExerciseEvaluation (next exercise pre-generated)
             ans_1 = await client.post(
                 f"/api/sessions/{active_session_id_box['session_id']}/answer",
                 json={"user_answer": "Der Zug fährt pünktlich ab."},
@@ -1758,11 +1835,10 @@ async def test_start_and_answer_release_db_transaction_and_row_locks_during_llm_
             assert ans_2.status_code == 200
             assert ans_2.json()["status"] == "completed"
 
-        # 1 (/start gen) + 2 (/answer #1 eval + gen) + 1 (/answer #2 eval) = 4 LLM calls verified
+        # 1 (/start batch gen) + 1 (/answer #1 eval) + 1 (/answer #2 eval) = 3 LLM calls verified
         assert [model for model, _, _ in observed_calls] == [
-            GeneratedExercise,
+            GeneratedExerciseBatch,
             ExerciseEvaluation,
-            GeneratedExercise,
             ExerciseEvaluation,
         ]
         assert all(in_tx is False and nowait_ok is True for _, in_tx, nowait_ok in observed_calls)
@@ -1879,8 +1955,8 @@ async def test_concurrent_answer_same_attempt_returns_200_and_409_without_double
                     select(User).where(User.telegram_id == USER_CONC_ANSWER_ID),
                 )
             ).scalar_one()
-            # 1 (/start) + 2 (winning /answer) = 3; losing 409 deducted 0 quota
-            assert user_row.daily_llm_calls == 3
+            # 1 (/start batch) + 1 (winning pre-generated /answer) = 2; losing 409 deducted 0 quota
+            assert user_row.daily_llm_calls == 2
     finally:
         async with session_factory() as cleanup_db:
             await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
@@ -1964,14 +2040,16 @@ async def test_abandon_during_answer_llm_causes_409_without_fsrs_or_quota_mutati
             attempts = (
                 (
                     await verify_db.execute(
-                        select(Attempt).where(Attempt.session_id == session_id),
+                        select(Attempt)
+                        .where(Attempt.session_id == session_id)
+                        .order_by(Attempt.id.asc()),
                     )
                 )
                 .scalars()
                 .all()
             )
-            assert len(attempts) == 1
-            assert attempts[0].user_answer is None
+            assert len(attempts) == 2
+            assert all(attempt.user_answer is None for attempt in attempts)
 
             cards = (
                 (
@@ -2141,7 +2219,7 @@ async def test_concurrent_start_same_user_returns_201_and_409_with_single_active
 
         async def _sync_starts(response_model: type[BaseModel], _call_index: int) -> None:
             nonlocal arrivals
-            assert response_model is GeneratedExercise
+            assert response_model is GeneratedExerciseBatch
             arrivals += 1
             if arrivals == 2:
                 both_in_gen.set()
@@ -2186,7 +2264,7 @@ async def test_concurrent_start_same_user_returns_201_and_409_with_single_active
                 .scalars()
                 .all()
             )
-            assert len(attempts_rows) == 1
+            assert len(attempts_rows) == 2
 
             user_row = (
                 await verify_db.execute(
@@ -2231,7 +2309,7 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
 
         # Part A: /start (daily_llm_limit=1) -> quota consumed concurrently during Phase 2
         async def _exhaust_start_quota(response_model: type[BaseModel], _call_index: int) -> None:
-            assert response_model is GeneratedExercise
+            assert response_model is GeneratedExerciseBatch
             async with session_factory() as racer_db:
                 await check_and_increment_llm_quota(
                     racer_db,
@@ -2272,7 +2350,7 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
             ).scalar_one()
             assert u_start.daily_llm_calls == 1
 
-        # Part B: /answer (daily_llm_limit=3; /start uses 1 -> 2 left; racer takes 1 during Phase 2)
+        # Part B: /answer (daily_llm_limit=2; /start uses 1 -> 1 left; racer takes 1 during Phase 2)
         racer_fired = False
 
         async def _exhaust_answer_quota(response_model: type[BaseModel], _call_index: int) -> None:
@@ -2283,7 +2361,7 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
                     await check_and_increment_llm_quota(
                         racer_db,
                         USER_CONC_QUOTA_ANSWER_ID,
-                        daily_limit=3,
+                        daily_limit=2,
                         today=FIXED_NOW,
                     )
                     await racer_db.commit()
@@ -2291,7 +2369,7 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
         app_answer = _create_multiconn_sessions_app(
             session_factory,
             HookedFakeLLMService(on_call=_exhaust_answer_quota),
-            daily_llm_limit=3,
+            daily_llm_limit=2,
         )
         headers_ans = build_tma_headers(USER_CONC_QUOTA_ANSWER_ID)
         async with AsyncClient(
@@ -2307,7 +2385,7 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
             sid = start_ok.json()["session_id"]
             aid = start_ok.json()["attempt_id"]
 
-            # Non-final /answer needs 2 quota slots; racer leaves only 1 -> Phase 3 rollback & 429
+            # Pre-generated /answer needs 1 quota slot; racer leaves 0 -> Phase 3 rollback & 429
             ans_429 = await client.post(
                 f"/api/sessions/{sid}/answer",
                 json={"user_answer": "Der Garten ist schön."},
@@ -2317,13 +2395,17 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
 
         async with session_factory() as verify_db:
             attempts = (
-                (await verify_db.execute(select(Attempt).where(Attempt.session_id == sid)))
+                (
+                    await verify_db.execute(
+                        select(Attempt).where(Attempt.session_id == sid).order_by(Attempt.id.asc()),
+                    )
+                )
                 .scalars()
                 .all()
             )
-            assert len(attempts) == 1
+            assert len(attempts) == 2
             assert attempts[0].id == aid
-            assert attempts[0].user_answer is None
+            assert all(attempt.user_answer is None for attempt in attempts)
 
             cards = (
                 (
@@ -2356,7 +2438,7 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
 async def test_phase_1_precheck_rejects_required_calls_2_with_1_remaining_without_llm_call(
     migrated_test_db_url: str,
 ) -> None:
-    """When only 1 quota call remains, non-final /answer rejects 429 in Phase 1 with 0 LLM calls."""
+    """When only 1 quota call remains, required_calls=2 rejects 429 in Phase 1 with 0 LLM calls."""
     engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
     session_factory = create_session_factory(engine)
     test_ids = (USER_CONC_PRECHECK_ID,)
@@ -2365,13 +2447,14 @@ async def test_phase_1_precheck_rejects_required_calls_2_with_1_remaining_withou
         async with session_factory() as setup_db:
             await setup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
             await setup_db.commit()
-            await seed_user_with_words(
+            _, words = await seed_user_with_words(
                 setup_db,
                 telegram_id=USER_CONC_PRECHECK_ID,
                 words_data=[("das Wasser", "вода"), ("das Brot", "хліб")],
-                daily_llm_calls=0,
+                daily_llm_calls=1,
                 llm_calls_reset_date=FIXED_NOW,
             )
+            seeded_word_ids = [w.id for w in words]
 
         fake_llm = FakeLLMService()
         test_app = _create_multiconn_sessions_app(session_factory, fake_llm, daily_llm_limit=2)
@@ -2381,23 +2464,65 @@ async def test_phase_1_precheck_rejects_required_calls_2_with_1_remaining_withou
             transport=ASGITransport(app=test_app),
             base_url="http://testserver",
         ) as client:
-            start_resp = await client.post(
+            # Case A: /start with total_exercises=12 requires 2 batch calls, only 1 left -> 429
+            start_429 = await client.post(
                 "/api/sessions/start",
-                json={"total_exercises": 2},
+                json={"total_exercises": 12},
                 headers=headers,
             )
-            assert start_resp.status_code == 201
-            assert len(fake_llm.calls) == 1
-            sid = start_resp.json()["session_id"]
+            assert start_429.status_code == 429
+            assert len(fake_llm.calls) == 0
 
-            # 1 call remaining, non-final /answer needs 2 -> Phase 1 rejects 429 with 0 LLM calls
+        # Case B: legacy session (only 1 attempt in DB, total_exercises=2) needs 2 calls on /answer
+        async with session_factory() as legacy_db:
+            legacy_session = TrainingSession(
+                user_id=USER_CONC_PRECHECK_ID,
+                mode="mix",
+                target_topic=None,
+                total_exercises=2,
+                status="active",
+                created_at=FIXED_NOW,
+            )
+            legacy_db.add(legacy_session)
+            await legacy_db.flush()
+            legacy_exercise = GeneratedExercise(
+                exercise_type="translation",
+                level="B1",
+                grammar_topic=GRAMMAR_TOPICS["B1"][0],
+                target_word_ids=seeded_word_ids,
+                instruction_ua="Переклади речення німецькою:",
+                task_text="Я п'ю воду і їм хліб.",
+                hint_ua="SECRET_LEGACY_HINT",
+                reference_answer="SECRET_LEGACY_REF: Ich trinke Wasser und esse Brot.",
+            )
+            legacy_db.add(
+                Attempt(
+                    session_id=legacy_session.id,
+                    user_id=USER_CONC_PRECHECK_ID,
+                    word_ids=seeded_word_ids,
+                    exercise_type=legacy_exercise.exercise_type,
+                    level=legacy_exercise.level,
+                    grammar_topic=legacy_exercise.grammar_topic,
+                    question_payload=legacy_exercise.model_dump(),
+                    user_answer=None,
+                    used_hint=False,
+                    created_at=FIXED_NOW,
+                ),
+            )
+            await legacy_db.commit()
+            legacy_sid = legacy_session.id
+
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
             ans_429 = await client.post(
-                f"/api/sessions/{sid}/answer",
+                f"/api/sessions/{legacy_sid}/answer",
                 json={"user_answer": "Ich trinke Wasser."},
                 headers=headers,
             )
             assert ans_429.status_code == 429
-            assert len(fake_llm.calls) == 1
+            assert len(fake_llm.calls) == 0
 
         async with session_factory() as verify_db:
             u_row = (
@@ -2411,3 +2536,649 @@ async def test_phase_1_precheck_rejects_required_calls_2_with_1_remaining_withou
             await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
             await cleanup_db.commit()
         await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL integration tests: #42 batch planning, chunking, mismatch, legacy, radar
+# ---------------------------------------------------------------------------
+
+
+async def test_plan_session_exercises_small_dictionary_cycling_and_no_duplicates(
+    db_session: AsyncSession,
+) -> None:
+    """Verify slot planning cycles cleanly on 1, 2, and 4 words with zero duplicates per slot."""
+    assert EXERCISE_GENERATION_BATCH_SIZE == 10
+
+    # Empty dictionary -> []
+    await seed_user_with_words(db_session, telegram_id=7_400_000_000, words_data=[])
+    empty_plans = await plan_session_exercises(
+        db_session,
+        7_400_000_000,
+        total_exercises=5,
+        level="A1",
+        mode="mix",
+        target_topic=None,
+        now=FIXED_NOW,
+    )
+    assert empty_plans == []
+
+    # 1-word dictionary -> every slot gets [w1]
+    _, words_1 = await seed_user_with_words(
+        db_session,
+        telegram_id=7_400_000_001,
+        words_data=[("der Apfel", "яблуко")],
+    )
+    plans_1 = await plan_session_exercises(
+        db_session,
+        7_400_000_001,
+        total_exercises=5,
+        level="A1",
+        mode="mix",
+        target_topic=None,
+        now=FIXED_NOW,
+    )
+    assert len(plans_1) == 5
+    for idx, plan in enumerate(plans_1):
+        assert plan.slot_index == idx
+        assert [w.word_id for w in plan.selected_words] == [words_1[0].id]
+
+    # 2-word dictionary -> every slot gets [w1, w2] with zero duplicate word_id inside any slot
+    _, words_2 = await seed_user_with_words(
+        db_session,
+        telegram_id=7_400_000_002,
+        words_data=[("der Hund", "собака"), ("die Katze", "кіт")],
+    )
+    plans_2 = await plan_session_exercises(
+        db_session,
+        7_400_000_002,
+        total_exercises=5,
+        level="A2",
+        mode="mix",
+        target_topic=None,
+        now=FIXED_NOW,
+    )
+    assert len(plans_2) == 5
+    expected_2_ids = [w.id for w in words_2]
+    for plan in plans_2:
+        slot_ids = [w.word_id for w in plan.selected_words]
+        assert slot_ids == expected_2_ids
+        assert len(set(slot_ids)) == len(slot_ids)
+
+    # 4-word dictionary -> non-overlapping passes [w1,w2,w3], [w4], then cycles cleanly
+    _, words_4 = await seed_user_with_words(
+        db_session,
+        telegram_id=7_400_000_004,
+        words_data=[
+            ("das Haus", "дім"),
+            ("der Baum", "дерево"),
+            ("das Buch", "книга"),
+            ("der Stuhl", "стілець"),
+        ],
+    )
+    plans_4 = await plan_session_exercises(
+        db_session,
+        7_400_000_004,
+        total_exercises=5,
+        level="B1",
+        mode="mix",
+        target_topic=None,
+        now=FIXED_NOW,
+    )
+    assert len(plans_4) == 5
+    ids_4 = [w.id for w in words_4]
+    assert [[w.word_id for w in p.selected_words] for p in plans_4] == [
+        ids_4[:3],
+        ids_4[3:4],
+        ids_4[:3],
+        ids_4[3:4],
+        ids_4[:3],
+    ]
+    # Types alternate without consecutive repeats
+    for prev_plan, curr_plan in zip(plans_4, plans_4[1:], strict=False):
+        assert prev_plan.exercise_type != curr_plan.exercise_type
+
+
+async def test_batch_chunking_12_exercises_calls_llm_twice_quota_429_and_chunk2_failure(
+    db_session: AsyncSession,
+    fake_llm: FakeLLMService,
+) -> None:
+    """total_exercises=12 splits into 2 chunks (10 + 2), checks quota=2, rolls back chunk 2."""
+    vocab_15 = [(f"das Wort{i}", f"слово {i}") for i in range(1, 16)]
+    await seed_user_with_words(
+        db_session,
+        telegram_id=USER_A_ID,
+        words_data=vocab_15,
+        level="B1",
+        daily_llm_calls=1,
+        llm_calls_reset_date=FIXED_NOW,
+    )
+    headers = build_bot_headers(USER_A_ID)
+
+    # 1. With daily_llm_limit=2 and 1 used (1 remaining), total_exercises=12 needs 2 -> 429
+    strict_app = _create_sessions_test_app(db_session, fake_llm, daily_llm_limit=2)
+    async with AsyncClient(
+        transport=ASGITransport(app=strict_app),
+        base_url="http://testserver",
+    ) as client:
+        resp_429 = await client.post(
+            "/api/sessions/start",
+            json={"total_exercises": 12},
+            headers=headers,
+        )
+        assert resp_429.status_code == 429
+        assert len(fake_llm.calls) == 0
+
+    # 2. Chunk #2 failure (chunk #1 ok, chunk #2 LLMUnavailableError) -> 503, 0 mutations
+    user = (
+        await db_session.execute(select(User).where(User.telegram_id == USER_A_ID))
+    ).scalar_one()
+    user.daily_llm_calls = 0
+    await db_session.commit()
+
+    chunk2_fail_llm = FakeLLMService()
+    original_build_batch = chunk2_fail_llm._build_generated_batch
+    chunk_calls_seen = 0
+
+    def _fail_on_second_chunk(prompt_text: str) -> GeneratedExerciseBatch:
+        nonlocal chunk_calls_seen
+        chunk_calls_seen += 1
+        if chunk_calls_seen == 2:
+            raise LLMUnavailableError("Chunk 2 timeout")
+        return original_build_batch(prompt_text)
+
+    chunk2_fail_llm._build_generated_batch = _fail_on_second_chunk  # type: ignore[method-assign]
+
+    app_chunk2_fail = _create_sessions_test_app(db_session, chunk2_fail_llm, daily_llm_limit=10)
+    async with AsyncClient(
+        transport=ASGITransport(app=app_chunk2_fail),
+        base_url="http://testserver",
+    ) as client:
+        resp_503 = await client.post(
+            "/api/sessions/start",
+            json={"total_exercises": 12},
+            headers=headers,
+        )
+        assert resp_503.status_code == 503
+        assert len(chunk2_fail_llm.calls) == 2
+
+    assert (
+        await db_session.execute(
+            select(TrainingSession).where(TrainingSession.user_id == USER_A_ID),
+        )
+    ).scalars().all() == []
+    assert (
+        await db_session.execute(select(Attempt).where(Attempt.user_id == USER_A_ID))
+    ).scalars().all() == []
+    refreshed_user = (
+        await db_session.execute(
+            select(User)
+            .where(User.telegram_id == USER_A_ID)
+            .execution_options(populate_existing=True),
+        )
+    ).scalar_one()
+    assert refreshed_user.daily_llm_calls == 0
+
+    # 3. Happy path: total_exercises=12 -> 2 batch calls (10 + 2), 12 attempts in order, quota=2
+    ok_llm = FakeLLMService()
+    app_ok = _create_sessions_test_app(db_session, ok_llm, daily_llm_limit=10)
+    async with AsyncClient(
+        transport=ASGITransport(app=app_ok),
+        base_url="http://testserver",
+    ) as client:
+        resp_ok = await client.post(
+            "/api/sessions/start",
+            json={"total_exercises": 12},
+            headers=headers,
+        )
+        assert resp_ok.status_code == 201
+        body = resp_ok.json()
+        session_id = body["session_id"]
+        assert body["total_exercises"] == 12
+
+    assert len(ok_llm.calls) == 2
+    assert [c.response_model for c in ok_llm.calls] == [
+        GeneratedExerciseBatch,
+        GeneratedExerciseBatch,
+    ]
+    assert "- total_exercises: 10" in (ok_llm.calls[0].user_prompt or "")
+    assert "- total_exercises: 2" in (ok_llm.calls[1].user_prompt or "")
+
+    attempts = (
+        (
+            await db_session.execute(
+                select(Attempt).where(Attempt.session_id == session_id).order_by(Attempt.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(attempts) == 12
+    assert attempts[0].id == body["attempt_id"]
+    assert all(attempt.user_answer is None for attempt in attempts)
+    assert all(attempt.used_hint is False for attempt in attempts)
+    # Types strictly alternate without consecutive repeats across chunk boundary (slot 10 -> 11)
+    for prev_a, curr_a in zip(attempts, attempts[1:], strict=False):
+        assert prev_a.exercise_type != curr_a.exercise_type
+
+    final_user = (
+        await db_session.execute(
+            select(User)
+            .where(User.telegram_id == USER_A_ID)
+            .execution_options(populate_existing=True),
+        )
+    ).scalar_one()
+    assert final_user.daily_llm_calls == 2
+
+
+async def test_batch_mismatch_count_and_type_returns_502_and_reconciles_word_ids(
+    sessions_client: AsyncClient,
+    db_session: AsyncSession,
+    fake_llm: FakeLLMService,
+) -> None:
+    """Count or exercise_type mismatch returns 502 with 0 DB/quota mutations; word IDs reconcile."""
+    _, words = await seed_user_with_words(
+        db_session,
+        telegram_id=USER_A_ID,
+        words_data=[
+            ("der Zug", "потяг"),
+            ("die Zeit", "час"),
+            ("das Buch", "книга"),
+            ("der Tisch", "стіл"),
+        ],
+    )
+    owned_ids = {w.id for w in words}
+    headers = build_tma_headers(USER_A_ID)
+
+    # 1. Fewer exercises than requested (4 instead of 5) -> 502, no DB or quota mutations
+    fake_llm.batch_drop_last = True
+    resp_short = await sessions_client.post(
+        "/api/sessions/start",
+        json={"total_exercises": 5},
+        headers=headers,
+    )
+    assert resp_short.status_code == 502
+    fake_llm.batch_drop_last = False
+
+    # 2. More exercises than requested (6 instead of 5) -> 502, no DB or quota mutations
+    fake_llm.batch_duplicate_last = True
+    resp_long = await sessions_client.post(
+        "/api/sessions/start",
+        json={"total_exercises": 5},
+        headers=headers,
+    )
+    assert resp_long.status_code == 502
+    fake_llm.batch_duplicate_last = False
+
+    # 3. Wrong exercise_type at slot 2 (index 1 expects fill_blank, LLM returns translation) -> 502
+    fake_llm.batch_type_override_at = {1: "translation"}
+    resp_type = await sessions_client.post(
+        "/api/sessions/start",
+        json={"total_exercises": 5},
+        headers=headers,
+    )
+    assert resp_type.status_code == 502
+    fake_llm.batch_type_override_at = {}
+
+    # Verify zero sessions, zero attempts, and zero quota deducted after all 3 failed attempts
+    assert (
+        await db_session.execute(
+            select(TrainingSession).where(TrainingSession.user_id == USER_A_ID),
+        )
+    ).scalars().all() == []
+    assert (
+        await db_session.execute(select(Attempt).where(Attempt.user_id == USER_A_ID))
+    ).scalars().all() == []
+    user_row = (
+        await db_session.execute(
+            select(User)
+            .where(User.telegram_id == USER_A_ID)
+            .execution_options(populate_existing=True),
+        )
+    ).scalar_one()
+    assert user_row.daily_llm_calls == 0
+
+    # 4. Hallucinated target_word_ids in batch response are reconciled strictly to each slot's words
+    fake_llm.batch_hallucinate_word_ids = [888_888, 999_999]
+    resp_ok = await sessions_client.post(
+        "/api/sessions/start",
+        json={"total_exercises": 2},
+        headers=headers,
+    )
+    assert resp_ok.status_code == 201
+    fake_llm.batch_hallucinate_word_ids = None
+
+    attempts = (
+        (
+            await db_session.execute(
+                select(Attempt)
+                .where(Attempt.session_id == resp_ok.json()["session_id"])
+                .order_by(Attempt.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(attempts) == 2
+    for attempt in attempts:
+        assert attempt.word_ids
+        assert set(attempt.word_ids).issubset(owned_ids)
+        assert attempt.question_payload["target_word_ids"] == attempt.word_ids
+
+
+async def test_legacy_session_fallback_generates_next_exercise_and_rolls_back_on_error(
+    sessions_client: AsyncClient,
+    db_session: AsyncSession,
+    fake_llm: FakeLLMService,
+) -> None:
+    """Legacy sessions without pre-generated next attempts seamlessly fall back to 2 LLM calls."""
+    _, words = await seed_user_with_words(
+        db_session,
+        telegram_id=USER_A_ID,
+        words_data=[
+            ("der Zug", "потяг"),
+            ("die Reise", "подорож"),
+            ("der Koffer", "валіза"),
+            ("das Hotel", "готель"),
+        ],
+        level="B1",
+    )
+    headers = build_bot_headers(USER_A_ID)
+
+    # Seed an active legacy session with total_exercises=3 and ONLY 1 pre-existing attempt
+    legacy_session = TrainingSession(
+        user_id=USER_A_ID,
+        mode="mix",
+        target_topic=None,
+        total_exercises=3,
+        status="active",
+        created_at=FIXED_NOW,
+    )
+    db_session.add(legacy_session)
+    await db_session.flush()
+
+    initial_word_ids = [words[0].id, words[1].id, words[2].id]
+    first_ex = GeneratedExercise(
+        exercise_type="translation",
+        level="B1",
+        grammar_topic=GRAMMAR_TOPICS["B1"][0],
+        target_word_ids=initial_word_ids,
+        instruction_ua="Переклади речення німецькою:",
+        task_text="Потяг прибуває вчасно.",
+        hint_ua="SECRET_LEGACY_HINT_1",
+        reference_answer="SECRET_LEGACY_REF_1: Der Zug kommt pünktlich an.",
+    )
+    first_attempt = Attempt(
+        session_id=legacy_session.id,
+        user_id=USER_A_ID,
+        word_ids=initial_word_ids,
+        exercise_type=first_ex.exercise_type,
+        level=first_ex.level,
+        grammar_topic=first_ex.grammar_topic,
+        question_payload=first_ex.model_dump(),
+        user_answer=None,
+        used_hint=False,
+        created_at=FIXED_NOW,
+    )
+    db_session.add(first_attempt)
+    await db_session.commit()
+    sid = legacy_session.id
+
+    # 1. Legacy next-exercise generation failure -> 503 and 502 roll back cleanly (0 mutations)
+    fake_llm.generation_errors.append(LLMUnavailableError("Legacy next gen 503"))
+    resp_503 = await sessions_client.post(
+        f"/api/sessions/{sid}/answer",
+        json={"user_answer": "Der Zug kommt pünktlich an."},
+        headers=headers,
+    )
+    assert resp_503.status_code == 503
+
+    fake_llm.generation_errors.append(LLMInvalidResponseError("Legacy next gen 502"))
+    resp_502 = await sessions_client.post(
+        f"/api/sessions/{sid}/answer",
+        json={"user_answer": "Der Zug kommt pünktlich an."},
+        headers=headers,
+    )
+    assert resp_502.status_code == 502
+
+    refreshed_first = (
+        await db_session.execute(
+            select(Attempt)
+            .where(Attempt.id == first_attempt.id)
+            .execution_options(populate_existing=True),
+        )
+    ).scalar_one()
+    assert refreshed_first.user_answer is None
+    user_after_errors = (
+        await db_session.execute(
+            select(User)
+            .where(User.telegram_id == USER_A_ID)
+            .execution_options(populate_existing=True),
+        )
+    ).scalar_one()
+    assert user_after_errors.daily_llm_calls == 0
+
+    # 2. Answer #1 on legacy session -> 2 LLM calls (eval + GeneratedExercise), quota +2
+    calls_before = len(fake_llm.calls)
+    ans_1 = await sessions_client.post(
+        f"/api/sessions/{sid}/answer",
+        json={"user_answer": "Der Zug kommt pünktlich an."},
+        headers=headers,
+    )
+    assert ans_1.status_code == 200
+    ans_1_body = ans_1.json()
+    assert ans_1_body["status"] == "active"
+    assert ans_1_body["next_attempt_id"] is not None
+    assert ans_1_body["next_exercise"] is not None
+    assert "reference_answer" not in ans_1_body["next_exercise"]
+    assert "hint_ua" not in ans_1_body["next_exercise"]
+    assert [c.response_model for c in fake_llm.calls[calls_before:]] == [
+        ExerciseEvaluation,
+        GeneratedExercise,
+    ]
+
+    # 3. Answer #2 on legacy session -> 2 LLM calls (eval + GeneratedExercise), quota +2
+    calls_before_2 = len(fake_llm.calls)
+    ans_2 = await sessions_client.post(
+        f"/api/sessions/{sid}/answer",
+        json={"user_answer": "Das Hotel ist groß."},
+        headers=headers,
+    )
+    assert ans_2.status_code == 200
+    assert ans_2.json()["status"] == "active"
+    assert [c.response_model for c in fake_llm.calls[calls_before_2:]] == [
+        ExerciseEvaluation,
+        GeneratedExercise,
+    ]
+
+    # 4. Answer #3 (final) -> 1 LLM call (eval only), quota +1, session completed
+    calls_before_3 = len(fake_llm.calls)
+    ans_3 = await sessions_client.post(
+        f"/api/sessions/{sid}/answer",
+        json={"user_answer": "Der Koffer ist leicht."},
+        headers=headers,
+    )
+    assert ans_3.status_code == 200
+    assert ans_3.json()["status"] == "completed"
+    assert ans_3.json()["summary"]["total_exercises"] == 3
+    assert [c.response_model for c in fake_llm.calls[calls_before_3:]] == [ExerciseEvaluation]
+
+    final_user = (
+        await db_session.execute(
+            select(User)
+            .where(User.telegram_id == USER_A_ID)
+            .execution_options(populate_existing=True),
+        )
+    ).scalar_one()
+    assert final_user.daily_llm_calls == 5
+
+
+async def test_pregenerated_unfinished_attempts_do_not_skew_radar_stats_or_abandon_count(
+    sessions_client: AsyncClient,
+    db_session: AsyncSession,
+    fake_llm: FakeLLMService,
+) -> None:
+    """Pre-generated attempts with user_answer=NULL never pollute radar stats or abandon counts."""
+    await seed_user_with_words(
+        db_session,
+        telegram_id=USER_A_ID,
+        words_data=[
+            ("der Zug", "потяг"),
+            ("die Zeit", "час"),
+            ("das Buch", "книга"),
+            ("der Tisch", "стіл"),
+            ("die Lampe", "лампа"),
+            ("der Stuhl", "стілець"),
+        ],
+        level="B1",
+    )
+    headers = build_tma_headers(USER_A_ID)
+
+    # 1. Start 5-exercise session (creates 5 pre-generated attempts with user_answer=NULL)
+    start_resp = await sessions_client.post(
+        "/api/sessions/start",
+        json={"total_exercises": 5},
+        headers=headers,
+    )
+    assert start_resp.status_code == 201
+    session_id = start_resp.json()["session_id"]
+
+    # Radar while active with 0 answered must remain strictly 0 with empty weak_topics
+    radar_before_answers = await sessions_client.get("/api/stats/radar", headers=headers)
+    assert radar_before_answers.status_code == 200
+    axes_before = {a["axis"]: a["score"] for a in radar_before_answers.json()["axes"]}
+    assert axes_before == {
+        "vocab": 0,
+        "grammar": 0,
+        "consistency": 0,
+        "writing": 0,
+        "listening": 0,
+    }
+    assert radar_before_answers.json()["weak_topics"] == []
+
+    # 2. Answer 2 of 5 exercises (1 perfect, 1 weak) while 3 remain pre-generated & unanswered
+    fake_llm.evaluation_script = [
+        {"is_correct": True, "grammar_score": 100, "fsrs_rating": 4},
+        {"is_correct": False, "grammar_score": 50, "fsrs_rating": 2},
+    ]
+    for step in range(1, 3):
+        ans_resp = await sessions_client.post(
+            f"/api/sessions/{session_id}/answer",
+            json={"user_answer": f"Antwort {step}."},
+            headers=headers,
+        )
+        assert ans_resp.status_code == 200
+
+    radar_mid_session = await sessions_client.get("/api/stats/radar", headers=headers)
+    assert radar_mid_session.status_code == 200
+    mid_data = radar_mid_session.json()
+    assert len(mid_data["weak_topics"]) == 1
+    assert mid_data["weak_topics"][0]["attempts_count"] == 1
+    assert mid_data["weak_topics"][0]["avg_grammar_score"] == pytest.approx(50.0)
+
+    # 3. Abandon mid-session -> completed_exercises MUST be 2 (not 5)
+    abandon_resp = await sessions_client.post(
+        f"/api/sessions/{session_id}/abandon",
+        headers=headers,
+    )
+    assert abandon_resp.status_code == 200
+    assert abandon_resp.json() == {
+        "session_id": session_id,
+        "status": "abandoned",
+        "completed_exercises": 2,
+        "total_exercises": 5,
+    }
+
+    # 4. Radar after abandon is identical to mid-session snapshot (3 NULL attempts ignored)
+    radar_after_abandon = await sessions_client.get("/api/stats/radar", headers=headers)
+    assert radar_after_abandon.status_code == 200
+    assert radar_after_abandon.json() == mid_data
+
+
+async def test_hint_on_pregenerated_session_marks_only_current_attempt(
+    sessions_client: AsyncClient,
+    db_session: AsyncSession,
+    fake_llm: FakeLLMService,
+) -> None:
+    """POST /hint marks only the first unfinished pre-generated attempt, never later slots."""
+    await seed_user_with_words(
+        db_session,
+        telegram_id=USER_A_ID,
+        words_data=[
+            ("der Zug", "потяг"),
+            ("die Zeit", "час"),
+            ("das Buch", "книга"),
+            ("der Tisch", "стіл"),
+        ],
+    )
+    headers = build_bot_headers(USER_A_ID)
+    fake_llm.custom_rating_override = 4
+
+    start_resp = await sessions_client.post(
+        "/api/sessions/start",
+        json={"total_exercises": 3},
+        headers=headers,
+    )
+    assert start_resp.status_code == 201
+    session_id = start_resp.json()["session_id"]
+
+    attempts = (
+        (
+            await db_session.execute(
+                select(Attempt).where(Attempt.session_id == session_id).order_by(Attempt.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(attempts) == 3
+    attempt_ids = [a.id for a in attempts]
+    assert start_resp.json()["attempt_id"] == attempt_ids[0]
+
+    # Request hint -> only attempt #1 gets used_hint=True
+    hint_resp = await sessions_client.post(f"/api/sessions/{session_id}/hint", headers=headers)
+    assert hint_resp.status_code == 200
+    assert hint_resp.json()["used_hint"] is True
+    assert "SECRET_HINT_UA_1" in hint_resp.json()["hint_ua"]
+
+    refreshed_attempts = (
+        (
+            await db_session.execute(
+                select(Attempt)
+                .where(Attempt.session_id == session_id)
+                .order_by(Attempt.id.asc())
+                .execution_options(populate_existing=True),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert [a.used_hint for a in refreshed_attempts] == [True, False, False]
+
+    # Answer #1 -> capped at <= 2, advances directly to pre-generated attempt #2
+    ans_1 = await sessions_client.post(
+        f"/api/sessions/{session_id}/answer",
+        json={"user_answer": "Antwort eins."},
+        headers=headers,
+    )
+    assert ans_1.status_code == 200
+    assert ans_1.json()["used_hint"] is True
+    assert ans_1.json()["next_attempt_id"] == attempt_ids[1]
+    assert all(r["fsrs_rating"] <= 2 for r in ans_1.json()["evaluation"]["word_ratings"])
+
+    # /active now points to attempt #2 with used_hint=False and no hint_ua
+    active_2 = await sessions_client.get("/api/sessions/active", headers=headers)
+    assert active_2.status_code == 200
+    assert active_2.json()["attempt_id"] == attempt_ids[1]
+    assert active_2.json()["used_hint"] is False
+    assert "hint_ua" not in active_2.json()
+
+    # Answer #2 without hint -> full Easy (4), advances to pre-generated attempt #3
+    ans_2 = await sessions_client.post(
+        f"/api/sessions/{session_id}/answer",
+        json={"user_answer": "Antwort zwei."},
+        headers=headers,
+    )
+    assert ans_2.status_code == 200
+    assert ans_2.json()["used_hint"] is False
+    assert ans_2.json()["next_attempt_id"] == attempt_ids[2]
+    assert all(r["fsrs_rating"] == 4 for r in ans_2.json()["evaluation"]["word_ratings"])

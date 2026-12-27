@@ -16,6 +16,8 @@ from app.core.prompts import (
     GRAMMAR_TOPICS,
     USER_ANSWER_CLOSE_TAG,
     USER_ANSWER_OPEN_TAG,
+    ExerciseSlotSpec,
+    build_batch_generation_prompts,
     build_evaluation_prompts,
     build_generation_prompts,
     get_grammar_topics,
@@ -27,6 +29,7 @@ from app.schemas import (
     ExerciseEvaluation,
     ExercisePublic,
     GeneratedExercise,
+    GeneratedExerciseBatch,
     TargetWord,
     WordRating,
 )
@@ -832,10 +835,7 @@ class TestBuildEvaluationPrompts:
         assert "die Verspätung" in user_prompt
         assert USER_ANSWER_OPEN_TAG in user_prompt
         assert USER_ANSWER_CLOSE_TAG in user_prompt
-        assert (
-            "Ich bin zu spät zum Treffen gekommen, weil der Zug hatte Verspätung."
-            in user_prompt
-        )
+        assert "Ich bin zu spät zum Treffen gekommen, weil der Zug hatte Verspätung." in user_prompt
 
     def test_evaluation_few_shot_examples_are_concise_and_match_corrected_answer(self) -> None:
         assert any(example.errors for example in EVALUATION_FEW_SHOT_EXAMPLES)
@@ -937,4 +937,274 @@ class TestBuildEvaluationPrompts:
             build_evaluation_prompts(
                 exercise=exercise,
                 user_answer=12345,  # type: ignore[arg-type]
+            )
+
+
+# ---------------------------------------------------------------------------
+# 6. GeneratedExerciseBatch schema & batch prompt builder tests
+# ---------------------------------------------------------------------------
+
+
+class TestGeneratedExerciseBatchSchema:
+    def test_exported_in_module_all(self) -> None:
+        import app.schemas as schemas_pkg
+        import app.schemas.exercises as exercises_mod
+
+        assert "GeneratedExerciseBatch" in exercises_mod.__all__
+        assert "GeneratedExerciseBatch" in schemas_pkg.__all__
+
+    def test_valid_batch_all_types_and_json_roundtrip(self) -> None:
+        raw_batch = {
+            "exercises": [_make_generated_exercise(ex_type) for ex_type in EXERCISE_TYPES],
+        }
+        batch = GeneratedExerciseBatch.model_validate(raw_batch)
+        assert len(batch.exercises) == 4
+        assert [ex.exercise_type for ex in batch.exercises] == list(EXERCISE_TYPES)
+
+        reparsed = GeneratedExerciseBatch.model_validate_json(batch.model_dump_json())
+        assert reparsed == batch
+
+    def test_rejects_empty_exercises_list_and_extra_fields(self) -> None:
+        with pytest.raises(ValidationError):
+            GeneratedExerciseBatch.model_validate({"exercises": []})
+
+        with pytest.raises(ValidationError):
+            GeneratedExerciseBatch.model_validate({})
+
+        with pytest.raises(ValidationError):
+            GeneratedExerciseBatch.model_validate(
+                {
+                    "exercises": [_make_generated_exercise("translation")],
+                    "extra_root_key": "forbidden",
+                },
+            )
+
+        with pytest.raises(ValidationError):
+            GeneratedExerciseBatch.model_validate(
+                {
+                    "exercises": [
+                        _make_generated_exercise("translation", extra_nested="forbidden"),
+                    ],
+                },
+            )
+
+    def test_enforces_inner_generated_exercise_invariants(self) -> None:
+        # fill_blank without '___'
+        with pytest.raises(ValidationError, match="___"):
+            GeneratedExerciseBatch.model_validate(
+                {
+                    "exercises": [
+                        _make_generated_exercise("translation"),
+                        _make_generated_exercise(
+                            "fill_blank",
+                            task_text="Das Buch liegt auf dem Tisch.",
+                        ),
+                    ],
+                },
+            )
+
+        # find_error with identical task_text and reference_answer
+        with pytest.raises(ValidationError, match="differ from reference_answer"):
+            GeneratedExerciseBatch.model_validate(
+                {
+                    "exercises": [
+                        _make_generated_exercise(
+                            "find_error",
+                            task_text="Gestern bin ich nach Berlin gefahren.",
+                            reference_answer="Gestern bin ich nach Berlin gefahren.",
+                        ),
+                    ],
+                },
+            )
+
+        # duplicate target_word_ids inside a single exercise
+        with pytest.raises(ValidationError, match="duplicates"):
+            GeneratedExerciseBatch.model_validate(
+                {
+                    "exercises": [
+                        _make_generated_exercise("translation", target_word_ids=[5, 5]),
+                    ],
+                },
+            )
+
+
+class TestBuildBatchGenerationPrompts:
+    def test_exported_in_prompts_all(self) -> None:
+        import app.core.prompts as prompts_mod
+
+        assert "ExerciseSlotSpec" in prompts_mod.__all__
+        assert "build_batch_generation_prompts" in prompts_mod.__all__
+
+    @pytest.mark.parametrize("level", CEFR_LEVELS)
+    def test_builds_batch_prompts_with_all_slots_rules_and_natural_ukrainian(
+        self,
+        level: str,
+    ) -> None:
+        topics = get_grammar_topics(level)  # type: ignore[arg-type]
+        slots = [
+            ExerciseSlotSpec(
+                exercise_type="translation",
+                grammar_topic=topics[0],
+                target_words=_sample_target_words(),
+            ),
+            ExerciseSlotSpec(
+                exercise_type="fill_blank",
+                grammar_topic=topics[1],
+                target_words=[
+                    _SelectedWordStub(
+                        word_id=7,
+                        word_de="der Tisch",
+                        translation_ua="стіл",
+                        part_of_speech="noun",
+                    ),
+                ],
+            ),
+            ExerciseSlotSpec(
+                exercise_type="find_error",
+                grammar_topic=topics[2],
+                target_words=[],
+            ),
+            ExerciseSlotSpec(
+                exercise_type="combine_sentences",
+                grammar_topic=topics[3],
+                target_words=[
+                    TargetWord(id=42, word_de="spazieren gehen", translation_ua="гуляти"),
+                ],
+            ),
+        ]
+
+        system_prompt, user_prompt = build_batch_generation_prompts(
+            level=level,  # type: ignore[arg-type]
+            slots=slots,
+        )
+
+        # System prompt enforces strict batch JSON, exact count, level ceiling, hidden fields
+        assert '{"exercises": [...]}' in system_prompt
+        assert f"РІВНО {len(slots)}" in system_prompt
+        assert f"1–{len(slots)}" in system_prompt
+        assert f"не повинна перевищувати рівень {level}" in system_prompt
+        assert "reference_answer" in system_prompt
+        assert "hint_ua" in system_prompt
+        assert "не показується учневі" in system_prompt
+
+        # Preserves all 4 exercise-type rules
+        assert "UA → DE" in system_prompt
+        assert "___" in system_prompt
+        assert "відрізняється від task_text" in system_prompt
+        assert "два прості речення" in system_prompt
+
+        # Embedded batch few-shot JSON validates strictly as GeneratedExerciseBatch
+        json_start = system_prompt.index("Приклад валідної JSON-відповіді:\n") + len(
+            "Приклад валідної JSON-відповіді:\n",
+        )
+        example_payload = system_prompt[json_start:]
+        parsed_example = GeneratedExerciseBatch.model_validate_json(example_payload)
+        assert [ex.exercise_type for ex in parsed_example.exercises] == list(EXERCISE_TYPES)
+
+        # User prompt enumerates slots 1..K in order with type, topic, and target words
+        assert f"- level: {level}" in user_prompt
+        assert f"- total_exercises: {len(slots)}" in user_prompt
+        for idx, slot in enumerate(slots, start=1):
+            assert f"Слот {idx}:" in user_prompt
+            assert f"- exercise_type: {slot.exercise_type}" in user_prompt
+            assert f"- grammar_topic: {slot.grammar_topic}" in user_prompt
+
+        assert "expected target_word_ids: [14, 29]" in user_prompt
+        assert "expected target_word_ids: [7]" in user_prompt
+        assert "expected target_word_ids: []" in user_prompt
+        assert "expected target_word_ids: [42]" in user_prompt
+        assert "das Treffen" in user_prompt
+        assert "der Tisch" in user_prompt
+        assert "spazieren gehen" in user_prompt
+
+        # Guard against Russisms / calques
+        combined = f"{system_prompt}\n{user_prompt}".lower()
+        for forbidden_russism in (
+            "глагол",
+            "предложение",
+            "перевод",
+            "являється",
+            "слідуючий",
+            "получити",
+            "приймати участь",
+        ):
+            assert forbidden_russism not in combined
+
+    def test_allows_reusing_same_word_id_across_different_slots(self) -> None:
+        shared_word = TargetWord(id=1, word_de="der Apfel", translation_ua="яблуко")
+        slots = [
+            ExerciseSlotSpec(
+                exercise_type="translation",
+                grammar_topic="Präsens",
+                target_words=[shared_word],
+            ),
+            ExerciseSlotSpec(
+                exercise_type="fill_blank",
+                grammar_topic="Akkusativ",
+                target_words=[shared_word],
+            ),
+        ]
+        _, user_prompt = build_batch_generation_prompts(level="A1", slots=slots)
+        assert user_prompt.count("expected target_word_ids: [1]") == 2
+
+    def test_batch_prompt_validation_errors(self) -> None:
+        valid_slot = ExerciseSlotSpec(
+            exercise_type="translation",
+            grammar_topic="Präsens",
+            target_words=[{"id": 1, "word_de": "das Haus", "translation_ua": "дім"}],
+        )
+
+        with pytest.raises(ValueError, match="Unsupported level"):
+            build_batch_generation_prompts(
+                level="C1",  # type: ignore[arg-type]
+                slots=[valid_slot],
+            )
+
+        with pytest.raises(ValueError, match="slots"):
+            build_batch_generation_prompts(level="A1", slots=[])
+
+        with pytest.raises(ValueError, match="slots"):
+            build_batch_generation_prompts(
+                level="A1",
+                slots="not-a-slot-list",  # type: ignore[arg-type]
+            )
+
+        with pytest.raises(ValueError, match="ExerciseSlotSpec"):
+            build_batch_generation_prompts(
+                level="A1",
+                slots=[{"exercise_type": "translation"}],  # type: ignore[list-item]
+            )
+
+        with pytest.raises(ValueError, match="Unsupported exercise_type"):
+            build_batch_generation_prompts(
+                level="A1",
+                slots=[
+                    ExerciseSlotSpec(
+                        exercise_type="writing",  # type: ignore[arg-type]
+                        grammar_topic="Präsens",
+                    ),
+                ],
+            )
+
+        with pytest.raises(ValueError, match="grammar_topic"):
+            build_batch_generation_prompts(
+                level="A1",
+                slots=[
+                    ExerciseSlotSpec(exercise_type="translation", grammar_topic="   "),
+                ],
+            )
+
+        with pytest.raises(ValueError, match="Duplicate target word id"):
+            build_batch_generation_prompts(
+                level="A1",
+                slots=[
+                    ExerciseSlotSpec(
+                        exercise_type="translation",
+                        grammar_topic="Präsens",
+                        target_words=[
+                            {"id": 9, "word_de": "das Haus", "translation_ua": "дім"},
+                            {"id": 9, "word_de": "der Hund", "translation_ua": "собака"},
+                        ],
+                    ),
+                ],
             )
