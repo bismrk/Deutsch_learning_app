@@ -11,6 +11,8 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
+from app.db import ReviewLog as ExportedReviewLog
+from app.db import __all__ as DB_EXPORTS
 from app.db.base import (
     NAMING_CONVENTION,
     Base,
@@ -25,6 +27,7 @@ from app.db.base import (
 from app.db.models import (
     Attempt,
     Deck,
+    ReviewLog,
     TrainingSession,
     User,
     UserWordFSRS,
@@ -133,7 +136,7 @@ def test_importing_db_modules_does_not_open_network_connection() -> None:
         "import app.db\n"
         "import app.db.base\n"
         "import app.db.models\n"
-        "assert len(app.db.Base.metadata.tables) == 7\n"
+        "assert len(app.db.Base.metadata.tables) == 8\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -145,12 +148,16 @@ def test_importing_db_modules_does_not_open_network_connection() -> None:
     assert result.returncode == 0, f"STDERR:\n{result.stderr}\nSTDOUT:\n{result.stdout}"
 
 
-def test_base_metadata_registers_all_seven_tables_and_naming_convention() -> None:
+def test_base_metadata_registers_all_eight_tables_and_naming_convention() -> None:
+    assert "ReviewLog" in DB_EXPORTS
+    assert ExportedReviewLog is ReviewLog
+
     assert set(Base.metadata.tables.keys()) == {
         "users",
         "decks",
         "words",
         "user_word_fsrs",
+        "review_log",
         "sessions",
         "attempts",
         "weekly_snapshots",
@@ -168,6 +175,7 @@ def test_base_metadata_registers_all_seven_tables_and_naming_convention() -> Non
         ("users", "created_at"),
         ("user_word_fsrs", "due_at"),
         ("user_word_fsrs", "last_review"),
+        ("review_log", "reviewed_at"),
         ("sessions", "created_at"),
         ("attempts", "created_at"),
     ):
@@ -262,26 +270,37 @@ async def test_postgres_column_types_match_specification(db_session: AsyncSessio
         (row.table_name, row.column_name): (row.data_type, row.is_nullable) for row in result
     }
 
-    # All 5 timestamp columns must be TIMESTAMPTZ
+    # All 6 timestamp columns must be TIMESTAMPTZ
     for table_name, col_name in (
         ("users", "created_at"),
         ("user_word_fsrs", "due_at"),
         ("user_word_fsrs", "last_review"),
+        ("review_log", "reviewed_at"),
         ("sessions", "created_at"),
         ("attempts", "created_at"),
     ):
         assert columns[(table_name, col_name)][0] == "timestamp with time zone"
 
-    # 64-bit BIGINT for Telegram user IDs and their FKs
+    # 64-bit BIGINT for Telegram user IDs, their FKs, and review_log.id
     for table_name, col_name in (
         ("users", "telegram_id"),
         ("decks", "owner_id"),
         ("user_word_fsrs", "user_id"),
+        ("review_log", "id"),
+        ("review_log", "user_id"),
         ("sessions", "user_id"),
         ("attempts", "user_id"),
         ("weekly_snapshots", "user_id"),
     ):
         assert columns[(table_name, col_name)][0] == "bigint"
+
+    # review_log non-nullable column types
+    assert columns[("review_log", "word_id")] == ("integer", "NO")
+    assert columns[("review_log", "rating")] == ("integer", "NO")
+    assert columns[("review_log", "source")] == ("character varying", "NO")
+    assert columns[("review_log", "state_before")] == ("integer", "NO")
+    assert columns[("review_log", "state_after")] == ("integer", "NO")
+    assert columns[("review_log", "reviewed_at")] == ("timestamp with time zone", "NO")
 
     # JSONB fields on attempts
     for col_name in ("word_ids", "question_payload", "fsrs_ratings"):
@@ -1089,3 +1108,252 @@ async def test_word_translation_en_accepts_null_and_255_chars_and_rejects_over_2
     with pytest.raises(DBAPIError, match=r"value too long for type character varying\(255\)"):
         await db_session.flush()
     await db_session.rollback()
+
+
+async def test_review_log_crud_check_constraints_and_64bit_user_id(
+    db_session: AsyncSession,
+) -> None:
+    user = User(telegram_id=LARGE_TELEGRAM_ID_A)
+    db_session.add(user)
+    await db_session.flush()
+
+    deck = Deck(owner_id=user.telegram_id, title="ReviewLog Deck", level="A2")
+    db_session.add(deck)
+    await db_session.flush()
+
+    word = Word(deck_id=deck.id, word_de="die Zeit", translation_ua="час", source="text")
+    db_session.add(word)
+    await db_session.commit()
+    word_id = word.id
+
+    # Valid boundary combinations across rating 1..4, source cards/session, states 0..3
+    valid_logs = [
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            rating=1,
+            source="cards",
+            state_before=0,
+            state_after=1,
+            reviewed_at=FIXED_UTC_1,
+        ),
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            rating=4,
+            source="session",
+            state_before=2,
+            state_after=3,
+            reviewed_at=FIXED_UTC_2,
+        ),
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            rating=3,
+            source="cards",
+            state_before=3,
+            state_after=0,
+        ),
+    ]
+    db_session.add_all(valid_logs)
+    await db_session.commit()
+
+    fetched_first = await db_session.get(ReviewLog, valid_logs[0].id)
+    assert fetched_first is not None
+    assert fetched_first.user_id == LARGE_TELEGRAM_ID_A
+    assert fetched_first.word_id == word_id
+    assert fetched_first.rating == 1
+    assert fetched_first.source == "cards"
+    assert fetched_first.state_before == 0
+    assert fetched_first.state_after == 1
+    assert fetched_first.reviewed_at == FIXED_UTC_1
+
+    fetched_default_ts = await db_session.get(ReviewLog, valid_logs[2].id)
+    assert fetched_default_ts is not None
+    assert fetched_default_ts.reviewed_at.tzinfo is not None
+
+    # Invalid rating, source, state_before, and state_after must fail PostgreSQL CHECK constraints
+    invalid_logs = [
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            rating=0,
+            source="cards",
+            state_before=0,
+            state_after=1,
+        ),
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            rating=5,
+            source="session",
+            state_before=0,
+            state_after=1,
+        ),
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            rating=3,
+            source="quiz",
+            state_before=0,
+            state_after=1,
+        ),
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            rating=3,
+            source="",
+            state_before=0,
+            state_after=1,
+        ),
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            rating=3,
+            source="cards",
+            state_before=-1,
+            state_after=1,
+        ),
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            rating=3,
+            source="cards",
+            state_before=4,
+            state_after=1,
+        ),
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            rating=3,
+            source="session",
+            state_before=0,
+            state_after=-1,
+        ),
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            rating=3,
+            source="session",
+            state_before=0,
+            state_after=4,
+        ),
+    ]
+    for bad_log in invalid_logs:
+        db_session.add(bad_log)
+        with pytest.raises(IntegrityError):
+            await db_session.flush()
+        await db_session.rollback()
+
+
+async def test_review_log_cascade_delete_on_word_and_user_orm_and_sql(
+    db_session: AsyncSession,
+) -> None:
+    user_orm = User(telegram_id=LARGE_TELEGRAM_ID_A)
+    user_sql = User(telegram_id=LARGE_TELEGRAM_ID_B)
+    db_session.add_all([user_orm, user_sql])
+    await db_session.flush()
+
+    personal_deck = Deck(owner_id=user_orm.telegram_id, title="Personal", level="A1")
+    shared_deck = Deck(owner_id=None, title="Shared Goethe A1", level="A1")
+    db_session.add_all([personal_deck, shared_deck])
+    await db_session.flush()
+
+    word_orm_del = Word(
+        deck_id=personal_deck.id,
+        word_de="der Apfel",
+        translation_ua="яблуко",
+        source="text",
+    )
+    word_sql_del = Word(
+        deck_id=personal_deck.id,
+        word_de="die Birne",
+        translation_ua="груша",
+        source="text",
+    )
+    shared_word = Word(
+        deck_id=shared_deck.id,
+        word_de="das Wasser",
+        translation_ua="вода",
+        source="system",
+    )
+    db_session.add_all([word_orm_del, word_sql_del, shared_word])
+    await db_session.flush()
+
+    log_word_orm = ReviewLog(
+        user_id=user_orm.telegram_id,
+        word_id=word_orm_del.id,
+        rating=3,
+        source="cards",
+        state_before=0,
+        state_after=1,
+        reviewed_at=FIXED_UTC_1,
+    )
+    log_word_sql = ReviewLog(
+        user_id=user_orm.telegram_id,
+        word_id=word_sql_del.id,
+        rating=4,
+        source="session",
+        state_before=0,
+        state_after=2,
+        reviewed_at=FIXED_UTC_1,
+    )
+    log_user_orm = ReviewLog(
+        user_id=user_orm.telegram_id,
+        word_id=shared_word.id,
+        rating=2,
+        source="cards",
+        state_before=0,
+        state_after=1,
+        reviewed_at=FIXED_UTC_2,
+    )
+    log_user_sql = ReviewLog(
+        user_id=user_sql.telegram_id,
+        word_id=shared_word.id,
+        rating=3,
+        source="session",
+        state_before=0,
+        state_after=1,
+        reviewed_at=FIXED_UTC_2,
+    )
+    db_session.add_all([log_word_orm, log_word_sql, log_user_orm, log_user_sql])
+    await db_session.commit()
+
+    log_word_orm_id = log_word_orm.id
+    log_word_sql_id = log_word_sql.id
+    log_user_orm_id = log_user_orm.id
+    log_user_sql_id = log_user_sql.id
+    word_sql_del_id = word_sql_del.id
+    shared_deck_id = shared_deck.id
+    shared_word_id = shared_word.id
+
+    # 1. ORM delete of Word cascades its ReviewLog rows
+    await db_session.delete(word_orm_del)
+    await db_session.commit()
+    db_session.expire_all()
+    assert await db_session.get(ReviewLog, log_word_orm_id) is None
+
+    # 2. Direct SQL DELETE of Word cascades its ReviewLog rows
+    await db_session.execute(delete(Word).where(Word.id == word_sql_del_id))
+    await db_session.commit()
+    db_session.expire_all()
+    assert await db_session.get(ReviewLog, log_word_sql_id) is None
+
+    # 3. ORM delete of User cascades its ReviewLog rows without touching shared deck/word
+    fetched_user_orm = await db_session.get(User, LARGE_TELEGRAM_ID_A)
+    assert fetched_user_orm is not None
+    await db_session.delete(fetched_user_orm)
+    await db_session.commit()
+    db_session.expire_all()
+    assert await db_session.get(ReviewLog, log_user_orm_id) is None
+    assert await db_session.get(Deck, shared_deck_id) is not None
+    assert await db_session.get(Word, shared_word_id) is not None
+    assert await db_session.get(ReviewLog, log_user_sql_id) is not None
+
+    # 4. Direct SQL DELETE of User cascades its ReviewLog rows without touching shared deck/word
+    await db_session.execute(delete(User).where(User.telegram_id == LARGE_TELEGRAM_ID_B))
+    await db_session.commit()
+    db_session.expire_all()
+    assert await db_session.get(ReviewLog, log_user_sql_id) is None
+    assert await db_session.get(Deck, shared_deck_id) is not None
+    assert await db_session.get(Word, shared_word_id) is not None

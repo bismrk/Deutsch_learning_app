@@ -16,6 +16,7 @@ EXPECTED_APP_TABLES = frozenset(
         "decks",
         "words",
         "user_word_fsrs",
+        "review_log",
         "sessions",
         "attempts",
         "weekly_snapshots",
@@ -24,6 +25,8 @@ EXPECTED_APP_TABLES = frozenset(
 EXPECTED_CUSTOM_INDEXES = frozenset(
     {
         "ix_user_word_fsrs_user_id_due_at",
+        "ix_review_log_user_id_reviewed_at_desc",
+        "ix_review_log_user_id_word_id_reviewed_at",
         "ix_attempts_user_id_created_at_desc",
         "uq_words_deck_id_word_de_normalized",
         "uq_weekly_snapshots_user_id_week_start",
@@ -164,6 +167,18 @@ async def test_required_indexes_exist_in_pg_indexes(db_session: AsyncSession) ->
     assert snap_table == "weekly_snapshots"
     assert snap_def.startswith("CREATE UNIQUE INDEX ")
     assert "(user_id, week_start)" in snap_def
+
+    # 5. review_log(user_id, reviewed_at DESC)
+    assert "ix_review_log_user_id_reviewed_at_desc" in indexes
+    rl_desc_table, rl_desc_def = indexes["ix_review_log_user_id_reviewed_at_desc"]
+    assert rl_desc_table == "review_log"
+    assert "(user_id, reviewed_at DESC)" in rl_desc_def
+
+    # 6. review_log(user_id, word_id, reviewed_at)
+    assert "ix_review_log_user_id_word_id_reviewed_at" in indexes
+    rl_word_table, rl_word_def = indexes["ix_review_log_user_id_word_id_reviewed_at"]
+    assert rl_word_table == "review_log"
+    assert "(user_id, word_id, reviewed_at)" in rl_word_def
 
 
 async def _fetch_words_columns(database_url: str) -> dict[str, tuple[str, str]]:
@@ -660,9 +675,11 @@ async def test_translation_en_migration_cycle_preserves_existing_words_and_alemb
                 )
             ).scalar_one()
 
-        # 2. Upgrade to head -> words.translation_en VARCHAR(255) NULL added, row preserved
-        up_head = alembic_runner(test_database_url, "upgrade", "head")
-        assert up_head.returncode == 0, f"STDERR:\n{up_head.stderr}\nSTDOUT:\n{up_head.stdout}"
+        # 2. Upgrade to bf158ddbcfa5 -> words.translation_en VARCHAR(255) NULL added, row preserved
+        up_translation_en = alembic_runner(test_database_url, "upgrade", "bf158ddbcfa5")
+        assert up_translation_en.returncode == 0, (
+            f"STDERR:\n{up_translation_en.stderr}\nSTDOUT:\n{up_translation_en.stdout}"
+        )
 
         cols_after_up = await _fetch_words_columns(test_database_url)
         assert cols_after_up["translation_en"] == ("character varying", "YES")
@@ -743,6 +760,197 @@ async def test_translation_en_migration_cycle_preserves_existing_words_and_alemb
 
         cols_after_reup = await _fetch_words_columns(test_database_url)
         assert cols_after_reup["translation_en"] == ("character varying", "YES")
+
+        check_res = alembic_runner(test_database_url, "check")
+        assert check_res.returncode == 0, (
+            f"STDERR:\n{check_res.stderr}\nSTDOUT:\n{check_res.stdout}"
+        )
+    finally:
+        alembic_runner(test_database_url, "upgrade", "head")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
+            )
+        await engine.dispose()
+
+
+async def test_review_log_migration_cycle_preserves_existing_data_and_alembic_check(
+    test_database_url: str,
+    alembic_runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    migration_user_id = 9_880_000_005
+    engine = create_async_db_engine(test_database_url, poolclass=NullPool)
+    try:
+        # 1. Start at previous revision bf158ddbcfa5 (before review_log)
+        down_prev = alembic_runner(test_database_url, "downgrade", "bf158ddbcfa5")
+        assert down_prev.returncode == 0, (
+            f"STDERR:\n{down_prev.stderr}\nSTDOUT:\n{down_prev.stdout}"
+        )
+
+        tables_before, indexes_before = await _fetch_public_tables_and_indexes(test_database_url)
+        assert "review_log" not in tables_before
+        assert "ix_review_log_user_id_reviewed_at_desc" not in indexes_before
+        assert "ix_review_log_user_id_word_id_reviewed_at" not in indexes_before
+
+        # Seed existing user, deck, and word prior to upgrading
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
+            )
+            await conn.execute(
+                text("INSERT INTO users (telegram_id) VALUES (:uid)"),
+                {"uid": migration_user_id},
+            )
+            deck_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO decks (owner_id, title, level) "
+                        "VALUES (:uid, 'ReviewLog Migration Deck', 'A2') RETURNING id",
+                    ),
+                    {"uid": migration_user_id},
+                )
+            ).scalar_one()
+            word_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO words (deck_id, word_de, translation_ua) "
+                        "VALUES (:deck_id, 'die Erfahrung', 'досвід') RETURNING id",
+                    ),
+                    {"deck_id": deck_id},
+                )
+            ).scalar_one()
+
+        # 2. Upgrade to head -> review_log table, CHECKs, CASCADE FKs, and indexes exist
+        up_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert up_head.returncode == 0, f"STDERR:\n{up_head.stderr}\nSTDOUT:\n{up_head.stdout}"
+
+        tables_after_up, indexes_after_up = await _fetch_public_tables_and_indexes(
+            test_database_url,
+        )
+        assert "review_log" in tables_after_up
+        assert "ix_review_log_user_id_reviewed_at_desc" in indexes_after_up
+        assert "ix_review_log_user_id_word_id_reviewed_at" in indexes_after_up
+
+        async with engine.begin() as conn:
+            col_rows = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT column_name, data_type, is_nullable, character_maximum_length
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public' AND table_name = 'review_log'
+                        """,
+                    ),
+                )
+            ).all()
+            cols = {
+                row.column_name: (
+                    row.data_type,
+                    row.is_nullable,
+                    row.character_maximum_length,
+                )
+                for row in col_rows
+            }
+            assert cols == {
+                "id": ("bigint", "NO", None),
+                "user_id": ("bigint", "NO", None),
+                "word_id": ("integer", "NO", None),
+                "rating": ("integer", "NO", None),
+                "source": ("character varying", "NO", 16),
+                "state_before": ("integer", "NO", None),
+                "state_after": ("integer", "NO", None),
+                "reviewed_at": ("timestamp with time zone", "NO", None),
+            }
+
+            check_rows = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT con.conname
+                        FROM pg_constraint con
+                        JOIN pg_class rel ON rel.oid = con.conrelid
+                        JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                        WHERE nsp.nspname = 'public'
+                          AND rel.relname = 'review_log'
+                          AND con.contype = 'c'
+                        """,
+                    ),
+                )
+            ).all()
+            assert {row.conname for row in check_rows} == {
+                "ck_review_log_rating_range",
+                "ck_review_log_source_valid",
+                "ck_review_log_state_before_range",
+                "ck_review_log_state_after_range",
+            }
+
+            fk_rows = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT con.conname, con.confdeltype::text AS confdeltype
+                        FROM pg_constraint con
+                        JOIN pg_class rel ON rel.oid = con.conrelid
+                        JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                        WHERE nsp.nspname = 'public'
+                          AND rel.relname = 'review_log'
+                          AND con.contype = 'f'
+                        """,
+                    ),
+                )
+            ).all()
+            assert {row.conname: row.confdeltype for row in fk_rows} == {
+                "fk_review_log_user_id_users": "c",
+                "fk_review_log_word_id_words": "c",
+            }
+
+            log_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO review_log "
+                        "(user_id, word_id, rating, source, state_before, state_after) "
+                        "VALUES (:uid, :wid, 3, 'cards', 0, 1) RETURNING id",
+                    ),
+                    {"uid": migration_user_id, "wid": word_id},
+                )
+            ).scalar_one()
+            assert log_id >= 1
+
+        # 3. Downgrade -1 -> review_log and its indexes completely dropped; existing data intact
+        down_one = alembic_runner(test_database_url, "downgrade", "-1")
+        assert down_one.returncode == 0, f"STDERR:\n{down_one.stderr}\nSTDOUT:\n{down_one.stdout}"
+
+        tables_after_down, indexes_after_down = await _fetch_public_tables_and_indexes(
+            test_database_url,
+        )
+        assert "review_log" not in tables_after_down
+        assert "ix_review_log_user_id_reviewed_at_desc" not in indexes_after_down
+        assert "ix_review_log_user_id_word_id_reviewed_at" not in indexes_after_down
+
+        async with engine.connect() as conn:
+            preserved = (
+                await conn.execute(
+                    text("SELECT word_de, translation_ua FROM words WHERE id = :wid"),
+                    {"wid": word_id},
+                )
+            ).one()
+            assert preserved.word_de == "die Erfahrung"
+            assert preserved.translation_ua == "досвід"
+
+        # 4. Re-upgrade to head and verify `alembic check` returns exit code 0
+        reup_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert reup_head.returncode == 0, (
+            f"STDERR:\n{reup_head.stderr}\nSTDOUT:\n{reup_head.stdout}"
+        )
+
+        tables_after_reup, indexes_after_reup = await _fetch_public_tables_and_indexes(
+            test_database_url,
+        )
+        assert "review_log" in tables_after_reup
+        assert "ix_review_log_user_id_reviewed_at_desc" in indexes_after_reup
+        assert "ix_review_log_user_id_word_id_reviewed_at" in indexes_after_reup
 
         check_res = alembic_runner(test_database_url, "check")
         assert check_res.returncode == 0, (

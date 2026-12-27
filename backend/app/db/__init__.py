@@ -12,6 +12,7 @@ from app.db.base import (
 from app.db.models import (
     Attempt,
     Deck,
+    ReviewLog,
     TrainingSession,
     User,
     UserWordFSRS,
@@ -24,6 +25,7 @@ __all__ = [
     "Base",
     "Deck",
     "NAMING_CONVENTION",
+    "ReviewLog",
     "TrainingSession",
     "User",
     "UserWordFSRS",

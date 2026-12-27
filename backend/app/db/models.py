@@ -102,6 +102,11 @@ class User(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    review_logs: Mapped[list["ReviewLog"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
     sessions: Mapped[list["TrainingSession"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
@@ -195,6 +200,11 @@ class Word(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    review_logs: Mapped[list["ReviewLog"]] = relationship(
+        back_populates="word",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
 
 class UserWordFSRS(Base):
@@ -263,6 +273,50 @@ class UserWordFSRS(Base):
 
     user: Mapped["User"] = relationship(back_populates="fsrs_cards")
     word: Mapped["Word"] = relationship(back_populates="fsrs_cards")
+
+
+class ReviewLog(Base):
+    """Atomic log entry for every FSRS review from flashcards or training sessions."""
+
+    __tablename__ = "review_log"
+    __table_args__ = (
+        CheckConstraint("rating >= 1 AND rating <= 4", name="rating_range"),
+        CheckConstraint("source IN ('cards', 'session')", name="source_valid"),
+        CheckConstraint("state_before >= 0 AND state_before <= 3", name="state_before_range"),
+        CheckConstraint("state_after >= 0 AND state_after <= 3", name="state_after_range"),
+        Index("ix_review_log_user_id_reviewed_at_desc", "user_id", desc("reviewed_at")),
+        Index(
+            "ix_review_log_user_id_word_id_reviewed_at",
+            "user_id",
+            "word_id",
+            "reviewed_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("users.telegram_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    word_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("words.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    rating: Mapped[int] = mapped_column(Integer, nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    state_before: Mapped[int] = mapped_column(Integer, nullable=False)
+    state_after: Mapped[int] = mapped_column(Integer, nullable=False)
+    reviewed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        server_default=func.now(),
+    )
+
+    user: Mapped["User"] = relationship(back_populates="review_logs")
+    word: Mapped["Word"] = relationship(back_populates="review_logs")
 
 
 class TrainingSession(Base):
