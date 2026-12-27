@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
@@ -17,8 +17,9 @@ import pytest
 import respx
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.pool import NullPool
 
 from app.api.deps import get_llm_service, get_utc_now
 from app.api.sessions import get_llm_service as sessions_get_llm_service
@@ -32,6 +33,7 @@ from app.core.llm_service import (
     LLMService,
     LLMUnavailableError,
 )
+from app.core.rate_limit import DailyLLMLimitExceededError, check_and_increment_llm_quota
 from app.core.vocab_enrichment import (
     ALLOWED_CEFR_LEVELS,
     ALLOWED_NOUN_ARTICLES,
@@ -59,7 +61,7 @@ from app.core.vocab_enrichment import (
     select_word_ids_for_enrichment,
 )
 from app.core.vocab_enrichment import main as cli_main
-from app.db.base import get_db
+from app.db.base import create_async_db_engine, create_session_factory, get_db
 from app.db.models import Deck, User, UserWordFSRS, Word
 from app.db.users import DEFAULT_DECK_LEVEL, DEFAULT_DECK_TITLE
 from app.main import create_app
@@ -3453,3 +3455,478 @@ async def test_enrich_noun_article_with_real_llm_service_via_respx(
     assert w_noun.part_of_speech == "noun"
     assert w_noun.cefr_level == "A1"
     assert w_noun.translation_en == "Email"
+
+
+# ---------------------------------------------------------------------------
+# Multi-connection PostgreSQL tests: 3-phase tx/lock release & concurrency
+# ---------------------------------------------------------------------------
+
+USER_ENRICH_LOCKS_ID = 7_950_000_201
+USER_ENRICH_CONC_MUT_ID = 7_950_000_202
+USER_ENRICH_QUOTA_RACE_ID = 7_950_000_203
+USER_ENRICH_LLM_ERR_ID = 7_950_000_204
+
+
+@dataclass
+class AsyncEnrichmentLLM:
+    """Async LLM stub allowing DB lock probes and concurrent mutations during Phase 2."""
+
+    handler: Callable[[list[dict[str, Any]], int], Awaitable[WordEnrichmentBatchResponse]]
+    calls: list[list[dict[str, Any]]] = field(default_factory=list)
+
+    async def generate_structured(
+        self,
+        *,
+        response_model: type[BaseModel],
+        messages: Any = None,
+        system_prompt: str | None = None,
+        user_prompt: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> BaseModel:
+        del messages, system_prompt, temperature, max_tokens
+        assert response_model is WordEnrichmentBatchResponse
+        words_batch = _extract_prompt_words(user_prompt)
+        call_index = len(self.calls)
+        self.calls.append(words_batch)
+        return await self.handler(words_batch, call_index)
+
+
+async def test_enrich_user_vocabulary_releases_tx_and_locks_during_llm_calls(
+    migrated_test_db_url: str,
+) -> None:
+    """Prove enrich_user_vocabulary runs LLM calls with no open DB tx and no row locks."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    test_ids = (USER_ENRICH_LOCKS_ID,)
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await setup_db.commit()
+            _, deck = await _seed_user_and_deck(
+                setup_db,
+                USER_ENRICH_LOCKS_ID,
+                daily_llm_calls=0,
+                llm_calls_reset_date=FIXED_NOW.date(),
+            )
+            w1 = await _add_word(
+                setup_db,
+                deck_id=deck.id,
+                word_de="Kommen",
+                translation_ua="приходити",
+            )
+            w2 = await _add_word(
+                setup_db,
+                deck_id=deck.id,
+                word_de="Geben",
+                translation_ua="давати",
+            )
+            w3 = await _add_word(
+                setup_db,
+                deck_id=deck.id,
+                word_de="Tisch",
+                translation_ua="стіл",
+            )
+            await setup_db.commit()
+            word_ids = [w1.id, w2.id, w3.id]
+
+        checked_batches: list[tuple[int, bool]] = []
+
+        async with session_factory() as worker_db:
+
+            async def _probe_during_llm(
+                batch: list[dict[str, Any]],
+                batch_idx: int,
+            ) -> WordEnrichmentBatchResponse:
+                assert worker_db.in_transaction() is False
+
+                # Separate connection must acquire FOR UPDATE NOWAIT on users & words
+                async with session_factory() as probe_db:
+                    locked_uid = (
+                        await probe_db.execute(
+                            select(User.telegram_id)
+                            .where(User.telegram_id == USER_ENRICH_LOCKS_ID)
+                            .with_for_update(nowait=True),
+                        )
+                    ).scalar_one()
+                    assert locked_uid == USER_ENRICH_LOCKS_ID
+
+                    locked_wids = (
+                        (
+                            await probe_db.execute(
+                                select(Word.id)
+                                .where(Word.id.in_(word_ids))
+                                .with_for_update(nowait=True),
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    assert set(locked_wids) == set(word_ids)
+                    await probe_db.rollback()
+
+                checked_batches.append((batch_idx, worker_db.in_transaction()))
+                items: list[WordEnrichmentLLMItem] = []
+                for entry in batch:
+                    if entry["word_de"] == "Tisch":
+                        items.append(
+                            WordEnrichmentLLMItem(
+                                word_id=entry["word_id"],
+                                part_of_speech="noun",
+                                article="der",
+                                partizip_ii=None,
+                                cefr_level="A1",
+                                example_de="Der **Tisch** steht im Zimmer.",
+                                translation_en="Table",
+                            ),
+                        )
+                    else:
+                        items.append(
+                            WordEnrichmentLLMItem(
+                                word_id=entry["word_id"],
+                                part_of_speech="verb",
+                                article=None,
+                                partizip_ii="ist gekommen"
+                                if entry["word_de"] == "Kommen"
+                                else "hat gegeben",
+                                cefr_level="A1",
+                                example_de=f"Er wird **{entry['word_de']}**.",
+                                translation_en="Verb",
+                            ),
+                        )
+                return WordEnrichmentBatchResponse(items=items)
+
+            result = await enrich_user_vocabulary(
+                worker_db,
+                AsyncEnrichmentLLM(handler=_probe_during_llm),  # type: ignore[arg-type]
+                user_id=USER_ENRICH_LOCKS_ID,
+                batch_size=2,
+                enforce_quota=True,
+                settings=Settings(_env_file=None, daily_llm_limit=10),
+                now=FIXED_NOW,
+            )
+
+        assert checked_batches == [(0, False), (1, False)]
+        assert result == EnrichmentResult(processed=3, verbs_updated=2, remaining=0)
+
+        async with session_factory() as verify_db:
+            user_row = (
+                await verify_db.execute(
+                    select(User).where(User.telegram_id == USER_ENRICH_LOCKS_ID),
+                )
+            ).scalar_one()
+            assert user_row.daily_llm_calls == 2
+
+            words_after = (
+                (
+                    await verify_db.execute(
+                        select(Word).where(Word.id.in_(word_ids)).order_by(Word.id.asc()),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert [w.word_de for w in words_after] == ["Kommen", "Geben", "der Tisch"]
+    finally:
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_enrich_user_vocabulary_handles_concurrent_delete_and_update_during_phase_2(
+    migrated_test_db_url: str,
+) -> None:
+    """Phase 3 reload skips concurrently deleted words and preserves fresh non-empty fields."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    test_ids = (USER_ENRICH_CONC_MUT_ID,)
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await setup_db.commit()
+            _, deck = await _seed_user_and_deck(setup_db, USER_ENRICH_CONC_MUT_ID)
+            w1 = await _add_word(setup_db, deck_id=deck.id, word_de="Lampe", translation_ua="лампа")
+            w2 = await _add_word(
+                setup_db,
+                deck_id=deck.id,
+                word_de="Fenster",
+                translation_ua="вікно",
+            )
+            w3 = await _add_word(
+                setup_db,
+                deck_id=deck.id,
+                word_de="Stuhl",
+                translation_ua="стілець",
+            )
+            await setup_db.commit()
+            w1_id, w2_id, w3_id = w1.id, w2.id, w3.id
+
+        async with session_factory() as worker_db:
+
+            async def _mutate_concurrently_during_llm(
+                batch: list[dict[str, Any]],
+                _batch_idx: int,
+            ) -> WordEnrichmentBatchResponse:
+                assert worker_db.in_transaction() is False
+                # Concurrently delete w2 and update w3 on another DB connection
+                async with session_factory() as concurrent_db:
+                    await concurrent_db.execute(delete(Word).where(Word.id == w2_id))
+                    row_w3 = (
+                        await concurrent_db.execute(select(Word).where(Word.id == w3_id))
+                    ).scalar_one()
+                    row_w3.part_of_speech = "noun"
+                    row_w3.example_de = "Manuell gesetztes Beispiel."
+                    await concurrent_db.commit()
+
+                return WordEnrichmentBatchResponse(
+                    items=[
+                        WordEnrichmentLLMItem(
+                            word_id=entry["word_id"],
+                            part_of_speech="noun",
+                            article="die"
+                            if entry["word_id"] == w1_id
+                            else ("das" if entry["word_id"] == w2_id else "der"),
+                            partizip_ii=None,
+                            cefr_level="A1",
+                            example_de=f"LLM Beispiel für **{entry['word_de']}**.",
+                            translation_en=f"EN-{entry['word_de']}",
+                        )
+                        for entry in batch
+                    ],
+                )
+
+            result = await enrich_user_vocabulary(
+                worker_db,
+                AsyncEnrichmentLLM(handler=_mutate_concurrently_during_llm),  # type: ignore[arg-type]
+                user_id=USER_ENRICH_CONC_MUT_ID,
+                batch_size=10,
+                enforce_quota=False,
+            )
+
+        assert result == EnrichmentResult(processed=2, verbs_updated=0, remaining=0)
+
+        async with session_factory() as verify_db:
+            persisted_w1 = (
+                await verify_db.execute(select(Word).where(Word.id == w1_id))
+            ).scalar_one()
+            persisted_w2 = (
+                await verify_db.execute(select(Word).where(Word.id == w2_id))
+            ).scalar_one_or_none()
+            persisted_w3 = (
+                await verify_db.execute(select(Word).where(Word.id == w3_id))
+            ).scalar_one()
+
+            assert persisted_w1.word_de == "die Lampe"
+            assert persisted_w1.translation_en == "EN-Lampe"
+            assert persisted_w2 is None
+            # Fresh non-empty example_de from concurrent writer MUST be preserved
+            assert persisted_w3.example_de == "Manuell gesetztes Beispiel."
+            assert persisted_w3.word_de == "der Stuhl"
+            assert persisted_w3.cefr_level == "A1"
+            assert persisted_w3.translation_en == "EN-Stuhl"
+    finally:
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_enrich_user_vocabulary_phase_3_quota_race_rolls_back_only_current_batch(
+    migrated_test_db_url: str,
+) -> None:
+    """Quota exhausted concurrently during batch 2 Phase 2 raises 429 while keeping batch 1."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    test_ids = (USER_ENRICH_QUOTA_RACE_ID,)
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await setup_db.commit()
+            _, deck = await _seed_user_and_deck(
+                setup_db,
+                USER_ENRICH_QUOTA_RACE_ID,
+                daily_llm_calls=0,
+                llm_calls_reset_date=FIXED_NOW.date(),
+            )
+            words = [
+                await _add_word(
+                    setup_db,
+                    deck_id=deck.id,
+                    word_de=f"Wort{i}",
+                    translation_ua=f"слово {i}",
+                )
+                for i in range(1, 5)
+            ]
+            await setup_db.commit()
+            word_ids = [w.id for w in words]
+
+        async with session_factory() as worker_db:
+
+            async def _race_quota_on_second_batch(
+                batch: list[dict[str, Any]],
+                batch_idx: int,
+            ) -> WordEnrichmentBatchResponse:
+                assert worker_db.in_transaction() is False
+                if batch_idx == 1:
+                    # Exhaust remaining quota slot (1 -> 2 out of limit=2) concurrently
+                    async with session_factory() as racer_db:
+                        await check_and_increment_llm_quota(
+                            racer_db,
+                            USER_ENRICH_QUOTA_RACE_ID,
+                            daily_limit=2,
+                            today=FIXED_NOW,
+                        )
+                        await racer_db.commit()
+
+                return WordEnrichmentBatchResponse(
+                    items=[
+                        WordEnrichmentLLMItem(
+                            word_id=entry["word_id"],
+                            part_of_speech="noun",
+                            article="das",
+                            partizip_ii=None,
+                            cefr_level="A1",
+                            example_de=f"Das **{entry['word_de']}** ist klar.",
+                            translation_en=f"Word {entry['word_id']}",
+                        )
+                        for entry in batch
+                    ],
+                )
+
+            with pytest.raises(DailyLLMLimitExceededError) as exc_info:
+                await enrich_user_vocabulary(
+                    worker_db,
+                    AsyncEnrichmentLLM(handler=_race_quota_on_second_batch),  # type: ignore[arg-type]
+                    user_id=USER_ENRICH_QUOTA_RACE_ID,
+                    batch_size=2,
+                    enforce_quota=True,
+                    settings=Settings(_env_file=None, daily_llm_limit=2),
+                    now=FIXED_NOW,
+                )
+            assert exc_info.value.status_code == 429
+
+        async with session_factory() as verify_db:
+            rows = (
+                (
+                    await verify_db.execute(
+                        select(Word).where(Word.id.in_(word_ids)).order_by(Word.id.asc()),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            # Batch 1 committed and preserved
+            assert rows[0].part_of_speech == "noun"
+            assert rows[1].part_of_speech == "noun"
+            # Batch 2 rolled back cleanly
+            assert rows[2].part_of_speech is None
+            assert rows[3].part_of_speech is None
+
+            user_row = (
+                await verify_db.execute(
+                    select(User).where(User.telegram_id == USER_ENRICH_QUOTA_RACE_ID),
+                )
+            ).scalar_one()
+            assert user_row.daily_llm_calls == 2
+    finally:
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_enrich_user_vocabulary_phase_2_llm_error_preserves_prior_batches_and_quota(
+    migrated_test_db_url: str,
+) -> None:
+    """LLMError in batch 2 Phase 2 leaves batch 1 committed and does not spend batch 2 quota."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    test_ids = (USER_ENRICH_LLM_ERR_ID,)
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await setup_db.commit()
+            _, deck = await _seed_user_and_deck(
+                setup_db,
+                USER_ENRICH_LLM_ERR_ID,
+                daily_llm_calls=0,
+                llm_calls_reset_date=FIXED_NOW.date(),
+            )
+            words = [
+                await _add_word(
+                    setup_db,
+                    deck_id=deck.id,
+                    word_de=f"Begriff{i}",
+                    translation_ua=f"поняття {i}",
+                )
+                for i in range(1, 5)
+            ]
+            await setup_db.commit()
+            word_ids = [w.id for w in words]
+
+        async with session_factory() as worker_db:
+
+            async def _fail_on_second_batch(
+                batch: list[dict[str, Any]],
+                batch_idx: int,
+            ) -> WordEnrichmentBatchResponse:
+                assert worker_db.in_transaction() is False
+                if batch_idx == 1:
+                    raise LLMUnavailableError("Simulated provider outage on batch 2")
+                return WordEnrichmentBatchResponse(
+                    items=[
+                        WordEnrichmentLLMItem(
+                            word_id=entry["word_id"],
+                            part_of_speech="noun",
+                            article="der",
+                            partizip_ii=None,
+                            cefr_level="A2",
+                            example_de=f"Der **{entry['word_de']}** ist wichtig.",
+                            translation_en=f"Term {entry['word_id']}",
+                        )
+                        for entry in batch
+                    ],
+                )
+
+            with pytest.raises(LLMUnavailableError):
+                await enrich_user_vocabulary(
+                    worker_db,
+                    AsyncEnrichmentLLM(handler=_fail_on_second_batch),  # type: ignore[arg-type]
+                    user_id=USER_ENRICH_LLM_ERR_ID,
+                    batch_size=2,
+                    enforce_quota=True,
+                    settings=Settings(_env_file=None, daily_llm_limit=5),
+                    now=FIXED_NOW,
+                )
+
+        async with session_factory() as verify_db:
+            rows = (
+                (
+                    await verify_db.execute(
+                        select(Word).where(Word.id.in_(word_ids)).order_by(Word.id.asc()),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert rows[0].part_of_speech == "noun"
+            assert rows[1].part_of_speech == "noun"
+            assert rows[2].part_of_speech is None
+            assert rows[3].part_of_speech is None
+
+            user_row = (
+                await verify_db.execute(
+                    select(User).where(User.telegram_id == USER_ENRICH_LLM_ERR_ID),
+                )
+            ).scalar_one()
+            assert user_row.daily_llm_calls == 1
+    finally:
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await cleanup_db.commit()
+        await engine.dispose()

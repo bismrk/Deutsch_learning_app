@@ -22,6 +22,7 @@ from app.core.rate_limit import (
     LLMQuotaStatus,
     check_and_increment_llm_quota,
     enforce_daily_llm_limit,
+    ensure_llm_quota_available,
     resolve_utc_date,
 )
 from app.db.base import create_async_db_engine, create_session_factory, get_db
@@ -673,3 +674,315 @@ async def test_concurrent_requests_enforce_exact_quota_with_select_for_update(
             await cleanup_session.execute(delete(User).where(User.telegram_id.in_(test_ids)))
             await cleanup_session.commit()
         await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# Unit & PostgreSQL integration tests for read-only ensure_llm_quota_available
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("bad_user_id", "bad_limit", "bad_required"),
+    [
+        (0, 10, 1),
+        (-1, 10, 1),
+        (True, 10, 1),
+        (1 << 63, 10, 1),
+        ("123", 10, 1),
+        (USER_A_ID, -1, 1),
+        (USER_A_ID, False, 1),
+        (USER_A_ID, "10", 1),
+        (USER_A_ID, 10, 0),
+        (USER_A_ID, 10, -2),
+        (USER_A_ID, 10, True),
+        (USER_A_ID, 10, False),
+        (USER_A_ID, 10, "2"),
+        (USER_A_ID, 10, 1.5),
+    ],
+)
+async def test_ensure_llm_quota_available_rejects_invalid_arguments(
+    bad_user_id: Any,
+    bad_limit: Any,
+    bad_required: Any,
+) -> None:
+    with pytest.raises(ValueError):
+        await ensure_llm_quota_available(
+            None,  # type: ignore[arg-type]
+            bad_user_id,
+            required_calls=bad_required,
+            daily_limit=bad_limit,
+            today=DAY_1,
+        )
+
+
+async def test_ensure_llm_quota_available_rejects_naive_datetime_and_bad_today_type() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await ensure_llm_quota_available(
+            None,  # type: ignore[arg-type]
+            USER_A_ID,
+            daily_limit=10,
+            today=datetime(2026, 5, 1, 12, 0),
+        )
+
+    with pytest.raises(TypeError):
+        await ensure_llm_quota_available(
+            None,  # type: ignore[arg-type]
+            USER_A_ID,
+            daily_limit=10,
+            today="2026-05-01",  # type: ignore[arg-type]
+        )
+
+
+async def test_ensure_llm_quota_available_plain_select_no_for_update_and_no_mutations(
+    db_session: AsyncSession,
+) -> None:
+    db_session.add(
+        User(
+            telegram_id=USER_A_ID,
+            daily_llm_calls=99,
+            llm_calls_reset_date=None,
+        ),
+    )
+    await db_session.flush()
+
+    executed_sql: list[str] = []
+    sync_engine = db_session.get_bind().engine
+
+    def _capture_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        status_existing = await ensure_llm_quota_available(
+            db_session,
+            USER_A_ID,
+            required_calls=2,
+            daily_limit=5,
+            today=DAY_1,
+        )
+        status_missing = await ensure_llm_quota_available(
+            db_session,
+            USER_B_ID,
+            required_calls=1,
+            daily_limit=5,
+            today=DAY_1,
+        )
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _capture_sql)
+
+    assert status_existing == LLMQuotaStatus(
+        user_id=USER_A_ID,
+        daily_llm_calls=0,
+        daily_llm_limit=5,
+        remaining=5,
+        reset_date=DAY_1,
+    )
+    assert status_missing == LLMQuotaStatus(
+        user_id=USER_B_ID,
+        daily_llm_calls=0,
+        daily_llm_limit=5,
+        remaining=5,
+        reset_date=DAY_1,
+    )
+
+    assert executed_sql
+    assert all("FOR UPDATE" not in sql.upper() for sql in executed_sql)
+    assert all(
+        not any(verb in sql.upper() for verb in ("INSERT", "UPDATE", "DELETE"))
+        for sql in executed_sql
+    )
+    assert any("FROM users" in sql for sql in executed_sql)
+
+    # Existing user row must NOT be mutated; missing user must NOT be created
+    persisted_a = (
+        await db_session.execute(
+            select(User)
+            .where(User.telegram_id == USER_A_ID)
+            .execution_options(populate_existing=True),
+        )
+    ).scalar_one()
+    assert persisted_a.daily_llm_calls == 99
+    assert persisted_a.llm_calls_reset_date is None
+
+    persisted_b = (
+        await db_session.execute(
+            select(User)
+            .where(User.telegram_id == USER_B_ID)
+            .execution_options(populate_existing=True),
+        )
+    ).scalar_one_or_none()
+    assert persisted_b is None
+
+
+async def test_ensure_llm_quota_available_utc_rollover_future_date_and_required_calls(
+    db_session: AsyncSession,
+) -> None:
+    db_session.add_all(
+        [
+            User(telegram_id=USER_A_ID, daily_llm_calls=4, llm_calls_reset_date=DAY_1),
+            User(telegram_id=USER_B_ID, daily_llm_calls=4, llm_calls_reset_date=DAY_3),
+        ],
+    )
+    await db_session.flush()
+
+    # Same UTC day: 4/5 used -> required_calls=1 ok, required_calls=2 -> 429
+    ok_one = await ensure_llm_quota_available(
+        db_session,
+        USER_A_ID,
+        required_calls=1,
+        daily_limit=5,
+        today=DAY_1,
+    )
+    assert ok_one == LLMQuotaStatus(
+        user_id=USER_A_ID,
+        daily_llm_calls=4,
+        daily_llm_limit=5,
+        remaining=1,
+        reset_date=DAY_1,
+    )
+
+    with pytest.raises(DailyLLMLimitExceededError) as exc_two:
+        await ensure_llm_quota_available(
+            db_session,
+            USER_A_ID,
+            required_calls=2,
+            daily_limit=5,
+            today=DAY_1,
+        )
+    assert exc_two.value.status_code == 429
+    assert exc_two.value.detail == DEFAULT_RATE_LIMIT_DETAIL_UA
+    assert exc_two.value.daily_llm_calls == 4
+    assert exc_two.value.daily_llm_limit == 5
+    assert exc_two.value.reset_date == DAY_1
+
+    # Next UTC day (via offset datetime crossing UTC midnight): effective counter resets to 0
+    cross_midnight_dt = datetime(2026, 5, 1, 23, 30, tzinfo=timezone(timedelta(hours=-2)))
+    ok_rollover = await ensure_llm_quota_available(
+        db_session,
+        USER_A_ID,
+        required_calls=5,
+        daily_limit=5,
+        today=cross_midnight_dt,
+    )
+    assert ok_rollover == LLMQuotaStatus(
+        user_id=USER_A_ID,
+        daily_llm_calls=0,
+        daily_llm_limit=5,
+        remaining=5,
+        reset_date=DAY_2,
+    )
+
+    with pytest.raises(DailyLLMLimitExceededError) as exc_over_limit:
+        await ensure_llm_quota_available(
+            db_session,
+            USER_A_ID,
+            required_calls=6,
+            daily_limit=5,
+            today=DAY_2,
+        )
+    assert exc_over_limit.value.status_code == 429
+    assert exc_over_limit.value.daily_llm_calls == 0
+
+    # Future reset date preserves stored daily_llm_calls (does NOT reset)
+    ok_future = await ensure_llm_quota_available(
+        db_session,
+        USER_B_ID,
+        required_calls=1,
+        daily_limit=5,
+        today=DAY_2,
+    )
+    assert ok_future == LLMQuotaStatus(
+        user_id=USER_B_ID,
+        daily_llm_calls=4,
+        daily_llm_limit=5,
+        remaining=1,
+        reset_date=DAY_3,
+    )
+
+    with pytest.raises(DailyLLMLimitExceededError) as exc_future:
+        await ensure_llm_quota_available(
+            db_session,
+            USER_B_ID,
+            required_calls=2,
+            daily_limit=5,
+            today=DAY_2,
+        )
+    assert exc_future.value.status_code == 429
+    assert exc_future.value.daily_llm_calls == 4
+    assert exc_future.value.reset_date == DAY_3
+
+    # Neither user row was modified in PostgreSQL
+    persisted_a = await db_session.get(User, USER_A_ID)
+    persisted_b = await db_session.get(User, USER_B_ID)
+    assert persisted_a is not None
+    assert persisted_a.daily_llm_calls == 4
+    assert persisted_a.llm_calls_reset_date == DAY_1
+    assert persisted_b is not None
+    assert persisted_b.daily_llm_calls == 4
+    assert persisted_b.llm_calls_reset_date == DAY_3
+
+
+async def test_ensure_llm_quota_available_zero_limit_settings_and_user_isolation(
+    db_session: AsyncSession,
+) -> None:
+    db_session.add_all(
+        [
+            User(telegram_id=USER_A_ID, daily_llm_calls=2, llm_calls_reset_date=DAY_1),
+            User(telegram_id=USER_B_ID, daily_llm_calls=0, llm_calls_reset_date=DAY_1),
+        ],
+    )
+    await db_session.flush()
+
+    # daily_limit == 0 rejects missing, active, and rollover users without mutating DB
+    missing_id = 6_100_000_099
+    for uid, check_day, expected_calls in (
+        (missing_id, DAY_1, 0),
+        (USER_A_ID, DAY_1, 2),
+        (USER_A_ID, DAY_2, 0),
+    ):
+        with pytest.raises(DailyLLMLimitExceededError) as exc_zero:
+            await ensure_llm_quota_available(
+                db_session,
+                uid,
+                required_calls=1,
+                daily_limit=0,
+                today=check_day,
+            )
+        assert exc_zero.value.status_code == 429
+        assert exc_zero.value.daily_llm_calls == expected_calls
+        assert exc_zero.value.daily_llm_limit == 0
+
+    assert await db_session.get(User, missing_id) is None
+
+    # Strict user_id isolation + settings resolution
+    custom_settings = Settings(_env_file=None, daily_llm_limit=2)
+    with pytest.raises(DailyLLMLimitExceededError):
+        await ensure_llm_quota_available(
+            db_session,
+            USER_A_ID,
+            required_calls=1,
+            settings=custom_settings,
+            today=DAY_1,
+        )
+
+    status_b = await ensure_llm_quota_available(
+        db_session,
+        USER_B_ID,
+        required_calls=2,
+        settings=custom_settings,
+        today=DAY_1,
+    )
+    assert status_b == LLMQuotaStatus(
+        user_id=USER_B_ID,
+        daily_llm_calls=0,
+        daily_llm_limit=2,
+        remaining=2,
+        reset_date=DAY_1,
+    )
