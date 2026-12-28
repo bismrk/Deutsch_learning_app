@@ -170,6 +170,8 @@ def test_base_metadata_registers_all_eight_tables_and_naming_convention() -> Non
     assert isinstance(attempts_table.c.word_ids.type, JSONB)
     assert isinstance(attempts_table.c.question_payload.type, JSONB)
     assert isinstance(attempts_table.c.fsrs_ratings.type, JSONB)
+    assert isinstance(attempts_table.c.evaluation_payload.type, JSONB)
+    assert attempts_table.c.evaluation_payload.nullable is True
 
     for table_name, col_name in (
         ("users", "created_at"),
@@ -303,7 +305,7 @@ async def test_postgres_column_types_match_specification(db_session: AsyncSessio
     assert columns[("review_log", "reviewed_at")] == ("timestamp with time zone", "NO")
 
     # JSONB fields on attempts
-    for col_name in ("word_ids", "question_payload", "fsrs_ratings"):
+    for col_name in ("word_ids", "question_payload", "fsrs_ratings", "evaluation_payload"):
         assert columns[("attempts", col_name)][0] == "jsonb"
 
     # DATE fields
@@ -325,6 +327,7 @@ async def test_postgres_column_types_match_specification(db_session: AsyncSessio
         "is_correct",
         "grammar_score",
         "fsrs_ratings",
+        "evaluation_payload",
         "youtube_topic",
     ):
         assert columns[("attempts", col_name)][1] == "YES"
@@ -615,6 +618,7 @@ async def test_sessions_and_attempts_crud_unfinished_and_evaluated_jsonb(
     assert fetched_attempt.is_correct is None
     assert fetched_attempt.grammar_score is None
     assert fetched_attempt.fsrs_ratings is None
+    assert fetched_attempt.evaluation_payload is None
     assert fetched_attempt.youtube_topic is None
     assert fetched_attempt.created_at == FIXED_UTC_1
 
@@ -623,11 +627,34 @@ async def test_sessions_and_attempts_crud_unfinished_and_evaluated_jsonb(
         {"word_id": 14, "fsrs_rating": 2},
         {"word_id": 29, "fsrs_rating": 2},
     ]
+    evaluation_payload = {
+        "is_correct": True,
+        "grammar_score": 92,
+        "corrected_answer": "Ich kam zu spät, weil der Zug Verspätung hatte.",
+        "word_ratings": [
+            {
+                "word_id": 14,
+                "word_de": "der Zug",
+                "fsrs_rating": 2,
+                "note_ua": "Використано правильно.",
+            },
+            {
+                "word_id": 29,
+                "word_de": "die Verspätung",
+                "fsrs_rating": 2,
+                "note_ua": "Використано правильно.",
+            },
+        ],
+        "errors": [],
+        "youtube_topic": "Порядок слів у реченні з weil німецька B1",
+        "summary_ua": "Гарна робота!",
+    }
     fetched_attempt.user_answer = "Ich kam zu spät, weil der Zug Verspätung hatte."
     fetched_attempt.used_hint = True
     fetched_attempt.is_correct = True
     fetched_attempt.grammar_score = 92
     fetched_attempt.fsrs_ratings = ratings_payload
+    fetched_attempt.evaluation_payload = evaluation_payload
     fetched_attempt.youtube_topic = "Порядок слів у реченні з weil німецька B1"
     fetched_session.status = "completed"
     await db_session.commit()
@@ -638,6 +665,7 @@ async def test_sessions_and_attempts_crud_unfinished_and_evaluated_jsonb(
     assert updated_attempt.is_correct is True
     assert updated_attempt.grammar_score == 92
     assert updated_attempt.fsrs_ratings == ratings_payload
+    assert updated_attempt.evaluation_payload == evaluation_payload
     assert updated_attempt.youtube_topic == "Порядок слів у реченні з weil німецька B1"
 
     session_id = training_session.id

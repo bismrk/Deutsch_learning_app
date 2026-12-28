@@ -1026,9 +1026,9 @@ async def test_session_generating_status_and_partial_unique_index_migration_cycl
                 )
             ).scalar_one()
 
-        # 2. Upgrade to head -> 4-status CHECK + partial unique index created, existing rows intact
-        up_head = alembic_runner(test_database_url, "upgrade", "head")
-        assert up_head.returncode == 0, f"STDERR:\n{up_head.stderr}\nSTDOUT:\n{up_head.stdout}"
+        # 2. Upgrade to f4d54306e7ec -> 4-status CHECK + partial unique index created, rows intact
+        up_rev = alembic_runner(test_database_url, "upgrade", "f4d54306e7ec")
+        assert up_rev.returncode == 0, f"STDERR:\n{up_rev.stderr}\nSTDOUT:\n{up_rev.stdout}"
 
         _, indexes_after_up = await _fetch_public_tables_and_indexes(test_database_url)
         assert "uq_sessions_one_active_or_generating_per_user" in indexes_after_up
@@ -1119,5 +1119,151 @@ async def test_session_generating_status_and_partial_unique_index_migration_cycl
             await conn.execute(
                 text("DELETE FROM users WHERE telegram_id IN (:u1, :u2)"),
                 {"u1": test_uids[0], "u2": test_uids[1]},
+            )
+        await engine.dispose()
+
+
+async def _fetch_attempts_columns(database_url: str) -> dict[str, tuple[str, str]]:
+    engine = create_async_db_engine(database_url, poolclass=NullPool)
+    try:
+        async with engine.connect() as conn:
+            result = await conn.execute(
+                text(
+                    """
+                    SELECT column_name, data_type, is_nullable
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'attempts'
+                    """,
+                ),
+            )
+            return {row.column_name: (row.data_type, row.is_nullable) for row in result}
+    finally:
+        await engine.dispose()
+
+
+async def test_attempt_evaluation_payload_migration_cycle_preserves_existing_attempts(
+    test_database_url: str,
+    alembic_runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    migration_user_id = 9_880_000_008
+    engine = create_async_db_engine(test_database_url, poolclass=NullPool)
+    try:
+        # 1. Start at previous revision f4d54306e7ec (before attempts.evaluation_payload)
+        down_prev = alembic_runner(test_database_url, "downgrade", "f4d54306e7ec")
+        assert down_prev.returncode == 0, (
+            f"STDERR:\n{down_prev.stderr}\nSTDOUT:\n{down_prev.stdout}"
+        )
+
+        cols_before = await _fetch_attempts_columns(test_database_url)
+        assert "evaluation_payload" not in cols_before
+
+        # Seed existing user, session, and attempt row prior to upgrading
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
+            )
+            await conn.execute(
+                text("INSERT INTO users (telegram_id) VALUES (:uid)"),
+                {"uid": migration_user_id},
+            )
+            session_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO sessions (user_id, mode, total_exercises, status) "
+                        "VALUES (:uid, 'mix', 1, 'completed') RETURNING id",
+                    ),
+                    {"uid": migration_user_id},
+                )
+            ).scalar_one()
+            attempt_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO attempts ("
+                        "session_id, user_id, word_ids, exercise_type, level, grammar_topic, "
+                        "question_payload, user_answer, used_hint, is_correct, grammar_score, "
+                        "fsrs_ratings, youtube_topic"
+                        ") VALUES ("
+                        ":sid, :uid, '[10]'::jsonb, 'translation', 'A1', 'Präsens', "
+                        "'{\"task_text\": \"Привіт\"}'::jsonb, 'Hallo.', false, true, 95, "
+                        "'[{\"word_id\": 10, \"fsrs_rating\": 4}]'::jsonb, 'Präsens A1'"
+                        ") RETURNING id",
+                    ),
+                    {"sid": session_id, "uid": migration_user_id},
+                )
+            ).scalar_one()
+
+        # 2. Upgrade to a6f012c57d8f -> attempts.evaluation_payload JSONB NULL added, row preserved
+        up_rev = alembic_runner(test_database_url, "upgrade", "a6f012c57d8f")
+        assert up_rev.returncode == 0, f"STDERR:\n{up_rev.stderr}\nSTDOUT:\n{up_rev.stdout}"
+
+        cols_after_up = await _fetch_attempts_columns(test_database_url)
+        assert cols_after_up["evaluation_payload"] == ("jsonb", "YES")
+
+        async with engine.begin() as conn:
+            row = (
+                await conn.execute(
+                    text(
+                        "SELECT user_answer, is_correct, grammar_score, evaluation_payload "
+                        "FROM attempts WHERE id = :aid",
+                    ),
+                    {"aid": attempt_id},
+                )
+            ).one()
+            assert row.user_answer == "Hallo."
+            assert row.is_correct is True
+            assert row.grammar_score == 95
+            assert row.evaluation_payload is None
+
+            await conn.execute(
+                text(
+                    "UPDATE attempts "
+                    'SET evaluation_payload = \'{"is_correct": true, "grammar_score": 95}\'::jsonb '
+                    "WHERE id = :aid",
+                ),
+                {"aid": attempt_id},
+            )
+
+        # 3. Downgrade -1 -> evaluation_payload dropped, existing attempt row preserved intact
+        down_one = alembic_runner(test_database_url, "downgrade", "-1")
+        assert down_one.returncode == 0, f"STDERR:\n{down_one.stderr}\nSTDOUT:\n{down_one.stdout}"
+
+        cols_after_down = await _fetch_attempts_columns(test_database_url)
+        assert "evaluation_payload" not in cols_after_down
+
+        async with engine.connect() as conn:
+            preserved = (
+                await conn.execute(
+                    text(
+                        "SELECT user_answer, is_correct, grammar_score, youtube_topic "
+                        "FROM attempts WHERE id = :aid",
+                    ),
+                    {"aid": attempt_id},
+                )
+            ).one()
+            assert preserved.user_answer == "Hallo."
+            assert preserved.is_correct is True
+            assert preserved.grammar_score == 95
+            assert preserved.youtube_topic == "Präsens A1"
+
+        # 4. Re-upgrade to head and verify `alembic check` returns exit code 0
+        reup_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert reup_head.returncode == 0, (
+            f"STDERR:\n{reup_head.stderr}\nSTDOUT:\n{reup_head.stdout}"
+        )
+
+        cols_after_reup = await _fetch_attempts_columns(test_database_url)
+        assert cols_after_reup["evaluation_payload"] == ("jsonb", "YES")
+
+        check_res = alembic_runner(test_database_url, "check")
+        assert check_res.returncode == 0, (
+            f"STDERR:\n{check_res.stderr}\nSTDOUT:\n{check_res.stdout}"
+        )
+    finally:
+        alembic_runner(test_database_url, "upgrade", "head")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
             )
         await engine.dispose()
