@@ -21,20 +21,22 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
 
-from app.api.deps import get_utc_now
+from app.api.deps import get_session_prefetcher, get_utc_now
 from app.api.sessions import get_llm_service
 from app.config import Settings
 from app.core.auth import TELEGRAM_WEBAPP_HMAC_KEY
 from app.core.fsrs_engine import review_card
-from app.core.llm_service import LLMInvalidResponseError, LLMUnavailableError
+from app.core.llm_service import LLMInvalidResponseError, LLMService, LLMUnavailableError
 from app.core.prompts import GRAMMAR_TOPICS
 from app.core.rate_limit import check_and_increment_llm_quota
+from app.core.session_prefetch import SessionPrefetcher
 from app.core.sessions_service import (
     EXERCISE_GENERATION_BATCH_SIZE,
     apply_hint_anticheat_to_evaluation,
     build_session_summary,
     choose_grammar_topic,
     choose_next_exercise_type,
+    generate_exercises_batch_for_session,
     plan_session_exercises,
 )
 from app.db.base import create_async_db_engine, create_session_factory, get_db
@@ -401,13 +403,31 @@ async def seed_user_with_words(
     return user, words
 
 
+class _NoOpSessionPrefetcher(SessionPrefetcher):
+    """Test double for single-connection rolled-back ``db_session`` tests."""
+
+    async def _prefetch_next_exercise(
+        self,
+        *,
+        session_id: int,
+        user_id: int,
+        llm_service: LLMService | None,
+        settings: Settings,
+        now: datetime,
+    ) -> None:
+        del session_id, user_id, llm_service, settings, now
+        return None
+
+
 def _create_sessions_test_app(
     db_session: AsyncSession,
     fake_llm: FakeLLMService,
     *,
     daily_llm_limit: int = 50,
     now_provider: Callable[[], datetime] | None = None,
+    prefetcher: SessionPrefetcher | None = None,
 ) -> Any:
+    resolved_prefetcher = prefetcher if prefetcher is not None else _NoOpSessionPrefetcher()
     test_app = create_app(
         settings=Settings(
             _env_file=None,
@@ -418,6 +438,7 @@ def _create_sessions_test_app(
             daily_llm_limit=daily_llm_limit,
         ),
     )
+    test_app.state.session_prefetcher = resolved_prefetcher
 
     async def override_get_db() -> AsyncIterator[AsyncSession]:
         yield db_session
@@ -425,6 +446,7 @@ def _create_sessions_test_app(
     test_app.dependency_overrides[get_db] = override_get_db
     test_app.dependency_overrides[get_utc_now] = now_provider or (lambda: FIXED_NOW)
     test_app.dependency_overrides[get_llm_service] = lambda: fake_llm
+    test_app.dependency_overrides[get_session_prefetcher] = lambda: resolved_prefetcher
     return test_app
 
 
@@ -440,10 +462,14 @@ async def sessions_client(
     fake_llm: FakeLLMService,
 ) -> AsyncIterator[AsyncClient]:
     """ASGI AsyncClient wired to isolated PostgreSQL test session and mocked LLMService."""
-    test_app = _create_sessions_test_app(db_session, fake_llm)
+    prefetcher = _NoOpSessionPrefetcher()
+    test_app = _create_sessions_test_app(db_session, fake_llm, prefetcher=prefetcher)
     transport = ASGITransport(app=test_app)
-    async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
-        yield async_client
+    try:
+        async with AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+            yield async_client
+    finally:
+        await prefetcher.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -701,10 +727,14 @@ async def test_start_validation_errors_and_conflict_on_existing_active_session(
 
 
 async def test_full_5_exercise_lifecycle_alternation_hiding_and_summary(
-    sessions_client: AsyncClient,
-    db_session: AsyncSession,
+    migrated_test_db_url: str,
     fake_llm: FakeLLMService,
 ) -> None:
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    lifecycle_user_id = 7_310_000_001
+
     vocab = [
         ("der Zug", "потяг"),
         ("die Verspätung", "затримка"),
@@ -717,15 +747,6 @@ async def test_full_5_exercise_lifecycle_alternation_hiding_and_summary(
         ("der Flug", "переліт"),
         ("die Stadt", "місто"),
     ]
-    _, seeded_words = await seed_user_with_words(
-        db_session,
-        telegram_id=USER_A_ID,
-        words_data=vocab,
-        level="B1",
-        exercises_per_set=5,
-    )
-    headers = build_tma_headers(USER_A_ID)
-
     fake_llm.evaluation_script = [
         {"is_correct": True, "grammar_score": 100, "fsrs_rating": 4},
         {"is_correct": False, "grammar_score": 50, "fsrs_rating": 2},
@@ -734,144 +755,175 @@ async def test_full_5_exercise_lifecycle_alternation_hiding_and_summary(
         {"is_correct": True, "grammar_score": 85, "fsrs_rating": 4},
     ]
 
-    # 1. Start session
-    start_resp = await sessions_client.post("/api/sessions/start", json={}, headers=headers)
-    assert start_resp.status_code == 201
-    start_body = start_resp.json()
-    session_id = start_body["session_id"]
-
-    # Secrets must never leak in start response
-    assert "reference_answer" not in start_body["exercise"]
-    assert "hint_ua" not in start_body["exercise"]
-    assert "hint_ua" not in start_body
-    assert "SECRET_REF_" not in start_resp.text
-    assert "SECRET_HINT_UA_" not in start_resp.text
-
-    # DB stores all 5 pre-generated attempts in slot order with hidden reference_answer & hint_ua
-    seeded_attempts_db = (
-        (
-            await db_session.execute(
-                select(Attempt).where(Attempt.session_id == session_id).order_by(Attempt.id.asc()),
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id == lifecycle_user_id))
+            await setup_db.commit()
+            _, seeded_words = await seed_user_with_words(
+                setup_db,
+                telegram_id=lifecycle_user_id,
+                words_data=vocab,
+                level="B1",
+                exercises_per_set=5,
             )
+            seeded_word_ids = {w.id for w in seeded_words}
+
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            fake_llm,
+            prefetcher=prefetcher,
         )
-        .scalars()
-        .all()
-    )
-    assert len(seeded_attempts_db) == 5
-    assert seeded_attempts_db[0].id == start_body["attempt_id"]
-    for attempt_row in seeded_attempts_db:
-        assert "reference_answer" in attempt_row.question_payload
-        assert "hint_ua" in attempt_row.question_payload
-        assert attempt_row.user_answer is None
-        assert attempt_row.used_hint is False
+        headers = build_tma_headers(lifecycle_user_id)
 
-    exercise_types: list[str] = [start_body["exercise"]["exercise_type"]]
-    exercise_topics: list[str] = [start_body["exercise"]["grammar_topic"]]
-    word_batches: list[list[int]] = [list(start_body["exercise"]["target_word_ids"])]
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            # 1. Fast /start synchronously generates ONLY Exercise #1 & schedules prefetch #2
+            start_resp = await client.post("/api/sessions/start", json={}, headers=headers)
+            assert start_resp.status_code == 201
+            start_body = start_resp.json()
+            session_id = start_body["session_id"]
 
-    # 2. Answer all 5 exercises
-    last_answer_data: dict[str, Any] = {}
-    for step in range(1, 6):
-        ans_resp = await sessions_client.post(
-            f"/api/sessions/{session_id}/answer",
-            json={"user_answer": f"  Meine Antwort Nummer {step}.  "},
-            headers=headers,
-        )
-        assert ans_resp.status_code == 200
-        ans_data = ans_resp.json()
-        last_answer_data = ans_data
-        assert ans_data["completed_exercises"] == step
-        assert ans_data["total_exercises"] == 5
+            # Secrets must never leak in start response
+            assert "reference_answer" not in start_body["exercise"]
+            assert "hint_ua" not in start_body["exercise"]
+            assert "hint_ua" not in start_body
+            assert "SECRET_REF_" not in start_resp.text
+            assert "SECRET_HINT_UA_" not in start_resp.text
 
-        if step < 5:
-            assert ans_data["status"] == "active"
-            assert ans_data["summary"] is None
-            assert ans_data["next_exercise"] is not None
-            assert ans_data["next_attempt_id"] is not None
-            assert "reference_answer" not in ans_data["next_exercise"]
-            assert "hint_ua" not in ans_data["next_exercise"]
-            assert "SECRET_REF_" not in json.dumps(ans_data["next_exercise"])
-            assert "SECRET_HINT_UA_" not in json.dumps(ans_data["next_exercise"])
+            # Wait for background lookahead prefetch #2 to persist Attempt #2
+            await prefetcher.wait_for(session_id, timeout=5.0)
 
-            exercise_types.append(ans_data["next_exercise"]["exercise_type"])
-            exercise_topics.append(ans_data["next_exercise"]["grammar_topic"])
-            word_batches.append(list(ans_data["next_exercise"]["target_word_ids"]))
-        else:
-            assert ans_data["status"] == "completed"
-            assert ans_data["next_exercise"] is None
-            assert ans_data["next_attempt_id"] is None
-            assert ans_data["summary"] is not None
+            async with session_factory() as check_db:
+                seeded_attempts_db = (
+                    (
+                        await check_db.execute(
+                            select(Attempt)
+                            .where(Attempt.session_id == session_id)
+                            .order_by(Attempt.id.asc()),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert len(seeded_attempts_db) == 2
+            assert seeded_attempts_db[0].id == start_body["attempt_id"]
+            for attempt_row in seeded_attempts_db:
+                assert "reference_answer" in attempt_row.question_payload
+                assert "hint_ua" in attempt_row.question_payload
+                assert attempt_row.user_answer is None
+                assert attempt_row.used_hint is False
 
-    # Verify all 4 exercise types alternated evenly without consecutive repeats
-    assert set(exercise_types) == set(EXERCISE_TYPES)
-    for prev_type, curr_type in zip(exercise_types, exercise_types[1:], strict=False):
-        assert prev_type != curr_type
-    type_counts = {t: exercise_types.count(t) for t in EXERCISE_TYPES}
-    assert max(type_counts.values()) - min(type_counts.values()) <= 1
+            exercise_types: list[str] = [start_body["exercise"]["exercise_type"]]
+            exercise_topics: list[str] = [start_body["exercise"]["grammar_topic"]]
+            word_batches: list[list[int]] = [list(start_body["exercise"]["target_word_ids"])]
 
-    # First 4 exercises cover all 10 words without repeats (3 + 3 + 3 + 1), 5th falls back
-    assert len(word_batches[0]) == 3
-    assert len(word_batches[1]) == 3
-    assert len(word_batches[2]) == 3
-    assert len(word_batches[3]) == 1
-    first_four_union = set().union(*word_batches[:4])
-    assert first_four_union == {w.id for w in seeded_words}
-    assert len(word_batches[4]) == 3  # Fallback reused full dictionary
+            # 2. Answer all 5 exercises, letting lookahead prefetch prepare the next exercise
+            last_answer_data: dict[str, Any] = {}
+            for step in range(1, 6):
+                ans_resp = await client.post(
+                    f"/api/sessions/{session_id}/answer",
+                    json={"user_answer": f"  Meine Antwort Nummer {step}.  "},
+                    headers=headers,
+                )
+                assert ans_resp.status_code == 200
+                ans_data = ans_resp.json()
+                last_answer_data = ans_data
+                assert ans_data["completed_exercises"] == step
+                assert ans_data["total_exercises"] == 5
 
-    # Verify summary accuracy
-    summary = last_answer_data["summary"]
-    assert summary["total_exercises"] == 5
-    assert summary["correct_count"] == 3
-    assert summary["avg_grammar_score"] == 77.0  # (100+50+90+60+85)/5 = 77.0
-    # Step 2 (score 50) was worse than step 4 (score 60)
-    assert summary["weak_topics"] == [exercise_topics[1], exercise_topics[3]]
+                if step < 5:
+                    assert ans_data["status"] == "active"
+                    assert ans_data["summary"] is None
+                    assert ans_data["next_exercise"] is not None
+                    assert ans_data["next_attempt_id"] is not None
+                    assert "reference_answer" not in ans_data["next_exercise"]
+                    assert "hint_ua" not in ans_data["next_exercise"]
+                    assert "SECRET_REF_" not in json.dumps(ans_data["next_exercise"])
+                    assert "SECRET_HINT_UA_" not in json.dumps(ans_data["next_exercise"])
 
-    # Exact LLM call count: 1 batch /start + 5 /answer evaluations = 6 (saved 4 calls vs legacy 10)
-    assert len(fake_llm.calls) == 6
-    assert [call.response_model for call in fake_llm.calls] == [
-        GeneratedExerciseBatch,
-        ExerciseEvaluation,
-        ExerciseEvaluation,
-        ExerciseEvaluation,
-        ExerciseEvaluation,
-        ExerciseEvaluation,
-    ]
-    user_after_set = (
-        await db_session.execute(
-            select(User)
-            .where(User.telegram_id == USER_A_ID)
-            .execution_options(populate_existing=True),
-        )
-    ).scalar_one()
-    assert user_after_set.daily_llm_calls == 6
+                    exercise_types.append(ans_data["next_exercise"]["exercise_type"])
+                    exercise_topics.append(ans_data["next_exercise"]["grammar_topic"])
+                    word_batches.append(list(ans_data["next_exercise"]["target_word_ids"]))
+                    if step + 1 < 5:
+                        await prefetcher.wait_for(session_id, timeout=5.0)
+                else:
+                    assert ans_data["status"] == "completed"
+                    assert ans_data["next_exercise"] is None
+                    assert ans_data["next_attempt_id"] is None
+                    assert ans_data["summary"] is not None
 
-    # Active session is now gone (404)
-    active_after = await sessions_client.get("/api/sessions/active", headers=headers)
-    assert active_after.status_code == 404
+            # Verify all 4 exercise types alternated evenly without consecutive repeats
+            assert set(exercise_types) == set(EXERCISE_TYPES)
+            for prev_type, curr_type in zip(exercise_types, exercise_types[1:], strict=False):
+                assert prev_type != curr_type
+            type_counts = {t: exercise_types.count(t) for t in EXERCISE_TYPES}
+            assert max(type_counts.values()) - min(type_counts.values()) <= 1
 
-    # All FSRS cards were reviewed at least once
-    fsrs_rows = (
-        (
-            await db_session.execute(
-                select(UserWordFSRS).where(UserWordFSRS.user_id == USER_A_ID),
+            # First 4 exercises cover all 10 words without repeats (3 + 3 + 3 + 1), 5th falls back
+            assert len(word_batches[0]) == 3
+            assert len(word_batches[1]) == 3
+            assert len(word_batches[2]) == 3
+            assert len(word_batches[3]) == 1
+            first_four_union = set().union(*word_batches[:4])
+            assert first_four_union == seeded_word_ids
+            assert len(word_batches[4]) == 3  # Fallback reused full dictionary
+
+            # Verify summary accuracy
+            summary = last_answer_data["summary"]
+            assert summary["total_exercises"] == 5
+            assert summary["correct_count"] == 3
+            assert summary["avg_grammar_score"] == 77.0  # (100+50+90+60+85)/5 = 77.0
+            # Step 2 (score 50) was worse than step 4 (score 60)
+            assert summary["weak_topics"] == [exercise_topics[1], exercise_topics[3]]
+
+            # Exact LLM call count: 5 single-exercise generations + 5 evaluations = 10 (0 batch)
+            assert len(fake_llm.calls) == 10
+            assert sum(1 for c in fake_llm.calls if c.response_model is GeneratedExercise) == 5
+            assert sum(1 for c in fake_llm.calls if c.response_model is ExerciseEvaluation) == 5
+            assert sum(1 for c in fake_llm.calls if c.response_model is GeneratedExerciseBatch) == 0
+
+            async with session_factory() as check_db:
+                user_after_set = (
+                    await check_db.execute(
+                        select(User).where(User.telegram_id == lifecycle_user_id),
+                    )
+                ).scalar_one()
+                assert user_after_set.daily_llm_calls == 10
+
+                fsrs_rows = (
+                    (
+                        await check_db.execute(
+                            select(UserWordFSRS).where(UserWordFSRS.user_id == lifecycle_user_id),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert all(card.reps >= 1 for card in fsrs_rows)
+            assert all(card.last_review == FIXED_NOW for card in fsrs_rows)
+
+            # Active session is now gone (404)
+            active_after = await client.get("/api/sessions/active", headers=headers)
+            assert active_after.status_code == 404
+
+            # User can immediately start a brand-new session after completing the previous one
+            restart_resp = await client.post(
+                "/api/sessions/start",
+                json={"mode": "topic", "target_topic": "Nebensätze mit weil", "total_exercises": 1},
+                headers=headers,
             )
-        )
-        .scalars()
-        .all()
-    )
-    assert all(card.reps >= 1 for card in fsrs_rows)
-    assert all(card.last_review == FIXED_NOW for card in fsrs_rows)
-
-    # User can immediately start a brand-new session after completing the previous one
-    restart_resp = await sessions_client.post(
-        "/api/sessions/start",
-        json={"mode": "topic", "target_topic": "Nebensätze mit weil", "total_exercises": 1},
-        headers=headers,
-    )
-    assert restart_resp.status_code == 201
-    assert restart_resp.json()["mode"] == "topic"
-    assert restart_resp.json()["target_topic"] == "Nebensätze mit weil"
-    assert restart_resp.json()["exercise"]["grammar_topic"] == "Nebensätze mit weil"
+            assert restart_resp.status_code == 201
+            assert restart_resp.json()["mode"] == "topic"
+            assert restart_resp.json()["target_topic"] == "Nebensätze mit weil"
+            assert restart_resp.json()["exercise"]["grammar_topic"] == "Nebensätze mit weil"
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id == lifecycle_user_id))
+            await cleanup_db.commit()
+        await engine.dispose()
 
 
 async def test_single_exercise_and_small_dictionary_fallback(
@@ -1282,71 +1334,81 @@ async def test_daily_llm_quota_429_on_start_and_answer_without_losing_progress(
         )
         assert sessions_count == []
 
-    # 2. Now allow daily_llm_limit = 2 starting from 0 calls:
-    # start takes 1 batch call (1/2) pre-generating both exercises;
-    # answer #1 uses ONLY 1 call (2/2) -> 200; answer #2 needs 1 call -> 429 rollback!
+    # 2. Now allow daily_llm_limit = 3 starting from 0 calls (no-op prefetcher -> fallback path):
+    # start takes 1 call (1/3); answer #1 uses 2 calls (eval + fallback gen #2 -> 3/3);
+    # answer #2 needs 1 call -> 429 rollback without losing progress!
     user = (
         await db_session.execute(select(User).where(User.telegram_id == USER_A_ID))
     ).scalar_one()
     user.daily_llm_calls = 0
     await db_session.commit()
 
-    async with AsyncClient(
-        transport=ASGITransport(app=test_app),
-        base_url="http://testserver",
-    ) as client:
-        resp_start = await client.post(
-            "/api/sessions/start",
-            json={"total_exercises": 2},
-            headers=headers,
-        )
-        assert resp_start.status_code == 201
-        session_id = resp_start.json()["session_id"]
-        assert len(fake_llm.calls) == 1
-
-        # Pre-generated answer #1 requires only 1 LLM call (evaluation) -> succeeds (2/2)
-        resp_ans_1 = await client.post(
-            f"/api/sessions/{session_id}/answer",
-            json={"user_answer": "Der Tisch ist neu."},
-            headers=headers,
-        )
-        assert resp_ans_1.status_code == 200
-        assert resp_ans_1.json()["status"] == "active"
-        attempt_2_id = resp_ans_1.json()["next_attempt_id"]
-        assert attempt_2_id is not None
-        assert len(fake_llm.calls) == 2
-
-        # Answer #2 needs 1 LLM call, but quota is now 2/2 -> 429 without calling LLM
-        resp_ans_429 = await client.post(
-            f"/api/sessions/{session_id}/answer",
-            json={"user_answer": "Der Stuhl ist alt."},
-            headers=headers,
-        )
-        assert resp_ans_429.status_code == 429
-        assert len(fake_llm.calls) == 2  # No wasted LLM call
-
-        # Verify rollback: quota remains 2, attempt #2 remains unfinished, active session intact
-        refreshed_user = (
-            await db_session.execute(
-                select(User)
-                .where(User.telegram_id == USER_A_ID)
-                .execution_options(populate_existing=True),
+    prefetcher_3 = _NoOpSessionPrefetcher()
+    test_app_limit_3 = _create_sessions_test_app(
+        db_session,
+        fake_llm,
+        daily_llm_limit=3,
+        prefetcher=prefetcher_3,
+    )
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app_limit_3),
+            base_url="http://testserver",
+        ) as client:
+            resp_start = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 2},
+                headers=headers,
             )
-        ).scalar_one()
-        assert refreshed_user.daily_llm_calls == 2
+            assert resp_start.status_code == 201
+            session_id = resp_start.json()["session_id"]
+            assert len(fake_llm.calls) == 1
 
-        refreshed_attempt = (
-            await db_session.execute(
-                select(Attempt)
-                .where(Attempt.id == attempt_2_id)
-                .execution_options(populate_existing=True),
+            # Fallback answer #1 uses 2 LLM calls (eval + gen #2) -> succeeds (3/3)
+            resp_ans_1 = await client.post(
+                f"/api/sessions/{session_id}/answer",
+                json={"user_answer": "Der Tisch ist neu."},
+                headers=headers,
             )
-        ).scalar_one()
-        assert refreshed_attempt.user_answer is None
+            assert resp_ans_1.status_code == 200
+            assert resp_ans_1.json()["status"] == "active"
+            attempt_2_id = resp_ans_1.json()["next_attempt_id"]
+            assert attempt_2_id is not None
+            assert len(fake_llm.calls) == 3
 
-        active_resp = await client.get("/api/sessions/active", headers=headers)
-        assert active_resp.status_code == 200
-        assert active_resp.json()["attempt_id"] == attempt_2_id
+            # Answer #2 needs 1 LLM call, but quota is now 3/3 -> 429 without calling LLM
+            resp_ans_429 = await client.post(
+                f"/api/sessions/{session_id}/answer",
+                json={"user_answer": "Der Stuhl ist alt."},
+                headers=headers,
+            )
+            assert resp_ans_429.status_code == 429
+            assert len(fake_llm.calls) == 3  # No wasted LLM call
+
+            # Verify rollback: quota remains 3, attempt #2 remains unfinished, active session intact
+            refreshed_user = (
+                await db_session.execute(
+                    select(User)
+                    .where(User.telegram_id == USER_A_ID)
+                    .execution_options(populate_existing=True),
+                )
+            ).scalar_one()
+            assert refreshed_user.daily_llm_calls == 3
+
+            refreshed_attempt = (
+                await db_session.execute(
+                    select(Attempt)
+                    .where(Attempt.id == attempt_2_id)
+                    .execution_options(populate_existing=True),
+                )
+            ).scalar_one()
+            assert refreshed_attempt.user_answer is None
+
+            active_resp = await client.get("/api/sessions/active", headers=headers)
+            assert active_resp.status_code == 200
+            assert active_resp.json()["attempt_id"] == attempt_2_id
+    finally:
+        await prefetcher_3.shutdown()
 
     # 3. Single remaining quota call IS enough for a 1-exercise final answer (eval only)
     await seed_user_with_words(
@@ -1453,7 +1515,7 @@ async def test_llm_failures_rollback_cleanly_preserving_transactional_invariant(
     )
     assert fail_eval_502.status_code == 502
 
-    # Check DB invariants after all rollbacks: both pre-generated attempts stay untouched
+    # Check DB invariants after all rollbacks: attempt #1 stays untouched
     attempts_after = (
         (
             await db_session.execute(
@@ -1466,7 +1528,7 @@ async def test_llm_failures_rollback_cleanly_preserving_transactional_invariant(
         .scalars()
         .all()
     )
-    assert len(attempts_after) == 2
+    assert len(attempts_after) == 1
     assert attempts_after[0].id == attempt_1_id
     assert all(attempt.user_answer is None for attempt in attempts_after)
     assert all(attempt.is_correct is None for attempt in attempts_after)
@@ -1672,8 +1734,13 @@ def _create_multiconn_sessions_app(
     llm_service: FakeLLMService,
     *,
     daily_llm_limit: int = 50,
+    llm_timeout_seconds: float = 20.0,
     now_provider: Callable[[], datetime] | None = None,
+    prefetcher: SessionPrefetcher | None = None,
 ) -> Any:
+    resolved_prefetcher = (
+        prefetcher if prefetcher is not None else SessionPrefetcher(session_factory=session_factory)
+    )
     test_app = create_app(
         settings=Settings(
             _env_file=None,
@@ -1682,8 +1749,10 @@ def _create_multiconn_sessions_app(
             bot_token=TEST_BOT_TOKEN,
             internal_api_key=TEST_INTERNAL_API_KEY,
             daily_llm_limit=daily_llm_limit,
+            llm_timeout_seconds=llm_timeout_seconds,
         ),
     )
+    test_app.state.session_prefetcher = resolved_prefetcher
 
     async def override_get_db() -> AsyncIterator[AsyncSession]:
         async with session_factory() as session:
@@ -1699,6 +1768,7 @@ def _create_multiconn_sessions_app(
     test_app.dependency_overrides[get_db] = override_get_db
     test_app.dependency_overrides[get_utc_now] = now_provider or (lambda: FIXED_NOW)
     test_app.dependency_overrides[get_llm_service] = lambda: llm_service
+    test_app.dependency_overrides[get_session_prefetcher] = lambda: resolved_prefetcher
     return test_app
 
 
@@ -1730,10 +1800,23 @@ def test_apply_hint_anticheat_to_evaluation_caps_ratings_at_2() -> None:
 async def test_start_and_answer_release_db_transaction_and_row_locks_during_llm_calls(
     migrated_test_db_url: str,
 ) -> None:
-    """Prove /start and /answer execute LLM calls with no open DB tx and no row locks."""
+    """Prove /start, background prefetch, and /answer release DB tx and row locks during LLM."""
+    from contextlib import asynccontextmanager
+
     engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
     session_factory = create_session_factory(engine)
     test_ids = (USER_CONC_LOCKS_ID,)
+
+    @asynccontextmanager
+    async def _tracked_prefetch_session_factory() -> AsyncIterator[AsyncSession]:
+        async with session_factory() as session:
+            token = _ACTIVE_REQUEST_DB.set(session)
+            try:
+                yield session
+            finally:
+                _ACTIVE_REQUEST_DB.reset(token)
+
+    prefetcher = SessionPrefetcher(session_factory=_tracked_prefetch_session_factory)
 
     try:
         async with session_factory() as setup_db:
@@ -1800,7 +1883,11 @@ async def test_start_and_answer_release_db_transaction_and_row_locks_during_llm_
             observed_calls.append((response_model, in_tx, True))
 
         hooked_llm = HookedFakeLLMService(on_call=_verify_unlocked_during_llm)
-        test_app = _create_multiconn_sessions_app(session_factory, hooked_llm)
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            hooked_llm,
+            prefetcher=prefetcher,
+        )
         headers = build_bot_headers(USER_CONC_LOCKS_ID)
 
         async with AsyncClient(
@@ -1813,12 +1900,16 @@ async def test_start_and_answer_release_db_transaction_and_row_locks_during_llm_
                 headers=headers,
             )
             assert start_resp.status_code == 201
-            active_session_id_box["session_id"] = start_resp.json()["session_id"]
+            session_id = start_resp.json()["session_id"]
+            active_session_id_box["session_id"] = session_id
             active_session_id_box["attempt_id"] = start_resp.json()["attempt_id"]
 
-            # Answer #1 triggers ONLY 1 LLM call: ExerciseEvaluation (next exercise pre-generated)
+            # Wait for background prefetch #2 (also verified via _verify_unlocked_during_llm!)
+            await prefetcher.wait_for(session_id, timeout=5.0)
+
+            # Answer #1 triggers ONLY 1 LLM call: ExerciseEvaluation (next exercise prefetched)
             ans_1 = await client.post(
-                f"/api/sessions/{active_session_id_box['session_id']}/answer",
+                f"/api/sessions/{session_id}/answer",
                 json={"user_answer": "Der Zug fährt pünktlich ab."},
                 headers=headers,
             )
@@ -1828,21 +1919,23 @@ async def test_start_and_answer_release_db_transaction_and_row_locks_during_llm_
             # Answer #2 (last exercise) triggers 1 LLM call: ExerciseEvaluation
             active_session_id_box["attempt_id"] = ans_1.json()["next_attempt_id"]
             ans_2 = await client.post(
-                f"/api/sessions/{active_session_id_box['session_id']}/answer",
+                f"/api/sessions/{session_id}/answer",
                 json={"user_answer": "Der Koffer ist schwer."},
                 headers=headers,
             )
             assert ans_2.status_code == 200
             assert ans_2.json()["status"] == "completed"
 
-        # 1 (/start batch gen) + 1 (/answer #1 eval) + 1 (/answer #2 eval) = 3 LLM calls verified
+        # 1 (/start) + 1 (prefetch #2) + 1 (/answer #1) + 1 (/answer #2) = 4 LLM calls verified
         assert [model for model, _, _ in observed_calls] == [
-            GeneratedExerciseBatch,
+            GeneratedExercise,
+            GeneratedExercise,
             ExerciseEvaluation,
             ExerciseEvaluation,
         ]
         assert all(in_tx is False and nowait_ok is True for _, in_tx, nowait_ok in observed_calls)
     finally:
+        await prefetcher.shutdown()
         async with session_factory() as cleanup_db:
             await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
             await cleanup_db.commit()
@@ -1887,7 +1980,13 @@ async def test_concurrent_answer_same_attempt_returns_200_and_409_without_double
                 await asyncio.wait_for(both_in_eval.wait(), timeout=5.0)
 
         hooked_llm = HookedFakeLLMService(on_call=_sync_answers)
-        test_app = _create_multiconn_sessions_app(session_factory, hooked_llm, daily_llm_limit=20)
+        prefetcher = SessionPrefetcher(session_factory=session_factory)
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            hooked_llm,
+            daily_llm_limit=20,
+            prefetcher=prefetcher,
+        )
         headers = build_tma_headers(USER_CONC_ANSWER_ID)
 
         async with AsyncClient(
@@ -1901,6 +2000,7 @@ async def test_concurrent_answer_same_attempt_returns_200_and_409_without_double
             )
             assert start_resp.status_code == 201
             session_id = start_resp.json()["session_id"]
+            await prefetcher.wait_for(session_id, timeout=5.0)
 
             barrier_enabled = True
             resp_a, resp_b = await asyncio.gather(
@@ -1955,9 +2055,10 @@ async def test_concurrent_answer_same_attempt_returns_200_and_409_without_double
                     select(User).where(User.telegram_id == USER_CONC_ANSWER_ID),
                 )
             ).scalar_one()
-            # 1 (/start batch) + 1 (winning pre-generated /answer) = 2; losing 409 deducted 0 quota
-            assert user_row.daily_llm_calls == 2
+            # 1 (/start) + 1 (prefetch #2) + 1 (winning /answer) = 3; losing 409 deducted 0 quota
+            assert user_row.daily_llm_calls == 3
     finally:
+        await prefetcher.shutdown()
         async with session_factory() as cleanup_db:
             await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
             await cleanup_db.commit()
@@ -1993,7 +2094,12 @@ async def test_abandon_during_answer_llm_causes_409_without_fsrs_or_quota_mutati
                 await asyncio.wait_for(release_eval.wait(), timeout=5.0)
 
         hooked_llm = HookedFakeLLMService(on_call=_pause_on_eval)
-        test_app = _create_multiconn_sessions_app(session_factory, hooked_llm)
+        prefetcher = SessionPrefetcher(session_factory=session_factory)
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            hooked_llm,
+            prefetcher=prefetcher,
+        )
         headers = build_bot_headers(USER_CONC_ABANDON_ID)
 
         async with AsyncClient(
@@ -2007,6 +2113,7 @@ async def test_abandon_during_answer_llm_causes_409_without_fsrs_or_quota_mutati
             )
             assert start_resp.status_code == 201
             session_id = start_resp.json()["session_id"]
+            await prefetcher.wait_for(session_id, timeout=5.0)
 
             answer_task = asyncio.create_task(
                 client.post(
@@ -2070,8 +2177,10 @@ async def test_abandon_during_answer_llm_causes_409_without_fsrs_or_quota_mutati
                     select(User).where(User.telegram_id == USER_CONC_ABANDON_ID),
                 )
             ).scalar_one()
-            assert user_row.daily_llm_calls == 1
+            # 1 (/start) + 1 (prefetch #2); 409 /answer deducted 0 quota
+            assert user_row.daily_llm_calls == 2
     finally:
+        await prefetcher.shutdown()
         async with session_factory() as cleanup_db:
             await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
             await cleanup_db.commit()
@@ -2108,7 +2217,12 @@ async def test_hint_during_answer_llm_enforces_anticheat_cap_in_phase_3(
 
         hooked_llm = HookedFakeLLMService(on_call=_pause_on_eval)
         hooked_llm.custom_rating_override = 4  # LLM awards Easy (4)
-        test_app = _create_multiconn_sessions_app(session_factory, hooked_llm)
+        prefetcher = SessionPrefetcher(session_factory=session_factory)
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            hooked_llm,
+            prefetcher=prefetcher,
+        )
         headers = build_tma_headers(USER_CONC_HINT_ID)
 
         async with AsyncClient(
@@ -2123,6 +2237,7 @@ async def test_hint_during_answer_llm_enforces_anticheat_cap_in_phase_3(
             assert start_resp.status_code == 201
             session_id = start_resp.json()["session_id"]
             attempt_1_id = start_resp.json()["attempt_id"]
+            await prefetcher.wait_for(session_id, timeout=5.0)
 
             # Start /answer while used_hint is still False in Phase 1
             answer_task = asyncio.create_task(
@@ -2189,6 +2304,7 @@ async def test_hint_during_answer_llm_enforces_anticheat_cap_in_phase_3(
             assert card_1.due_at == expected_hard.due_at
             assert card_1.reps == 1
     finally:
+        await prefetcher.shutdown()
         async with session_factory() as cleanup_db:
             await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
             await cleanup_db.commit()
@@ -2219,14 +2335,20 @@ async def test_concurrent_start_same_user_returns_201_and_409_with_single_active
 
         async def _sync_starts(response_model: type[BaseModel], _call_index: int) -> None:
             nonlocal arrivals
-            assert response_model is GeneratedExerciseBatch
-            arrivals += 1
-            if arrivals == 2:
-                both_in_gen.set()
-            await asyncio.wait_for(both_in_gen.wait(), timeout=5.0)
+            assert response_model is GeneratedExercise
+            if not both_in_gen.is_set():
+                arrivals += 1
+                if arrivals == 2:
+                    both_in_gen.set()
+                await asyncio.wait_for(both_in_gen.wait(), timeout=5.0)
 
         hooked_llm = HookedFakeLLMService(on_call=_sync_starts)
-        test_app = _create_multiconn_sessions_app(session_factory, hooked_llm)
+        prefetcher = SessionPrefetcher(session_factory=session_factory)
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            hooked_llm,
+            prefetcher=prefetcher,
+        )
         headers = build_bot_headers(USER_CONC_START_ID)
 
         async with AsyncClient(
@@ -2239,6 +2361,9 @@ async def test_concurrent_start_same_user_returns_201_and_409_with_single_active
             )
 
         assert sorted([resp_1.status_code, resp_2.status_code]) == [201, 409]
+        winning_resp = resp_1 if resp_1.status_code == 201 else resp_2
+        winning_sid = winning_resp.json()["session_id"]
+        await prefetcher.wait_for(winning_sid, timeout=5.0)
 
         async with session_factory() as verify_db:
             sessions_rows = (
@@ -2271,8 +2396,10 @@ async def test_concurrent_start_same_user_returns_201_and_409_with_single_active
                     select(User).where(User.telegram_id == USER_CONC_START_ID),
                 )
             ).scalar_one()
-            assert user_row.daily_llm_calls == 1
+            # 1 (winning /start) + 1 (background prefetch #2); losing 409 deducted 0 quota
+            assert user_row.daily_llm_calls == 2
     finally:
+        await prefetcher.shutdown()
         async with session_factory() as cleanup_db:
             await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
             await cleanup_db.commit()
@@ -2309,7 +2436,7 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
 
         # Part A: /start (daily_llm_limit=1) -> quota consumed concurrently during Phase 2
         async def _exhaust_start_quota(response_model: type[BaseModel], _call_index: int) -> None:
-            assert response_model is GeneratedExerciseBatch
+            assert response_model is GeneratedExercise
             async with session_factory() as racer_db:
                 await check_and_increment_llm_quota(
                     racer_db,
@@ -2319,10 +2446,12 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
                 )
                 await racer_db.commit()
 
+        prefetcher_start = SessionPrefetcher(session_factory=session_factory)
         app_start = _create_multiconn_sessions_app(
             session_factory,
             HookedFakeLLMService(on_call=_exhaust_start_quota),
             daily_llm_limit=1,
+            prefetcher=prefetcher_start,
         )
         async with AsyncClient(
             transport=ASGITransport(app=app_start),
@@ -2334,6 +2463,7 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
                 headers=build_bot_headers(USER_CONC_QUOTA_START_ID),
             )
             assert start_429.status_code == 429
+        await prefetcher_start.shutdown()
 
         async with session_factory() as verify_db:
             assert (
@@ -2350,7 +2480,8 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
             ).scalar_one()
             assert u_start.daily_llm_calls == 1
 
-        # Part B: /answer (daily_llm_limit=2; /start uses 1 -> 1 left; racer takes 1 during Phase 2)
+        # Part B: /answer (daily_llm_limit=3; /start uses 1 + prefetch #2 uses 1 -> 1 left;
+        # racer takes last 1 during /answer Phase 2 -> Phase 3 rollback & 429)
         racer_fired = False
 
         async def _exhaust_answer_quota(response_model: type[BaseModel], _call_index: int) -> None:
@@ -2361,37 +2492,43 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
                     await check_and_increment_llm_quota(
                         racer_db,
                         USER_CONC_QUOTA_ANSWER_ID,
-                        daily_limit=2,
+                        daily_limit=3,
                         today=FIXED_NOW,
                     )
                     await racer_db.commit()
 
+        prefetcher_ans = SessionPrefetcher(session_factory=session_factory)
         app_answer = _create_multiconn_sessions_app(
             session_factory,
             HookedFakeLLMService(on_call=_exhaust_answer_quota),
-            daily_llm_limit=2,
+            daily_llm_limit=3,
+            prefetcher=prefetcher_ans,
         )
         headers_ans = build_tma_headers(USER_CONC_QUOTA_ANSWER_ID)
-        async with AsyncClient(
-            transport=ASGITransport(app=app_answer),
-            base_url="http://testserver",
-        ) as client:
-            start_ok = await client.post(
-                "/api/sessions/start",
-                json={"total_exercises": 2},
-                headers=headers_ans,
-            )
-            assert start_ok.status_code == 201
-            sid = start_ok.json()["session_id"]
-            aid = start_ok.json()["attempt_id"]
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app_answer),
+                base_url="http://testserver",
+            ) as client:
+                start_ok = await client.post(
+                    "/api/sessions/start",
+                    json={"total_exercises": 2},
+                    headers=headers_ans,
+                )
+                assert start_ok.status_code == 201
+                sid = start_ok.json()["session_id"]
+                aid = start_ok.json()["attempt_id"]
+                await prefetcher_ans.wait_for(sid, timeout=5.0)
 
-            # Pre-generated /answer needs 1 quota slot; racer leaves 0 -> Phase 3 rollback & 429
-            ans_429 = await client.post(
-                f"/api/sessions/{sid}/answer",
-                json={"user_answer": "Der Garten ist schön."},
-                headers=headers_ans,
-            )
-            assert ans_429.status_code == 429
+                # Prefetched /answer needs 1 quota slot; racer leaves 0 -> Phase 3 rollback & 429
+                ans_429 = await client.post(
+                    f"/api/sessions/{sid}/answer",
+                    json={"user_answer": "Der Garten ist schön."},
+                    headers=headers_ans,
+                )
+                assert ans_429.status_code == 429
+        finally:
+            await prefetcher_ans.shutdown()
 
         async with session_factory() as verify_db:
             attempts = (
@@ -2426,8 +2563,8 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
                     select(User).where(User.telegram_id == USER_CONC_QUOTA_ANSWER_ID),
                 )
             ).scalar_one()
-            # 1 (/start) + 1 (racer) = 2; Phase 3 rolled back both of its increments cleanly
-            assert u_ans.daily_llm_calls == 2
+            # 1 (/start) + 1 (prefetch #2) + 1 (racer) = 3; Phase 3 rolled back cleanly
+            assert u_ans.daily_llm_calls == 3
     finally:
         async with session_factory() as cleanup_db:
             await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
@@ -2457,23 +2594,36 @@ async def test_phase_1_precheck_rejects_required_calls_2_with_1_remaining_withou
             seeded_word_ids = [w.id for w in words]
 
         fake_llm = FakeLLMService()
-        test_app = _create_multiconn_sessions_app(session_factory, fake_llm, daily_llm_limit=2)
+        prefetcher = SessionPrefetcher(session_factory=session_factory)
+        test_app_limit_1 = _create_multiconn_sessions_app(
+            session_factory,
+            fake_llm,
+            daily_llm_limit=1,
+            prefetcher=prefetcher,
+        )
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            fake_llm,
+            daily_llm_limit=2,
+            prefetcher=prefetcher,
+        )
         headers = build_bot_headers(USER_CONC_PRECHECK_ID)
 
         async with AsyncClient(
-            transport=ASGITransport(app=test_app),
+            transport=ASGITransport(app=test_app_limit_1),
             base_url="http://testserver",
         ) as client:
-            # Case A: /start with total_exercises=12 requires 2 batch calls, only 1 left -> 429
+            # Case A: /start requires 1 call, 0 left (1/1 used) -> 429 in Phase 1 with 0 LLM calls
             start_429 = await client.post(
                 "/api/sessions/start",
-                json={"total_exercises": 12},
+                json={"total_exercises": 5},
                 headers=headers,
             )
             assert start_429.status_code == 429
             assert len(fake_llm.calls) == 0
 
-        # Case B: legacy session (only 1 attempt in DB, total_exercises=2) needs 2 calls on /answer
+        # Case B: legacy/fallback session (only 1 attempt in DB, no active prefetch,
+        # total_exercises=2) needs 2 calls on /answer, only 1 left (1/2 used) -> 429, 0 LLM calls
         async with session_factory() as legacy_db:
             legacy_session = TrainingSession(
                 user_id=USER_CONC_PRECHECK_ID,
@@ -2532,6 +2682,7 @@ async def test_phase_1_precheck_rejects_required_calls_2_with_1_remaining_withou
             ).scalar_one()
             assert u_row.daily_llm_calls == 1
     finally:
+        await prefetcher.shutdown()
         async with session_factory() as cleanup_db:
             await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
             await cleanup_db.commit()
@@ -2638,231 +2789,87 @@ async def test_plan_session_exercises_small_dictionary_cycling_and_no_duplicates
         assert prev_plan.exercise_type != curr_plan.exercise_type
 
 
-async def test_batch_chunking_12_exercises_calls_llm_twice_quota_429_and_chunk2_failure(
+async def test_generate_exercises_batch_helper_chunking_mismatch_and_word_reconciliation(
     db_session: AsyncSession,
     fake_llm: FakeLLMService,
 ) -> None:
-    """total_exercises=12 splits into 2 chunks (10 + 2), checks quota=2, rolls back chunk 2."""
+    """Verify legacy batch helper still chunks (10+2), rejects mismatches, and reconciles IDs."""
     vocab_15 = [(f"das Wort{i}", f"слово {i}") for i in range(1, 16)]
-    await seed_user_with_words(
+    _, words = await seed_user_with_words(
         db_session,
         telegram_id=USER_A_ID,
         words_data=vocab_15,
         level="B1",
-        daily_llm_calls=1,
-        llm_calls_reset_date=FIXED_NOW,
     )
-    headers = build_bot_headers(USER_A_ID)
+    owned_ids = {w.id for w in words}
 
-    # 1. With daily_llm_limit=2 and 1 used (1 remaining), total_exercises=12 needs 2 -> 429
-    strict_app = _create_sessions_test_app(db_session, fake_llm, daily_llm_limit=2)
-    async with AsyncClient(
-        transport=ASGITransport(app=strict_app),
-        base_url="http://testserver",
-    ) as client:
-        resp_429 = await client.post(
-            "/api/sessions/start",
-            json={"total_exercises": 12},
-            headers=headers,
-        )
-        assert resp_429.status_code == 429
-        assert len(fake_llm.calls) == 0
+    plans_12 = await plan_session_exercises(
+        db_session,
+        USER_A_ID,
+        total_exercises=12,
+        level="B1",
+        mode="mix",
+        target_topic=None,
+        now=FIXED_NOW,
+    )
+    assert len(plans_12) == 12
 
-    # 2. Chunk #2 failure (chunk #1 ok, chunk #2 LLMUnavailableError) -> 503, 0 mutations
-    user = (
-        await db_session.execute(select(User).where(User.telegram_id == USER_A_ID))
-    ).scalar_one()
-    user.daily_llm_calls = 0
-    await db_session.commit()
-
-    chunk2_fail_llm = FakeLLMService()
-    original_build_batch = chunk2_fail_llm._build_generated_batch
-    chunk_calls_seen = 0
-
-    def _fail_on_second_chunk(prompt_text: str) -> GeneratedExerciseBatch:
-        nonlocal chunk_calls_seen
-        chunk_calls_seen += 1
-        if chunk_calls_seen == 2:
-            raise LLMUnavailableError("Chunk 2 timeout")
-        return original_build_batch(prompt_text)
-
-    chunk2_fail_llm._build_generated_batch = _fail_on_second_chunk  # type: ignore[method-assign]
-
-    app_chunk2_fail = _create_sessions_test_app(db_session, chunk2_fail_llm, daily_llm_limit=10)
-    async with AsyncClient(
-        transport=ASGITransport(app=app_chunk2_fail),
-        base_url="http://testserver",
-    ) as client:
-        resp_503 = await client.post(
-            "/api/sessions/start",
-            json={"total_exercises": 12},
-            headers=headers,
-        )
-        assert resp_503.status_code == 503
-        assert len(chunk2_fail_llm.calls) == 2
-
-    assert (
-        await db_session.execute(
-            select(TrainingSession).where(TrainingSession.user_id == USER_A_ID),
-        )
-    ).scalars().all() == []
-    assert (
-        await db_session.execute(select(Attempt).where(Attempt.user_id == USER_A_ID))
-    ).scalars().all() == []
-    refreshed_user = (
-        await db_session.execute(
-            select(User)
-            .where(User.telegram_id == USER_A_ID)
-            .execution_options(populate_existing=True),
-        )
-    ).scalar_one()
-    assert refreshed_user.daily_llm_calls == 0
-
-    # 3. Happy path: total_exercises=12 -> 2 batch calls (10 + 2), 12 attempts in order, quota=2
-    ok_llm = FakeLLMService()
-    app_ok = _create_sessions_test_app(db_session, ok_llm, daily_llm_limit=10)
-    async with AsyncClient(
-        transport=ASGITransport(app=app_ok),
-        base_url="http://testserver",
-    ) as client:
-        resp_ok = await client.post(
-            "/api/sessions/start",
-            json={"total_exercises": 12},
-            headers=headers,
-        )
-        assert resp_ok.status_code == 201
-        body = resp_ok.json()
-        session_id = body["session_id"]
-        assert body["total_exercises"] == 12
-
-    assert len(ok_llm.calls) == 2
-    assert [c.response_model for c in ok_llm.calls] == [
+    # 1. Chunking: 12 slots -> 2 calls (10 + 2)
+    batch_results = await generate_exercises_batch_for_session(
+        fake_llm,  # type: ignore[arg-type]
+        level="B1",
+        plans=plans_12,
+    )
+    assert len(batch_results) == 12
+    assert len(fake_llm.calls) == 2
+    assert [c.response_model for c in fake_llm.calls] == [
         GeneratedExerciseBatch,
         GeneratedExerciseBatch,
     ]
-    assert "- total_exercises: 10" in (ok_llm.calls[0].user_prompt or "")
-    assert "- total_exercises: 2" in (ok_llm.calls[1].user_prompt or "")
+    assert "- total_exercises: 10" in (fake_llm.calls[0].user_prompt or "")
+    assert "- total_exercises: 2" in (fake_llm.calls[1].user_prompt or "")
 
-    attempts = (
-        (
-            await db_session.execute(
-                select(Attempt).where(Attempt.session_id == session_id).order_by(Attempt.id.asc()),
-            )
-        )
-        .scalars()
-        .all()
-    )
-    assert len(attempts) == 12
-    assert attempts[0].id == body["attempt_id"]
-    assert all(attempt.user_answer is None for attempt in attempts)
-    assert all(attempt.used_hint is False for attempt in attempts)
-    # Types strictly alternate without consecutive repeats across chunk boundary (slot 10 -> 11)
-    for prev_a, curr_a in zip(attempts, attempts[1:], strict=False):
-        assert prev_a.exercise_type != curr_a.exercise_type
-
-    final_user = (
-        await db_session.execute(
-            select(User)
-            .where(User.telegram_id == USER_A_ID)
-            .execution_options(populate_existing=True),
-        )
-    ).scalar_one()
-    assert final_user.daily_llm_calls == 2
-
-
-async def test_batch_mismatch_count_and_type_returns_502_and_reconciles_word_ids(
-    sessions_client: AsyncClient,
-    db_session: AsyncSession,
-    fake_llm: FakeLLMService,
-) -> None:
-    """Count or exercise_type mismatch returns 502 with 0 DB/quota mutations; word IDs reconcile."""
-    _, words = await seed_user_with_words(
-        db_session,
-        telegram_id=USER_A_ID,
-        words_data=[
-            ("der Zug", "потяг"),
-            ("die Zeit", "час"),
-            ("das Buch", "книга"),
-            ("der Tisch", "стіл"),
-        ],
-    )
-    owned_ids = {w.id for w in words}
-    headers = build_tma_headers(USER_A_ID)
-
-    # 1. Fewer exercises than requested (4 instead of 5) -> 502, no DB or quota mutations
+    # 2. Count & type mismatches raise LLMInvalidResponseError
+    plans_5 = plans_12[:5]
     fake_llm.batch_drop_last = True
-    resp_short = await sessions_client.post(
-        "/api/sessions/start",
-        json={"total_exercises": 5},
-        headers=headers,
-    )
-    assert resp_short.status_code == 502
+    with pytest.raises(LLMInvalidResponseError):
+        await generate_exercises_batch_for_session(
+            fake_llm,  # type: ignore[arg-type]
+            level="B1",
+            plans=plans_5,
+        )
     fake_llm.batch_drop_last = False
 
-    # 2. More exercises than requested (6 instead of 5) -> 502, no DB or quota mutations
     fake_llm.batch_duplicate_last = True
-    resp_long = await sessions_client.post(
-        "/api/sessions/start",
-        json={"total_exercises": 5},
-        headers=headers,
-    )
-    assert resp_long.status_code == 502
+    with pytest.raises(LLMInvalidResponseError):
+        await generate_exercises_batch_for_session(
+            fake_llm,  # type: ignore[arg-type]
+            level="B1",
+            plans=plans_5,
+        )
     fake_llm.batch_duplicate_last = False
 
-    # 3. Wrong exercise_type at slot 2 (index 1 expects fill_blank, LLM returns translation) -> 502
     fake_llm.batch_type_override_at = {1: "translation"}
-    resp_type = await sessions_client.post(
-        "/api/sessions/start",
-        json={"total_exercises": 5},
-        headers=headers,
-    )
-    assert resp_type.status_code == 502
+    with pytest.raises(LLMInvalidResponseError):
+        await generate_exercises_batch_for_session(
+            fake_llm,  # type: ignore[arg-type]
+            level="B1",
+            plans=plans_5,
+        )
     fake_llm.batch_type_override_at = {}
 
-    # Verify zero sessions, zero attempts, and zero quota deducted after all 3 failed attempts
-    assert (
-        await db_session.execute(
-            select(TrainingSession).where(TrainingSession.user_id == USER_A_ID),
-        )
-    ).scalars().all() == []
-    assert (
-        await db_session.execute(select(Attempt).where(Attempt.user_id == USER_A_ID))
-    ).scalars().all() == []
-    user_row = (
-        await db_session.execute(
-            select(User)
-            .where(User.telegram_id == USER_A_ID)
-            .execution_options(populate_existing=True),
-        )
-    ).scalar_one()
-    assert user_row.daily_llm_calls == 0
-
-    # 4. Hallucinated target_word_ids in batch response are reconciled strictly to each slot's words
+    # 3. Hallucinated word IDs reconcile strictly to each slot's owned words
     fake_llm.batch_hallucinate_word_ids = [888_888, 999_999]
-    resp_ok = await sessions_client.post(
-        "/api/sessions/start",
-        json={"total_exercises": 2},
-        headers=headers,
+    reconciled = await generate_exercises_batch_for_session(
+        fake_llm,  # type: ignore[arg-type]
+        level="B1",
+        plans=plans_12[:2],
     )
-    assert resp_ok.status_code == 201
     fake_llm.batch_hallucinate_word_ids = None
-
-    attempts = (
-        (
-            await db_session.execute(
-                select(Attempt)
-                .where(Attempt.session_id == resp_ok.json()["session_id"])
-                .order_by(Attempt.id.asc()),
-            )
-        )
-        .scalars()
-        .all()
-    )
-    assert len(attempts) == 2
-    for attempt in attempts:
-        assert attempt.word_ids
-        assert set(attempt.word_ids).issubset(owned_ids)
-        assert attempt.question_payload["target_word_ids"] == attempt.word_ids
+    for generated, word_ids in reconciled:
+        assert word_ids
+        assert set(word_ids).issubset(owned_ids)
+        assert generated.target_word_ids == word_ids
 
 
 async def test_legacy_session_fallback_generates_next_exercise_and_rolls_back_on_error(
@@ -3013,175 +3020,246 @@ async def test_legacy_session_fallback_generates_next_exercise_and_rolls_back_on
 
 
 async def test_pregenerated_unfinished_attempts_do_not_skew_radar_stats_or_abandon_count(
-    sessions_client: AsyncClient,
-    db_session: AsyncSession,
+    migrated_test_db_url: str,
     fake_llm: FakeLLMService,
 ) -> None:
-    """Pre-generated attempts with user_answer=NULL never pollute radar stats or abandon counts."""
-    await seed_user_with_words(
-        db_session,
-        telegram_id=USER_A_ID,
-        words_data=[
-            ("der Zug", "потяг"),
-            ("die Zeit", "час"),
-            ("das Buch", "книга"),
-            ("der Tisch", "стіл"),
-            ("die Lampe", "лампа"),
-            ("der Stuhl", "стілець"),
-        ],
-        level="B1",
-    )
-    headers = build_tma_headers(USER_A_ID)
+    """Prefetched attempts with user_answer=NULL never pollute radar stats or abandon counts."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    radar_user_id = 7_320_000_001
 
-    # 1. Start 5-exercise session (creates 5 pre-generated attempts with user_answer=NULL)
-    start_resp = await sessions_client.post(
-        "/api/sessions/start",
-        json={"total_exercises": 5},
-        headers=headers,
-    )
-    assert start_resp.status_code == 201
-    session_id = start_resp.json()["session_id"]
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id == radar_user_id))
+            await setup_db.commit()
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=radar_user_id,
+                words_data=[
+                    ("der Zug", "потяг"),
+                    ("die Zeit", "час"),
+                    ("das Buch", "книга"),
+                    ("der Tisch", "стіл"),
+                    ("die Lampe", "лампа"),
+                    ("der Stuhl", "стілець"),
+                ],
+                level="B1",
+            )
 
-    # Radar while active with 0 answered must remain strictly 0 with empty weak_topics
-    radar_before_answers = await sessions_client.get("/api/stats/radar", headers=headers)
-    assert radar_before_answers.status_code == 200
-    axes_before = {a["axis"]: a["score"] for a in radar_before_answers.json()["axes"]}
-    assert axes_before == {
-        "vocab": 0,
-        "grammar": 0,
-        "consistency": 0,
-        "writing": 0,
-        "listening": 0,
-    }
-    assert radar_before_answers.json()["weak_topics"] == []
-
-    # 2. Answer 2 of 5 exercises (1 perfect, 1 weak) while 3 remain pre-generated & unanswered
-    fake_llm.evaluation_script = [
-        {"is_correct": True, "grammar_score": 100, "fsrs_rating": 4},
-        {"is_correct": False, "grammar_score": 50, "fsrs_rating": 2},
-    ]
-    for step in range(1, 3):
-        ans_resp = await sessions_client.post(
-            f"/api/sessions/{session_id}/answer",
-            json={"user_answer": f"Antwort {step}."},
-            headers=headers,
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            fake_llm,
+            prefetcher=prefetcher,
         )
-        assert ans_resp.status_code == 200
+        headers = build_tma_headers(radar_user_id)
 
-    radar_mid_session = await sessions_client.get("/api/stats/radar", headers=headers)
-    assert radar_mid_session.status_code == 200
-    mid_data = radar_mid_session.json()
-    assert len(mid_data["weak_topics"]) == 1
-    assert mid_data["weak_topics"][0]["attempts_count"] == 1
-    assert mid_data["weak_topics"][0]["avg_grammar_score"] == pytest.approx(50.0)
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            # 1. Start 5-exercise session and let background prefetch create Attempt #2 (NULL)
+            start_resp = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 5},
+                headers=headers,
+            )
+            assert start_resp.status_code == 201
+            session_id = start_resp.json()["session_id"]
+            await prefetcher.wait_for(session_id, timeout=5.0)
 
-    # 3. Abandon mid-session -> completed_exercises MUST be 2 (not 5)
-    abandon_resp = await sessions_client.post(
-        f"/api/sessions/{session_id}/abandon",
-        headers=headers,
-    )
-    assert abandon_resp.status_code == 200
-    assert abandon_resp.json() == {
-        "session_id": session_id,
-        "status": "abandoned",
-        "completed_exercises": 2,
-        "total_exercises": 5,
-    }
+            async with session_factory() as check_db:
+                attempts_now = (
+                    (
+                        await check_db.execute(
+                            select(Attempt)
+                            .where(Attempt.session_id == session_id)
+                            .order_by(Attempt.id.asc()),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert len(attempts_now) == 2
+            assert all(item.user_answer is None for item in attempts_now)
 
-    # 4. Radar after abandon is identical to mid-session snapshot (3 NULL attempts ignored)
-    radar_after_abandon = await sessions_client.get("/api/stats/radar", headers=headers)
-    assert radar_after_abandon.status_code == 200
-    assert radar_after_abandon.json() == mid_data
+            # Radar while active with 2 NULL attempts (current + prefetched) must stay strictly 0
+            radar_before_answers = await client.get("/api/stats/radar", headers=headers)
+            assert radar_before_answers.status_code == 200
+            axes_before = {a["axis"]: a["score"] for a in radar_before_answers.json()["axes"]}
+            assert axes_before == {
+                "vocab": 0,
+                "grammar": 0,
+                "consistency": 0,
+                "writing": 0,
+                "listening": 0,
+            }
+            assert radar_before_answers.json()["weak_topics"] == []
+
+            # 2. Answer 2 of 5 exercises (1 perfect, 1 weak) while prefetched attempts stay NULL
+            fake_llm.evaluation_script = [
+                {"is_correct": True, "grammar_score": 100, "fsrs_rating": 4},
+                {"is_correct": False, "grammar_score": 50, "fsrs_rating": 2},
+            ]
+            for step in range(1, 3):
+                ans_resp = await client.post(
+                    f"/api/sessions/{session_id}/answer",
+                    json={"user_answer": f"Antwort {step}."},
+                    headers=headers,
+                )
+                assert ans_resp.status_code == 200
+                await prefetcher.wait_for(session_id, timeout=5.0)
+
+            radar_mid_session = await client.get("/api/stats/radar", headers=headers)
+            assert radar_mid_session.status_code == 200
+            mid_data = radar_mid_session.json()
+            assert len(mid_data["weak_topics"]) == 1
+            assert mid_data["weak_topics"][0]["attempts_count"] == 1
+            assert mid_data["weak_topics"][0]["avg_grammar_score"] == pytest.approx(50.0)
+
+            # 3. Abandon mid-session -> completed_exercises MUST be 2 (ignoring prefetched #3 & #4)
+            abandon_resp = await client.post(
+                f"/api/sessions/{session_id}/abandon",
+                headers=headers,
+            )
+            assert abandon_resp.status_code == 200
+            assert abandon_resp.json() == {
+                "session_id": session_id,
+                "status": "abandoned",
+                "completed_exercises": 2,
+                "total_exercises": 5,
+            }
+
+            # 4. Radar after abandon is identical to mid-session snapshot (NULL attempts ignored)
+            radar_after_abandon = await client.get("/api/stats/radar", headers=headers)
+            assert radar_after_abandon.status_code == 200
+            assert radar_after_abandon.json() == mid_data
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id == radar_user_id))
+            await cleanup_db.commit()
+        await engine.dispose()
 
 
 async def test_hint_on_pregenerated_session_marks_only_current_attempt(
-    sessions_client: AsyncClient,
-    db_session: AsyncSession,
+    migrated_test_db_url: str,
     fake_llm: FakeLLMService,
 ) -> None:
-    """POST /hint marks only the first unfinished pre-generated attempt, never later slots."""
-    await seed_user_with_words(
-        db_session,
-        telegram_id=USER_A_ID,
-        words_data=[
-            ("der Zug", "потяг"),
-            ("die Zeit", "час"),
-            ("das Buch", "книга"),
-            ("der Tisch", "стіл"),
-        ],
-    )
-    headers = build_bot_headers(USER_A_ID)
-    fake_llm.custom_rating_override = 4
+    """POST /hint marks only the first unfinished attempt, never a prefetched next attempt."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    hint_user_id = 7_320_000_002
 
-    start_resp = await sessions_client.post(
-        "/api/sessions/start",
-        json={"total_exercises": 3},
-        headers=headers,
-    )
-    assert start_resp.status_code == 201
-    session_id = start_resp.json()["session_id"]
-
-    attempts = (
-        (
-            await db_session.execute(
-                select(Attempt).where(Attempt.session_id == session_id).order_by(Attempt.id.asc()),
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id == hint_user_id))
+            await setup_db.commit()
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=hint_user_id,
+                words_data=[
+                    ("der Zug", "потяг"),
+                    ("die Zeit", "час"),
+                    ("das Buch", "книга"),
+                    ("der Tisch", "стіл"),
+                ],
             )
+
+        fake_llm.custom_rating_override = 4
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            fake_llm,
+            prefetcher=prefetcher,
         )
-        .scalars()
-        .all()
-    )
-    assert len(attempts) == 3
-    attempt_ids = [a.id for a in attempts]
-    assert start_resp.json()["attempt_id"] == attempt_ids[0]
+        headers = build_bot_headers(hint_user_id)
 
-    # Request hint -> only attempt #1 gets used_hint=True
-    hint_resp = await sessions_client.post(f"/api/sessions/{session_id}/hint", headers=headers)
-    assert hint_resp.status_code == 200
-    assert hint_resp.json()["used_hint"] is True
-    assert "SECRET_HINT_UA_1" in hint_resp.json()["hint_ua"]
-
-    refreshed_attempts = (
-        (
-            await db_session.execute(
-                select(Attempt)
-                .where(Attempt.session_id == session_id)
-                .order_by(Attempt.id.asc())
-                .execution_options(populate_existing=True),
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            start_resp = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 3},
+                headers=headers,
             )
-        )
-        .scalars()
-        .all()
-    )
-    assert [a.used_hint for a in refreshed_attempts] == [True, False, False]
+            assert start_resp.status_code == 201
+            session_id = start_resp.json()["session_id"]
+            await prefetcher.wait_for(session_id, timeout=5.0)
 
-    # Answer #1 -> capped at <= 2, advances directly to pre-generated attempt #2
-    ans_1 = await sessions_client.post(
-        f"/api/sessions/{session_id}/answer",
-        json={"user_answer": "Antwort eins."},
-        headers=headers,
-    )
-    assert ans_1.status_code == 200
-    assert ans_1.json()["used_hint"] is True
-    assert ans_1.json()["next_attempt_id"] == attempt_ids[1]
-    assert all(r["fsrs_rating"] <= 2 for r in ans_1.json()["evaluation"]["word_ratings"])
+            async with session_factory() as check_db:
+                attempts = (
+                    (
+                        await check_db.execute(
+                            select(Attempt)
+                            .where(Attempt.session_id == session_id)
+                            .order_by(Attempt.id.asc()),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert len(attempts) == 2
+            attempt_1_id, attempt_2_id = attempts[0].id, attempts[1].id
+            assert start_resp.json()["attempt_id"] == attempt_1_id
 
-    # /active now points to attempt #2 with used_hint=False and no hint_ua
-    active_2 = await sessions_client.get("/api/sessions/active", headers=headers)
-    assert active_2.status_code == 200
-    assert active_2.json()["attempt_id"] == attempt_ids[1]
-    assert active_2.json()["used_hint"] is False
-    assert "hint_ua" not in active_2.json()
+            # Request hint -> only attempt #1 gets used_hint=True; prefetched #2 stays False
+            hint_resp = await client.post(f"/api/sessions/{session_id}/hint", headers=headers)
+            assert hint_resp.status_code == 200
+            assert hint_resp.json()["used_hint"] is True
+            assert "SECRET_HINT_UA_1" in hint_resp.json()["hint_ua"]
 
-    # Answer #2 without hint -> full Easy (4), advances to pre-generated attempt #3
-    ans_2 = await sessions_client.post(
-        f"/api/sessions/{session_id}/answer",
-        json={"user_answer": "Antwort zwei."},
-        headers=headers,
-    )
-    assert ans_2.status_code == 200
-    assert ans_2.json()["used_hint"] is False
-    assert ans_2.json()["next_attempt_id"] == attempt_ids[2]
-    assert all(r["fsrs_rating"] == 4 for r in ans_2.json()["evaluation"]["word_ratings"])
+            async with session_factory() as check_db:
+                refreshed_attempts = (
+                    (
+                        await check_db.execute(
+                            select(Attempt)
+                            .where(Attempt.session_id == session_id)
+                            .order_by(Attempt.id.asc()),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert [a.used_hint for a in refreshed_attempts] == [True, False]
+
+            # Answer #1 -> capped at <= 2, advances to prefetched #2 & schedules prefetch #3
+            ans_1 = await client.post(
+                f"/api/sessions/{session_id}/answer",
+                json={"user_answer": "Antwort eins."},
+                headers=headers,
+            )
+            assert ans_1.status_code == 200
+            assert ans_1.json()["used_hint"] is True
+            assert ans_1.json()["next_attempt_id"] == attempt_2_id
+            assert all(r["fsrs_rating"] <= 2 for r in ans_1.json()["evaluation"]["word_ratings"])
+            await prefetcher.wait_for(session_id, timeout=5.0)
+
+            # /active now points to attempt #2 with used_hint=False and no hint_ua
+            active_2 = await client.get("/api/sessions/active", headers=headers)
+            assert active_2.status_code == 200
+            assert active_2.json()["attempt_id"] == attempt_2_id
+            assert active_2.json()["used_hint"] is False
+            assert "hint_ua" not in active_2.json()
+
+            # Answer #2 without hint -> full Easy (4), advances to prefetched attempt #3
+            ans_2 = await client.post(
+                f"/api/sessions/{session_id}/answer",
+                json={"user_answer": "Antwort zwei."},
+                headers=headers,
+            )
+            assert ans_2.status_code == 200
+            assert ans_2.json()["used_hint"] is False
+            assert ans_2.json()["next_attempt_id"] is not None
+            assert ans_2.json()["next_attempt_id"] > attempt_2_id
+            assert all(r["fsrs_rating"] == 4 for r in ans_2.json()["evaluation"]["word_ratings"])
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id == hint_user_id))
+            await cleanup_db.commit()
+        await engine.dispose()
 
 
 async def test_session_answer_writes_review_log_with_source_session_and_hint_anticheat(
@@ -3359,3 +3437,1193 @@ async def test_session_answer_409_429_and_phase3_exception_leave_zero_orphan_rev
         .all()
     )
     assert all(card.reps == 0 and card.last_review is None for card in cards)
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL integration tests: #47 fast /start + SessionPrefetcher lookahead
+# ---------------------------------------------------------------------------
+
+USER_PREFETCH_START_ID = 7_950_000_001
+USER_PREFETCH_SINGLE_ID = 7_950_000_002
+USER_PREFETCH_CHAIN_ID = 7_950_000_003
+USER_PREFETCH_FAST_ANS_ID = 7_950_000_004
+USER_PREFETCH_SF_ID = 7_950_000_005
+USER_PREFETCH_FAIL_ID = 7_950_000_006
+USER_PREFETCH_ABANDON_ID = 7_950_000_007
+USER_PREFETCH_LIFESPAN_ID = 7_950_000_008
+
+
+async def test_prefetch_start_generates_one_exercise_and_background_adds_second(
+    migrated_test_db_url: str,
+) -> None:
+    """/start makes 1 GeneratedExercise call + Attempt #1; background prefetch adds Attempt #2."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    test_ids = (USER_PREFETCH_START_ID, USER_PREFETCH_SINGLE_ID)
+
+    prefetch_entered = asyncio.Event()
+    release_prefetch = asyncio.Event()
+
+    async def _pause_second_gen(response_model: type[BaseModel], call_index: int) -> None:
+        if response_model is GeneratedExercise and call_index == 1:
+            prefetch_entered.set()
+            await asyncio.wait_for(release_prefetch.wait(), timeout=5.0)
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await setup_db.commit()
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_PREFETCH_START_ID,
+                words_data=[
+                    ("der Zug", "потяг"),
+                    ("die Zeit", "час"),
+                    ("das Buch", "книга"),
+                    ("der Tisch", "стіл"),
+                ],
+            )
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_PREFETCH_SINGLE_ID,
+                words_data=[("das Haus", "дім")],
+            )
+
+        hooked_llm = HookedFakeLLMService(on_call=_pause_second_gen)
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            hooked_llm,
+            prefetcher=prefetcher,
+        )
+        headers_multi = build_bot_headers(USER_PREFETCH_START_ID)
+        headers_single = build_bot_headers(USER_PREFETCH_SINGLE_ID)
+
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            # 1. total_exercises == 3 -> /start returns immediately with ONLY Attempt #1
+            start_resp = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 3},
+                headers=headers_multi,
+            )
+            assert start_resp.status_code == 201
+            session_id = start_resp.json()["session_id"]
+            attempt_1_id = start_resp.json()["attempt_id"]
+
+            await asyncio.wait_for(prefetch_entered.wait(), timeout=5.0)
+            assert prefetcher.is_running(session_id) is True
+
+            # Before prefetch finishes, DB holds strictly 1 Attempt and quota == 1
+            async with session_factory() as mid_db:
+                attempts_before = (
+                    (
+                        await mid_db.execute(
+                            select(Attempt)
+                            .where(Attempt.session_id == session_id)
+                            .order_by(Attempt.id.asc()),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                user_before = (
+                    await mid_db.execute(
+                        select(User).where(User.telegram_id == USER_PREFETCH_START_ID),
+                    )
+                ).scalar_one()
+            assert [a.id for a in attempts_before] == [attempt_1_id]
+            assert user_before.daily_llm_calls == 1
+
+            # Release prefetch -> Attempt #2 is added in background & quota becomes 2
+            release_prefetch.set()
+            finished = await prefetcher.wait_for(session_id, timeout=5.0)
+            assert finished is True
+            assert prefetcher.is_running(session_id) is False
+            assert session_id not in prefetcher._tasks
+
+            async with session_factory() as after_db:
+                attempts_after = (
+                    (
+                        await after_db.execute(
+                            select(Attempt)
+                            .where(Attempt.session_id == session_id)
+                            .order_by(Attempt.id.asc()),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                user_after = (
+                    await after_db.execute(
+                        select(User).where(User.telegram_id == USER_PREFETCH_START_ID),
+                    )
+                ).scalar_one()
+            assert len(attempts_after) == 2
+            assert attempts_after[0].id == attempt_1_id
+            assert attempts_after[1].user_answer is None
+            assert attempts_after[1].used_hint is False
+            assert attempts_after[1].exercise_type != attempts_after[0].exercise_type
+            assert user_after.daily_llm_calls == 2
+            assert [c.response_model for c in hooked_llm.calls] == [
+                GeneratedExercise,
+                GeneratedExercise,
+            ]
+
+            # 2. total_exercises == 1 -> /start does NOT schedule prefetch
+            calls_before_single = len(hooked_llm.calls)
+            single_resp = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 1},
+                headers=headers_single,
+            )
+            assert single_resp.status_code == 201
+            single_sid = single_resp.json()["session_id"]
+            assert prefetcher.is_running(single_sid) is False
+            assert single_sid not in prefetcher._tasks
+            await asyncio.sleep(0)
+            assert len(hooked_llm.calls) - calls_before_single == 1
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_prefetch_answer_uses_prefetched_attempt_and_skips_over_prefetch_before_final(
+    migrated_test_db_url: str,
+) -> None:
+    """/answer uses prefetched Attempt #2 (1 LLM call, quota +1), prefetches #3, never #4."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    fake_llm = FakeLLMService()
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id == USER_PREFETCH_CHAIN_ID))
+            await setup_db.commit()
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_PREFETCH_CHAIN_ID,
+                words_data=[
+                    ("der Zug", "потяг"),
+                    ("die Reise", "подорож"),
+                    ("das Hotel", "готель"),
+                    ("der Koffer", "валіза"),
+                ],
+            )
+
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            fake_llm,
+            prefetcher=prefetcher,
+        )
+        headers = build_tma_headers(USER_PREFETCH_CHAIN_ID)
+
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            start_resp = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 3},
+                headers=headers,
+            )
+            assert start_resp.status_code == 201
+            sid = start_resp.json()["session_id"]
+            await prefetcher.wait_for(sid, timeout=5.0)
+            assert len(fake_llm.calls) == 2  # /start (#1) + prefetch (#2)
+
+            async with session_factory() as check_db:
+                attempts_2 = (
+                    (
+                        await check_db.execute(
+                            select(Attempt)
+                            .where(Attempt.session_id == sid)
+                            .order_by(Attempt.id.asc()),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert len(attempts_2) == 2
+            prefetched_2_id = attempts_2[1].id
+
+            # Answer #1 -> uses prefetched Attempt #2 (1 eval call) and schedules prefetch #3
+            calls_before_ans1 = len(fake_llm.calls)
+            ans_1 = await client.post(
+                f"/api/sessions/{sid}/answer",
+                json={"user_answer": "Antwort eins."},
+                headers=headers,
+            )
+            assert ans_1.status_code == 200
+            assert ans_1.json()["next_attempt_id"] == prefetched_2_id
+            assert prefetcher.is_running(sid) is True
+
+            await prefetcher.wait_for(sid, timeout=5.0)
+            # Only 1 eval during /answer #1 + 1 background prefetch for #3
+            assert [c.response_model for c in fake_llm.calls[calls_before_ans1:]] == [
+                ExerciseEvaluation,
+                GeneratedExercise,
+            ]
+
+            async with session_factory() as check_db:
+                attempts_3 = (
+                    (
+                        await check_db.execute(
+                            select(Attempt)
+                            .where(Attempt.session_id == sid)
+                            .order_by(Attempt.id.asc()),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                user_mid = (
+                    await check_db.execute(
+                        select(User).where(User.telegram_id == USER_PREFETCH_CHAIN_ID),
+                    )
+                ).scalar_one()
+            assert len(attempts_3) == 3
+            assert user_mid.daily_llm_calls == 4  # #1 + prefetch #2 + eval #1 + prefetch #3
+            prefetched_3_id = attempts_3[2].id
+
+            # Answer #2 -> uses prefetched Attempt #3 (1 eval call) & MUST NOT schedule #4
+            calls_before_ans2 = len(fake_llm.calls)
+            ans_2 = await client.post(
+                f"/api/sessions/{sid}/answer",
+                json={"user_answer": "Antwort zwei."},
+                headers=headers,
+            )
+            assert ans_2.status_code == 200
+            assert ans_2.json()["next_attempt_id"] == prefetched_3_id
+            assert prefetcher.is_running(sid) is False
+            assert [c.response_model for c in fake_llm.calls[calls_before_ans2:]] == [
+                ExerciseEvaluation,
+            ]
+
+            # Answer #3 (final) -> 1 eval call, completes session
+            calls_before_ans3 = len(fake_llm.calls)
+            ans_3 = await client.post(
+                f"/api/sessions/{sid}/answer",
+                json={"user_answer": "Antwort drei."},
+                headers=headers,
+            )
+            assert ans_3.status_code == 200
+            assert ans_3.json()["status"] == "completed"
+            assert ans_3.json()["summary"]["total_exercises"] == 3
+            assert [c.response_model for c in fake_llm.calls[calls_before_ans3:]] == [
+                ExerciseEvaluation,
+            ]
+
+        async with session_factory() as final_db:
+            final_attempts = (
+                (await final_db.execute(select(Attempt).where(Attempt.session_id == sid)))
+                .scalars()
+                .all()
+            )
+            final_user = (
+                await final_db.execute(
+                    select(User).where(User.telegram_id == USER_PREFETCH_CHAIN_ID),
+                )
+            ).scalar_one()
+        assert len(final_attempts) == 3
+        assert final_user.daily_llm_calls == 6
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id == USER_PREFETCH_CHAIN_ID))
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_fast_answer_cooperates_with_inflight_prefetch_via_wait_for_without_duplicates(
+    migrated_test_db_url: str,
+) -> None:
+    """Fast /answer while prefetch #2 is in flight evaluates concurrently and awaits prefetch."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+
+    prefetch_started = asyncio.Event()
+    eval_started = asyncio.Event()
+    release_prefetch = asyncio.Event()
+    eval_saw_prefetch_running = False
+
+    async def _coordinate(response_model: type[BaseModel], call_index: int) -> None:
+        nonlocal eval_saw_prefetch_running
+        if response_model is GeneratedExercise and call_index == 1:
+            prefetch_started.set()
+            await asyncio.wait_for(release_prefetch.wait(), timeout=5.0)
+        elif response_model is ExerciseEvaluation:
+            eval_saw_prefetch_running = prefetch_started.is_set() and not release_prefetch.is_set()
+            eval_started.set()
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(
+                delete(User).where(User.telegram_id == USER_PREFETCH_FAST_ANS_ID),
+            )
+            await setup_db.commit()
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_PREFETCH_FAST_ANS_ID,
+                words_data=[
+                    ("der Bahnhof", "вокзал"),
+                    ("die Fahrkarte", "квиток"),
+                    ("der Koffer", "валіза"),
+                ],
+            )
+
+        hooked_llm = HookedFakeLLMService(on_call=_coordinate)
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            hooked_llm,
+            prefetcher=prefetcher,
+        )
+        headers = build_bot_headers(USER_PREFETCH_FAST_ANS_ID)
+
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            start_resp = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 2},
+                headers=headers,
+            )
+            assert start_resp.status_code == 201
+            sid = start_resp.json()["session_id"]
+
+            # Wait until background prefetch #2 is actively inside its LLM call
+            await asyncio.wait_for(prefetch_started.wait(), timeout=5.0)
+            assert prefetcher.is_running(sid) is True
+
+            # Fire /answer #1 immediately while prefetch #2 is still running
+            answer_task = asyncio.create_task(
+                client.post(
+                    f"/api/sessions/{sid}/answer",
+                    json={"user_answer": "Ich bin am Bahnhof."},
+                    headers=headers,
+                ),
+            )
+            # Evaluation runs concurrently while prefetch #2 is still in flight
+            await asyncio.wait_for(eval_started.wait(), timeout=5.0)
+            assert eval_saw_prefetch_running is True
+
+            # Release prefetch #2 -> /answer finishes wait_for and consumes Attempt #2
+            release_prefetch.set()
+            ans_resp = await answer_task
+            assert ans_resp.status_code == 200
+            ans_body = ans_resp.json()
+            assert ans_body["status"] == "active"
+            assert ans_body["next_attempt_id"] is not None
+            assert ans_body["next_exercise"] is not None
+
+        # Exactly 3 total LLM calls (start #1 + prefetch #2 + eval #1); zero duplicate generation!
+        assert len(hooked_llm.calls) == 3
+        assert sum(1 for c in hooked_llm.calls if c.response_model is GeneratedExercise) == 2
+        assert sum(1 for c in hooked_llm.calls if c.response_model is ExerciseEvaluation) == 1
+
+        async with session_factory() as verify_db:
+            attempts = (
+                (
+                    await verify_db.execute(
+                        select(Attempt).where(Attempt.session_id == sid).order_by(Attempt.id.asc()),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            user_row = (
+                await verify_db.execute(
+                    select(User).where(User.telegram_id == USER_PREFETCH_FAST_ANS_ID),
+                )
+            ).scalar_one()
+        assert len(attempts) == 2
+        assert attempts[0].user_answer is not None
+        assert attempts[1].id == ans_body["next_attempt_id"]
+        assert attempts[1].user_answer is None
+        assert user_row.daily_llm_calls == 3
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(
+                delete(User).where(User.telegram_id == USER_PREFETCH_FAST_ANS_ID),
+            )
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_prefetcher_single_flight_schedule_deduplication_and_cleanup(
+    migrated_test_db_url: str,
+) -> None:
+    """Repeated schedule() for active session_id returns the same Task and cleans up on done."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    settings = Settings(_env_file=None, app_env="test", daily_llm_limit=20)
+
+    entered_llm = asyncio.Event()
+    release_llm = asyncio.Event()
+
+    async def _pause_llm(_model: type[BaseModel], _idx: int) -> None:
+        entered_llm.set()
+        await asyncio.wait_for(release_llm.wait(), timeout=5.0)
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id == USER_PREFETCH_SF_ID))
+            await setup_db.commit()
+            _, words = await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_PREFETCH_SF_ID,
+                words_data=[("der Apfel", "яблуко"), ("die Birne", "груша")],
+            )
+            session = TrainingSession(
+                user_id=USER_PREFETCH_SF_ID,
+                mode="mix",
+                target_topic=None,
+                total_exercises=3,
+                status="active",
+                created_at=FIXED_NOW,
+            )
+            setup_db.add(session)
+            await setup_db.flush()
+            setup_db.add(
+                Attempt(
+                    session_id=session.id,
+                    user_id=USER_PREFETCH_SF_ID,
+                    word_ids=[words[0].id],
+                    exercise_type="translation",
+                    level="B1",
+                    grammar_topic=GRAMMAR_TOPICS["B1"][0],
+                    question_payload=GeneratedExercise(
+                        exercise_type="translation",
+                        level="B1",
+                        grammar_topic=GRAMMAR_TOPICS["B1"][0],
+                        target_word_ids=[words[0].id],
+                        instruction_ua="Переклади:",
+                        task_text="Я їм яблуко.",
+                        hint_ua="Підказка",
+                        reference_answer="Ich esse einen Apfel.",
+                    ).model_dump(),
+                    user_answer=None,
+                    used_hint=False,
+                    created_at=FIXED_NOW,
+                ),
+            )
+            await setup_db.commit()
+            sid = session.id
+
+        hooked_llm = HookedFakeLLMService(on_call=_pause_llm)
+        task_1 = prefetcher.schedule(
+            session_id=sid,
+            user_id=USER_PREFETCH_SF_ID,
+            llm_service=hooked_llm,  # type: ignore[arg-type]
+            settings=settings,
+            now=FIXED_NOW,
+        )
+        await asyncio.wait_for(entered_llm.wait(), timeout=5.0)
+
+        # Single-flight: second schedule returns the exact same in-flight task
+        task_2 = prefetcher.schedule(
+            session_id=sid,
+            user_id=USER_PREFETCH_SF_ID,
+            llm_service=hooked_llm,  # type: ignore[arg-type]
+            settings=settings,
+            now=FIXED_NOW,
+        )
+        assert task_2 is task_1
+        assert prefetcher.is_running(sid) is True
+
+        # wait_for safely returns False on timeout without cancelling or crashing
+        assert await prefetcher.wait_for(sid, timeout=0.02) is False
+        assert prefetcher.is_running(sid) is True
+
+        release_llm.set()
+        assert await prefetcher.wait_for(sid, timeout=5.0) is True
+        await asyncio.sleep(0)
+
+        # add_done_callback automatically cleaned up _tasks registry
+        assert prefetcher.is_running(sid) is False
+        assert sid not in prefetcher._tasks
+        assert len(hooked_llm.calls) == 1
+
+        # wait_for on unknown session_id safely returns False
+        assert await prefetcher.wait_for(999_999, timeout=0.05) is False
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id == USER_PREFETCH_SF_ID))
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_prefetch_failures_and_quota_429_preserve_quota_and_answer_falls_back(
+    migrated_test_db_url: str,
+) -> None:
+    """Isolated prefetch failures (503/502/429) charge 0 quota & /answer falls back seamlessly."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id == USER_PREFETCH_FAIL_ID))
+            await setup_db.commit()
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_PREFETCH_FAIL_ID,
+                words_data=[
+                    ("das Fenster", "вікно"),
+                    ("die Tür", "двері"),
+                    ("der Tisch", "стіл"),
+                ],
+            )
+
+        headers = build_tma_headers(USER_PREFETCH_FAIL_ID)
+
+        # Case 1: Prefetch fails with LLMUnavailableError -> 0 quota charged, /answer falls back
+        llm_1 = FakeLLMService()
+        app_1 = _create_multiconn_sessions_app(
+            session_factory,
+            llm_1,
+            daily_llm_limit=20,
+            prefetcher=prefetcher,
+        )
+        # Queue error strictly for the 2nd generation call (background prefetch #2)
+        orig_gen = llm_1.generate_structured
+        gen_seen = 0
+
+        async def _fail_second_gen_503(**kwargs: Any) -> BaseModel:
+            nonlocal gen_seen
+            if kwargs.get("response_model") is GeneratedExercise:
+                gen_seen += 1
+                if gen_seen == 2:
+                    raise LLMUnavailableError("Prefetch transient 503")
+            return await orig_gen(**kwargs)
+
+        llm_1.generate_structured = _fail_second_gen_503  # type: ignore[method-assign]
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app_1),
+            base_url="http://testserver",
+        ) as client:
+            start_1 = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 2},
+                headers=headers,
+            )
+            assert start_1.status_code == 201
+            sid_1 = start_1.json()["session_id"]
+            await prefetcher.wait_for(sid_1, timeout=5.0)
+
+            async with session_factory() as check_db:
+                attempts_after_fail = (
+                    (await check_db.execute(select(Attempt).where(Attempt.session_id == sid_1)))
+                    .scalars()
+                    .all()
+                )
+                user_after_fail = (
+                    await check_db.execute(
+                        select(User).where(User.telegram_id == USER_PREFETCH_FAIL_ID),
+                    )
+                ).scalar_one()
+            assert len(attempts_after_fail) == 1  # Prefetch inserted nothing
+            assert user_after_fail.daily_llm_calls == 1  # Prefetch charged 0 quota
+
+            # /answer #1 seamlessly falls back to synchronous 1-exercise generation (quota +2)
+            ans_1 = await client.post(
+                f"/api/sessions/{sid_1}/answer",
+                json={"user_answer": "Das Fenster ist offen."},
+                headers=headers,
+            )
+            assert ans_1.status_code == 200
+            assert ans_1.json()["status"] == "active"
+            assert ans_1.json()["next_exercise"] is not None
+
+            async with session_factory() as check_db:
+                user_after_fb = (
+                    await check_db.execute(
+                        select(User).where(User.telegram_id == USER_PREFETCH_FAIL_ID),
+                    )
+                ).scalar_one()
+            assert user_after_fb.daily_llm_calls == 3  # 1 (/start) + 2 (fallback /answer)
+
+            await client.post(f"/api/sessions/{sid_1}/abandon", headers=headers)
+
+        # Case 2: Prefetch fails with LLMInvalidResponseError -> 0 quota, /answer falls back
+        llm_2 = FakeLLMService()
+        app_2 = _create_multiconn_sessions_app(
+            session_factory,
+            llm_2,
+            daily_llm_limit=20,
+            prefetcher=prefetcher,
+        )
+        orig_gen_2 = llm_2.generate_structured
+        gen_seen_2 = 0
+
+        async def _fail_second_gen_502(**kwargs: Any) -> BaseModel:
+            nonlocal gen_seen_2
+            if kwargs.get("response_model") is GeneratedExercise:
+                gen_seen_2 += 1
+                if gen_seen_2 == 2:
+                    raise LLMInvalidResponseError("Prefetch invalid JSON")
+            return await orig_gen_2(**kwargs)
+
+        llm_2.generate_structured = _fail_second_gen_502  # type: ignore[method-assign]
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app_2),
+            base_url="http://testserver",
+        ) as client:
+            start_2 = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 2},
+                headers=headers,
+            )
+            assert start_2.status_code == 201
+            sid_2 = start_2.json()["session_id"]
+            await prefetcher.wait_for(sid_2, timeout=5.0)
+
+            async with session_factory() as check_db:
+                attempts_2 = (
+                    (await check_db.execute(select(Attempt).where(Attempt.session_id == sid_2)))
+                    .scalars()
+                    .all()
+                )
+                user_2 = (
+                    await check_db.execute(
+                        select(User).where(User.telegram_id == USER_PREFETCH_FAIL_ID),
+                    )
+                ).scalar_one()
+            assert len(attempts_2) == 1
+            assert user_2.daily_llm_calls == 4  # 3 + 1 (/start); prefetch charged 0
+
+            ans_2 = await client.post(
+                f"/api/sessions/{sid_2}/answer",
+                json={"user_answer": "Die Tür ist zu."},
+                headers=headers,
+            )
+            assert ans_2.status_code == 200
+            assert ans_2.json()["next_exercise"] is not None
+            await client.post(f"/api/sessions/{sid_2}/abandon", headers=headers)
+
+        # Case 3: Quota exhausted after /start (daily_llm_limit == current + 1) -> prefetch skips
+        # silently with 0 LLM calls and 0 exceptions
+        async with session_factory() as quota_db:
+            user_row = (
+                await quota_db.execute(
+                    select(User).where(User.telegram_id == USER_PREFETCH_FAIL_ID),
+                )
+            ).scalar_one()
+            user_row.daily_llm_calls = 0
+            user_row.llm_calls_reset_date = FIXED_NOW.date()
+            await quota_db.commit()
+
+        llm_3 = FakeLLMService()
+        app_3 = _create_multiconn_sessions_app(
+            session_factory,
+            llm_3,
+            daily_llm_limit=1,
+            prefetcher=prefetcher,
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=app_3),
+            base_url="http://testserver",
+        ) as client:
+            start_3 = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 2},
+                headers=headers,
+            )
+            assert start_3.status_code == 201
+            sid_3 = start_3.json()["session_id"]
+            await prefetcher.wait_for(sid_3, timeout=5.0)
+
+        assert len(llm_3.calls) == 1  # Prefetch exited in Phase 1 before calling LLM!
+        async with session_factory() as verify_db:
+            attempts_3 = (
+                (await verify_db.execute(select(Attempt).where(Attempt.session_id == sid_3)))
+                .scalars()
+                .all()
+            )
+            user_3 = (
+                await verify_db.execute(
+                    select(User).where(User.telegram_id == USER_PREFETCH_FAIL_ID),
+                )
+            ).scalar_one()
+        assert len(attempts_3) == 1
+        assert user_3.daily_llm_calls == 1
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id == USER_PREFETCH_FAIL_ID))
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_abandon_cancels_inflight_prefetch_and_prevents_attempt_insertion(
+    migrated_test_db_url: str,
+) -> None:
+    """POST /abandon cancels active prefetch and prevents Attempt #2 insertion or quota charge."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+
+    prefetch_in_llm = asyncio.Event()
+    prefetch_cancelled = asyncio.Event()
+
+    async def _hang_on_prefetch(response_model: type[BaseModel], call_index: int) -> None:
+        if response_model is GeneratedExercise and call_index == 1:
+            prefetch_in_llm.set()
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                prefetch_cancelled.set()
+                raise
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(
+                delete(User).where(User.telegram_id == USER_PREFETCH_ABANDON_ID),
+            )
+            await setup_db.commit()
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_PREFETCH_ABANDON_ID,
+                words_data=[("der Hund", "собака"), ("die Katze", "кіт")],
+            )
+
+        hooked_llm = HookedFakeLLMService(on_call=_hang_on_prefetch)
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            hooked_llm,
+            prefetcher=prefetcher,
+        )
+        headers = build_bot_headers(USER_PREFETCH_ABANDON_ID)
+
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            start_resp = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 3},
+                headers=headers,
+            )
+            assert start_resp.status_code == 201
+            sid = start_resp.json()["session_id"]
+
+            await asyncio.wait_for(prefetch_in_llm.wait(), timeout=5.0)
+            assert prefetcher.is_running(sid) is True
+
+            abandon_resp = await client.post(f"/api/sessions/{sid}/abandon", headers=headers)
+            assert abandon_resp.status_code == 200
+            assert abandon_resp.json() == {
+                "session_id": sid,
+                "status": "abandoned",
+                "completed_exercises": 0,
+                "total_exercises": 3,
+            }
+            assert prefetcher.is_running(sid) is False
+
+            await asyncio.wait_for(prefetch_cancelled.wait(), timeout=5.0)
+            await prefetcher.shutdown()
+
+        async with session_factory() as verify_db:
+            attempts = (
+                (await verify_db.execute(select(Attempt).where(Attempt.session_id == sid)))
+                .scalars()
+                .all()
+            )
+            user_row = (
+                await verify_db.execute(
+                    select(User).where(User.telegram_id == USER_PREFETCH_ABANDON_ID),
+                )
+            ).scalar_one()
+        assert len(attempts) == 1
+        assert user_row.daily_llm_calls == 1
+        assert prefetcher._tasks == {}
+        assert prefetcher._cancelling == set()
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(
+                delete(User).where(User.telegram_id == USER_PREFETCH_ABANDON_ID),
+            )
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_lifespan_shutdown_drains_prefetcher_before_dispose_engine_and_task_scoped_llm(
+    migrated_test_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lifespan creates SessionPrefetcher, drains it BEFORE dispose_engine, and closes task LLM."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    lifecycle_events: list[str] = []
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(
+                delete(User).where(User.telegram_id == USER_PREFETCH_LIFESPAN_ID),
+            )
+            await setup_db.commit()
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_PREFETCH_LIFESPAN_ID,
+                words_data=[("das Buch", "книга"), ("der Stift", "ручка")],
+            )
+
+        # 1. Verify FastAPI lifespan mounts SessionPrefetcher and shuts it down BEFORE dispose
+        test_app = create_app(
+            settings=Settings(
+                _env_file=None,
+                app_env="test",
+                database_url=None,
+                bot_token=TEST_BOT_TOKEN,
+                internal_api_key=TEST_INTERNAL_API_KEY,
+            ),
+        )
+        prefetcher = SessionPrefetcher(session_factory=session_factory)
+        original_shutdown = prefetcher.shutdown
+
+        async def _tracked_shutdown(timeout: float = 5.0) -> None:
+            lifecycle_events.append("prefetcher.shutdown:start")
+            await original_shutdown(timeout=timeout)
+            lifecycle_events.append("prefetcher.shutdown:end")
+
+        async def _tracked_dispose_engine() -> None:
+            lifecycle_events.append("dispose_engine")
+
+        prefetcher.shutdown = _tracked_shutdown  # type: ignore[method-assign]
+        test_app.state.session_prefetcher = prefetcher
+        monkeypatch.setattr("app.main.dispose_engine", _tracked_dispose_engine)
+
+        hanging_started = asyncio.Event()
+
+        async def _hang(_model: type[BaseModel], _idx: int) -> None:
+            hanging_started.set()
+            await asyncio.sleep(30.0)
+
+        hanging_llm = HookedFakeLLMService(on_call=_hang)
+        async with test_app.router.lifespan_context(test_app):
+            assert test_app.state.session_prefetcher is prefetcher
+
+            # Seed an active session and schedule an in-flight prefetch task
+            async with session_factory() as seed_db:
+                sess = TrainingSession(
+                    user_id=USER_PREFETCH_LIFESPAN_ID,
+                    mode="mix",
+                    target_topic=None,
+                    total_exercises=2,
+                    status="active",
+                    created_at=FIXED_NOW,
+                )
+                seed_db.add(sess)
+                await seed_db.flush()
+                word_row = (
+                    await seed_db.execute(
+                        select(Word)
+                        .join(Deck, Word.deck_id == Deck.id)
+                        .where(Deck.owner_id == USER_PREFETCH_LIFESPAN_ID)
+                        .limit(1),
+                    )
+                ).scalar_one()
+                seed_db.add(
+                    Attempt(
+                        session_id=sess.id,
+                        user_id=USER_PREFETCH_LIFESPAN_ID,
+                        word_ids=[word_row.id],
+                        exercise_type="translation",
+                        level="B1",
+                        grammar_topic=GRAMMAR_TOPICS["B1"][0],
+                        question_payload=GeneratedExercise(
+                            exercise_type="translation",
+                            level="B1",
+                            grammar_topic=GRAMMAR_TOPICS["B1"][0],
+                            target_word_ids=[word_row.id],
+                            instruction_ua="Переклади:",
+                            task_text="Книга лежить на столі.",
+                            hint_ua="Підказка",
+                            reference_answer="Das Buch liegt auf dem Tisch.",
+                        ).model_dump(),
+                        user_answer=None,
+                        used_hint=False,
+                        created_at=FIXED_NOW,
+                    ),
+                )
+                await seed_db.commit()
+                sid = sess.id
+
+            task = prefetcher.schedule(
+                session_id=sid,
+                user_id=USER_PREFETCH_LIFESPAN_ID,
+                llm_service=hanging_llm,  # type: ignore[arg-type]
+                settings=Settings(_env_file=None, app_env="test"),
+                now=FIXED_NOW,
+            )
+            await asyncio.wait_for(hanging_started.wait(), timeout=5.0)
+            assert prefetcher.is_running(sid) is True
+
+        # After lifespan exit: task is done/cancelled, zero pending tasks, strict shutdown order
+        assert task.done() is True
+        assert prefetcher._tasks == {}
+        assert prefetcher._cancelling == set()
+        assert lifecycle_events == [
+            "prefetcher.shutdown:start",
+            "prefetcher.shutdown:end",
+            "dispose_engine",
+        ]
+
+        # 2. Verify production task-scoped LLMService lifecycle (opens & closes its own client)
+        created_instances: list[str] = []
+
+        class _FakeTaskScopedLLM:
+            def __init__(self, *, settings: Settings) -> None:
+                del settings
+                created_instances.append("init")
+
+            async def __aenter__(self) -> _FakeTaskScopedLLM:
+                created_instances.append("aenter")
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                created_instances.append("aexit")
+
+            async def generate_structured(self, **kwargs: Any) -> BaseModel:
+                created_instances.append("generate")
+                return await FakeLLMService().generate_structured(**kwargs)
+
+        monkeypatch.setattr("app.core.session_prefetch.LLMService", _FakeTaskScopedLLM)
+        prod_prefetcher = SessionPrefetcher(session_factory=session_factory)
+        try:
+            prod_prefetcher.schedule(
+                session_id=sid,
+                user_id=USER_PREFETCH_LIFESPAN_ID,
+                llm_service=None,
+                settings=Settings(_env_file=None, app_env="test", daily_llm_limit=20),
+                now=FIXED_NOW,
+            )
+            assert await prod_prefetcher.wait_for(sid, timeout=5.0) is True
+        finally:
+            await prod_prefetcher.shutdown()
+
+        assert created_instances == ["init", "aenter", "generate", "aexit"]
+    finally:
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(
+                delete(User).where(User.telegram_id == USER_PREFETCH_LIFESPAN_ID),
+            )
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+USER_PREFETCH_DEDUP_ID = 7_950_000_009
+
+
+async def test_prefetch_phase3_for_update_dedup_on_concurrent_insert_and_abandon(
+    migrated_test_db_url: str,
+) -> None:
+    """Phase 3 FOR UPDATE discards stale prefetch on len(attempts) drift or post-LLM abandon."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    settings = Settings(_env_file=None, app_env="test", daily_llm_limit=20)
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id == USER_PREFETCH_DEDUP_ID))
+            await setup_db.commit()
+            _, words = await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_PREFETCH_DEDUP_ID,
+                words_data=[("der Zug", "потяг"), ("die Zeit", "час")],
+            )
+            word_ids = [w.id for w in words]
+
+        # Case A: While prefetch is in Phase 2, another writer inserts Attempt #2 (drift in len)
+        # -> Phase 3 FOR UPDATE sees len(attempts) != expected_attempts_count -> rollback, 0 quota
+        in_llm_a = asyncio.Event()
+        release_a = asyncio.Event()
+
+        async def _pause_a(_model: type[BaseModel], _idx: int) -> None:
+            in_llm_a.set()
+            await asyncio.wait_for(release_a.wait(), timeout=5.0)
+
+        async with session_factory() as seed_db:
+            sess_a = TrainingSession(
+                user_id=USER_PREFETCH_DEDUP_ID,
+                mode="mix",
+                target_topic=None,
+                total_exercises=3,
+                status="active",
+                created_at=FIXED_NOW,
+            )
+            seed_db.add(sess_a)
+            await seed_db.flush()
+            base_ex = GeneratedExercise(
+                exercise_type="translation",
+                level="B1",
+                grammar_topic=GRAMMAR_TOPICS["B1"][0],
+                target_word_ids=word_ids,
+                instruction_ua="Переклади:",
+                task_text="Потяг їде.",
+                hint_ua="Підказка",
+                reference_answer="Der Zug fährt.",
+            )
+            seed_db.add(
+                Attempt(
+                    session_id=sess_a.id,
+                    user_id=USER_PREFETCH_DEDUP_ID,
+                    word_ids=word_ids,
+                    exercise_type=base_ex.exercise_type,
+                    level=base_ex.level,
+                    grammar_topic=base_ex.grammar_topic,
+                    question_payload=base_ex.model_dump(),
+                    user_answer=None,
+                    used_hint=False,
+                    created_at=FIXED_NOW,
+                ),
+            )
+            await seed_db.commit()
+            sid_a = sess_a.id
+
+        llm_a = HookedFakeLLMService(on_call=_pause_a)
+        prefetcher.schedule(
+            session_id=sid_a,
+            user_id=USER_PREFETCH_DEDUP_ID,
+            llm_service=llm_a,  # type: ignore[arg-type]
+            settings=settings,
+            now=FIXED_NOW,
+        )
+        await asyncio.wait_for(in_llm_a.wait(), timeout=5.0)
+
+        # Simulate concurrent synchronous fallback inserting Attempt #2 before prefetch Phase 3
+        async with session_factory() as racer_db:
+            racer_db.add(
+                Attempt(
+                    session_id=sid_a,
+                    user_id=USER_PREFETCH_DEDUP_ID,
+                    word_ids=word_ids,
+                    exercise_type="fill_blank",
+                    level="B1",
+                    grammar_topic=GRAMMAR_TOPICS["B1"][1],
+                    question_payload=GeneratedExercise(
+                        exercise_type="fill_blank",
+                        level="B1",
+                        grammar_topic=GRAMMAR_TOPICS["B1"][1],
+                        target_word_ids=word_ids,
+                        instruction_ua="Заповни пропуск:",
+                        task_text="Der Zug kommt ___ Zeit.",
+                        hint_ua="Підказка",
+                        reference_answer="Der Zug kommt zur Zeit.",
+                    ).model_dump(),
+                    user_answer=None,
+                    used_hint=False,
+                    created_at=FIXED_NOW,
+                ),
+            )
+            await racer_db.commit()
+
+        release_a.set()
+        assert await prefetcher.wait_for(sid_a, timeout=5.0) is True
+
+        async with session_factory() as check_db:
+            attempts_a = (
+                (await check_db.execute(select(Attempt).where(Attempt.session_id == sid_a)))
+                .scalars()
+                .all()
+            )
+            user_a = (
+                await check_db.execute(
+                    select(User).where(User.telegram_id == USER_PREFETCH_DEDUP_ID),
+                )
+            ).scalar_one()
+        assert len(attempts_a) == 2  # No duplicate 3rd attempt inserted
+        assert user_a.daily_llm_calls == 0  # Stale prefetch rolled back without charging quota
+
+        # Case B: Session abandoned in DB right before prefetch enters Phase 3 -> 0 attempts/quota
+        in_llm_b = asyncio.Event()
+        release_b = asyncio.Event()
+
+        async def _pause_b(_model: type[BaseModel], _idx: int) -> None:
+            in_llm_b.set()
+            await asyncio.wait_for(release_b.wait(), timeout=5.0)
+
+        async with session_factory() as seed_db:
+            sess_b = TrainingSession(
+                user_id=USER_PREFETCH_DEDUP_ID,
+                mode="mix",
+                target_topic=None,
+                total_exercises=3,
+                status="active",
+                created_at=FIXED_NOW,
+            )
+            seed_db.add(sess_b)
+            await seed_db.flush()
+            seed_db.add(
+                Attempt(
+                    session_id=sess_b.id,
+                    user_id=USER_PREFETCH_DEDUP_ID,
+                    word_ids=word_ids,
+                    exercise_type=base_ex.exercise_type,
+                    level=base_ex.level,
+                    grammar_topic=base_ex.grammar_topic,
+                    question_payload=base_ex.model_dump(),
+                    user_answer=None,
+                    used_hint=False,
+                    created_at=FIXED_NOW,
+                ),
+            )
+            await seed_db.commit()
+            sid_b = sess_b.id
+
+        llm_b = HookedFakeLLMService(on_call=_pause_b)
+        prefetcher.schedule(
+            session_id=sid_b,
+            user_id=USER_PREFETCH_DEDUP_ID,
+            llm_service=llm_b,  # type: ignore[arg-type]
+            settings=settings,
+            now=FIXED_NOW,
+        )
+        await asyncio.wait_for(in_llm_b.wait(), timeout=5.0)
+
+        async with session_factory() as abandon_db:
+            row_b = (
+                await abandon_db.execute(
+                    select(TrainingSession).where(TrainingSession.id == sid_b),
+                )
+            ).scalar_one()
+            row_b.status = "abandoned"
+            await abandon_db.commit()
+
+        release_b.set()
+        assert await prefetcher.wait_for(sid_b, timeout=5.0) is True
+
+        async with session_factory() as check_db:
+            attempts_b = (
+                (await check_db.execute(select(Attempt).where(Attempt.session_id == sid_b)))
+                .scalars()
+                .all()
+            )
+            user_b = (
+                await check_db.execute(
+                    select(User).where(User.telegram_id == USER_PREFETCH_DEDUP_ID),
+                )
+            ).scalar_one()
+        assert len(attempts_b) == 1
+        assert user_b.daily_llm_calls == 0
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id == USER_PREFETCH_DEDUP_ID))
+            await cleanup_db.commit()
+        await engine.dispose()
