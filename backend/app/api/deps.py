@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from fastapi import Depends, Header, HTTPException, Request, status
 
@@ -14,6 +14,9 @@ from app.core.auth import (
     verify_telegram_init_data,
 )
 from app.core.llm_service import LLMService
+
+if TYPE_CHECKING:
+    from app.core.session_prefetch import SessionPrefetcher
 
 
 def get_utc_now() -> datetime:
@@ -85,11 +88,23 @@ async def get_llm_service(
         yield service
 
 
+def get_session_prefetcher(request: Request) -> "SessionPrefetcher":
+    """Return the app-scoped ``SessionPrefetcher``, lazily creating it if lifespan did not run."""
+    from app.core.session_prefetch import SessionPrefetcher
+
+    prefetcher = getattr(request.app.state, "session_prefetcher", None)
+    if not isinstance(prefetcher, SessionPrefetcher):
+        prefetcher = SessionPrefetcher()
+        request.app.state.session_prefetcher = prefetcher
+    return prefetcher
+
+
 CurrentUserId = Annotated[int, Depends(get_current_user_id)]
 
 __all__ = [
     "CurrentUserId",
     "get_current_user_id",
     "get_llm_service",
+    "get_session_prefetcher",
     "get_utc_now",
 ]

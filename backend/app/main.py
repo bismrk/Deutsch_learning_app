@@ -1,3 +1,6 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
 from app.api import api_router
@@ -7,6 +10,22 @@ from app.api.stats import router as stats_router
 from app.api.users import router as users_router
 from app.api.words import router as words_router
 from app.config import Settings, get_settings
+from app.core.session_prefetch import SessionPrefetcher
+from app.db.base import dispose_engine
+
+
+@asynccontextmanager
+async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
+    """Manage app-scoped background prefetch tasks and DB engine disposal."""
+    prefetcher = getattr(application.state, "session_prefetcher", None)
+    if not isinstance(prefetcher, SessionPrefetcher):
+        prefetcher = SessionPrefetcher()
+        application.state.session_prefetcher = prefetcher
+    try:
+        yield
+    finally:
+        await prefetcher.shutdown()
+        await dispose_engine()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -16,6 +35,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application = FastAPI(
         title=resolved_settings.app_name,
         version="0.1.0",
+        lifespan=_lifespan,
     )
     application.state.settings = resolved_settings
     application.include_router(api_router)
