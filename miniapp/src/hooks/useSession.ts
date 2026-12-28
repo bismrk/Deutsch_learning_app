@@ -216,6 +216,14 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
     async (
       payload?: SessionStartRequest,
     ): Promise<SessionStartResponse | null> => {
+      if (
+        statusRef.current === "loading" ||
+        isSubmittingRef.current ||
+        isAbandoningRef.current
+      ) {
+        return null;
+      }
+
       const currentRequestId = ++requestIdRef.current;
       statusRef.current = "loading";
       isHintLoadingRef.current = false;

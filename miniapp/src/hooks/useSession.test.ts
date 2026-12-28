@@ -569,4 +569,377 @@ describe("useSession", () => {
     expect(result.current.status).toBe("active");
     expect(result.current.sessionId).toBe(56);
   });
+
+  it("blocks duplicate startSession calls in the same tick and while loading without aborting the first request", async () => {
+    let resolveStart!: (value: SessionStartResponse) => void;
+    const startSession = vi.fn(
+      () =>
+        new Promise<SessionStartResponse>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+
+    const { result } = renderHook(() => useSession({ startSession }));
+
+    let firstPromise!: Promise<SessionStartResponse | null>;
+    let sameTickDuplicatePromise!: Promise<SessionStartResponse | null>;
+    act(() => {
+      firstPromise = result.current.startSession({ mode: "mix", total_exercises: 5 });
+      sameTickDuplicatePromise = result.current.startSession({
+        mode: "topic",
+        target_topic: "Perfekt",
+      });
+    });
+
+    expect(startSession).toHaveBeenCalledTimes(1);
+    expect(startSession).toHaveBeenCalledWith({ mode: "mix", total_exercises: 5 });
+    expect(result.current.status).toBe("loading");
+    expect(result.current.isLoading).toBe(true);
+    expect(await sameTickDuplicatePromise).toBeNull();
+
+    // Another tap on a subsequent tick while still loading is also ignored
+    let laterDuplicateResult: SessionStartResponse | null = makeStartResponse();
+    await act(async () => {
+      laterDuplicateResult = await result.current.startSession({
+        mode: "topic",
+        target_topic: "Dativ",
+      });
+    });
+    expect(laterDuplicateResult).toBeNull();
+    expect(startSession).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe("loading");
+
+    // First request resolves and cleanly transitions state to active
+    const created = makeStartResponse({ session_id: 77 });
+    let firstResult: SessionStartResponse | null = null;
+    await act(async () => {
+      resolveStart(created);
+      firstResult = await firstPromise;
+    });
+
+    expect(firstResult).toEqual(created);
+    expect(result.current.status).toBe("active");
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.sessionId).toBe(77);
+    expect(result.current.currentExercise).toEqual(EXERCISE_1);
+  });
+
+  it("blocks startSession while restoreActiveSession is in flight without cancelling restoration", async () => {
+    let resolveRestore!: (value: ActiveSessionResponse) => void;
+    let rejectSecondRestore!: (reason?: unknown) => void;
+    const getActiveSession = vi
+      .fn<() => Promise<ActiveSessionResponse>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<ActiveSessionResponse>((resolve) => {
+            resolveRestore = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ActiveSessionResponse>((_resolve, reject) => {
+            rejectSecondRestore = reject;
+          }),
+      );
+    const startSession = vi.fn().mockResolvedValue(makeStartResponse({ session_id: 88 }));
+
+    const { result } = renderHook(() =>
+      useSession({ getActiveSession, startSession }),
+    );
+
+    // Case 1: restore resolves to an active session
+    let restorePromise!: Promise<ActiveSessionResponse | null>;
+    let blockedStartPromise!: Promise<SessionStartResponse | null>;
+    act(() => {
+      restorePromise = result.current.restoreActiveSession();
+      blockedStartPromise = result.current.startSession();
+    });
+
+    expect(getActiveSession).toHaveBeenCalledTimes(1);
+    expect(startSession).not.toHaveBeenCalled();
+    expect(await blockedStartPromise).toBeNull();
+    expect(result.current.status).toBe("loading");
+
+    const restoredSession = makeActiveResponse({ session_id: 61 });
+    await act(async () => {
+      resolveRestore(restoredSession);
+      expect(await restorePromise).toEqual(restoredSession);
+    });
+
+    expect(result.current.status).toBe("active");
+    expect(result.current.sessionId).toBe(61);
+    expect(result.current.usedHint).toBe(true);
+    expect(startSession).not.toHaveBeenCalled();
+
+    // Case 2: restore resolves with 404 -> returns to idle, then startSession works
+    let secondRestorePromise!: Promise<ActiveSessionResponse | null>;
+    let secondBlockedStart!: Promise<SessionStartResponse | null>;
+    act(() => {
+      secondRestorePromise = result.current.restoreActiveSession();
+      secondBlockedStart = result.current.startSession();
+    });
+
+    expect(startSession).not.toHaveBeenCalled();
+    expect(await secondBlockedStart).toBeNull();
+
+    await act(async () => {
+      rejectSecondRestore(
+        new ApiError("Активну тренувальну сесію не знайдено.", {
+          status: 404,
+          code: "not_found",
+        }),
+      );
+      expect(await secondRestorePromise).toBeNull();
+    });
+
+    expect(result.current.status).toBe("idle");
+    expect(result.current.error).toBeNull();
+  });
+
+  it("preserves restoreActiveSession superseding semantics when called while loading (StrictMode compatibility)", async () => {
+    let resolveFirst!: (value: ActiveSessionResponse) => void;
+    let resolveSecond!: (value: ActiveSessionResponse) => void;
+    const getActiveSession = vi
+      .fn<() => Promise<ActiveSessionResponse>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<ActiveSessionResponse>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ActiveSessionResponse>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    const { result } = renderHook(() => useSession({ getActiveSession }));
+
+    let firstRestore!: Promise<ActiveSessionResponse | null>;
+    let secondRestore!: Promise<ActiveSessionResponse | null>;
+    act(() => {
+      firstRestore = result.current.restoreActiveSession();
+      secondRestore = result.current.restoreActiveSession();
+    });
+
+    expect(getActiveSession).toHaveBeenCalledTimes(2);
+
+    const latestSession = makeActiveResponse({ session_id: 92 });
+    await act(async () => {
+      resolveFirst(makeActiveResponse({ session_id: 91 }));
+      resolveSecond(latestSession);
+      expect(await firstRestore).toBeNull();
+      expect(await secondRestore).toEqual(latestSession);
+    });
+
+    expect(result.current.status).toBe("active");
+    expect(result.current.sessionId).toBe(92);
+  });
+
+  it("blocks startSession while submitAnswer or abandonSession is in flight without cancelling them", async () => {
+    let resolveAnswer!: (value: SessionAnswerResponse) => void;
+    let resolveAbandon!: (value: SessionAbandonResponse) => void;
+    const startSession = vi
+      .fn<() => Promise<SessionStartResponse>>()
+      .mockResolvedValueOnce(makeStartResponse({ session_id: 55 }))
+      .mockResolvedValueOnce(makeStartResponse({ session_id: 56 }));
+    const submitSessionAnswer = vi.fn(
+      () =>
+        new Promise<SessionAnswerResponse>((resolve) => {
+          resolveAnswer = resolve;
+        }),
+    );
+    const abandonSessionApi = vi.fn(
+      () =>
+        new Promise<SessionAbandonResponse>((resolve) => {
+          resolveAbandon = resolve;
+        }),
+    );
+
+    const { result } = renderHook(() =>
+      useSession({
+        startSession,
+        submitSessionAnswer,
+        abandonSession: abandonSessionApi,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.startSession();
+    });
+    expect(startSession).toHaveBeenCalledTimes(1);
+
+    // Block startSession while submitAnswer is in flight
+    let answerPromise!: Promise<SessionAnswerResponse | null>;
+    let blockedDuringSubmit!: Promise<SessionStartResponse | null>;
+    act(() => {
+      answerPromise = result.current.submitAnswer("Ich habe eine Fahrkarte gekauft.");
+      blockedDuringSubmit = result.current.startSession();
+    });
+
+    expect(result.current.isSubmitting).toBe(true);
+    expect(await blockedDuringSubmit).toBeNull();
+    expect(startSession).toHaveBeenCalledTimes(1);
+
+    const answerPayload: SessionAnswerResponse = {
+      session_id: 55,
+      attempt_id: 501,
+      status: "active",
+      completed_exercises: 1,
+      total_exercises: 2,
+      used_hint: false,
+      evaluation: EVALUATION_OK,
+      next_attempt_id: 502,
+      next_exercise: EXERCISE_2,
+      summary: null,
+    };
+    await act(async () => {
+      resolveAnswer(answerPayload);
+      expect(await answerPromise).toEqual(answerPayload);
+    });
+    expect(result.current.isSubmitting).toBe(false);
+    expect(result.current.completedExercises).toBe(1);
+    expect(result.current.currentExercise).toEqual(EXERCISE_2);
+
+    // Block startSession while abandonSession is in flight
+    let abandonPromise!: Promise<SessionAbandonResponse | null>;
+    let blockedDuringAbandon!: Promise<SessionStartResponse | null>;
+    act(() => {
+      abandonPromise = result.current.abandonSession();
+      blockedDuringAbandon = result.current.startSession();
+    });
+
+    expect(result.current.isAbandoning).toBe(true);
+    expect(await blockedDuringAbandon).toBeNull();
+    expect(startSession).toHaveBeenCalledTimes(1);
+
+    const abandonPayload: SessionAbandonResponse = {
+      session_id: 55,
+      status: "abandoned",
+      completed_exercises: 1,
+      total_exercises: 2,
+    };
+    await act(async () => {
+      resolveAbandon(abandonPayload);
+      expect(await abandonPromise).toEqual(abandonPayload);
+    });
+    expect(result.current.isAbandoning).toBe(false);
+    expect(result.current.status).toBe("abandoned");
+
+    // Once abandoned, startSession works normally again
+    await act(async () => {
+      const restarted = await result.current.startSession();
+      expect(restarted?.session_id).toBe(56);
+    });
+    expect(startSession).toHaveBeenCalledTimes(2);
+    expect(result.current.status).toBe("active");
+    expect(result.current.sessionId).toBe(56);
+  });
+
+  it("allows retrying startSession after error, after completed, and after reset (including reset during loading)", async () => {
+    let resolveCancelledStart!: (value: SessionStartResponse) => void;
+    const startSession = vi
+      .fn<() => Promise<SessionStartResponse>>()
+      .mockRejectedValueOnce(
+        new ApiError("Перевищено ліміт запитів. Спробуйте повторити пізніше.", {
+          status: 429,
+          code: "rate_limit",
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeStartResponse({ session_id: 101, total_exercises: 1 }),
+      )
+      .mockResolvedValueOnce(makeStartResponse({ session_id: 102 }))
+      .mockImplementationOnce(
+        () =>
+          new Promise<SessionStartResponse>((resolve) => {
+            resolveCancelledStart = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(makeStartResponse({ session_id: 104 }));
+
+    const submitSessionAnswer = vi.fn().mockResolvedValue({
+      session_id: 101,
+      attempt_id: 501,
+      status: "completed",
+      completed_exercises: 1,
+      total_exercises: 1,
+      used_hint: false,
+      evaluation: EVALUATION_OK,
+      next_attempt_id: null,
+      next_exercise: null,
+      summary: {
+        total_exercises: 1,
+        correct_count: 1,
+        avg_grammar_score: 96,
+        weak_topics: [],
+      },
+    } satisfies SessionAnswerResponse);
+
+    const { result } = renderHook(() =>
+      useSession({ startSession, submitSessionAnswer }),
+    );
+
+    // 1. After error -> retry startSession succeeds
+    await act(async () => {
+      expect(await result.current.startSession()).toBeNull();
+    });
+    expect(result.current.status).toBe("error");
+    expect(result.current.isLoading).toBe(false);
+
+    await act(async () => {
+      const started = await result.current.startSession();
+      expect(started?.session_id).toBe(101);
+    });
+    expect(result.current.status).toBe("active");
+    expect(result.current.sessionId).toBe(101);
+
+    // 2. After completed -> starting a new session succeeds
+    await act(async () => {
+      await result.current.submitAnswer("Ich habe eine Fahrkarte gekauft.");
+    });
+    expect(result.current.status).toBe("completed");
+
+    await act(async () => {
+      const nextSession = await result.current.startSession();
+      expect(nextSession?.session_id).toBe(102);
+    });
+    expect(result.current.status).toBe("active");
+    expect(result.current.sessionId).toBe(102);
+
+    // 3. After reset() from active -> starting a new session enters loading,
+    //    then reset() during loading unblocks a subsequent startSession and discards stale response
+    act(() => {
+      result.current.reset();
+    });
+    expect(result.current.status).toBe("idle");
+
+    let cancelledStartPromise!: Promise<SessionStartResponse | null>;
+    act(() => {
+      cancelledStartPromise = result.current.startSession();
+    });
+    expect(result.current.status).toBe("loading");
+
+    act(() => {
+      result.current.reset();
+    });
+    expect(result.current.status).toBe("idle");
+
+    await act(async () => {
+      const freshSession = await result.current.startSession();
+      expect(freshSession?.session_id).toBe(104);
+    });
+    expect(result.current.status).toBe("active");
+    expect(result.current.sessionId).toBe(104);
+
+    // Stale response from cancelled startSession before reset must be ignored
+    await act(async () => {
+      resolveCancelledStart(makeStartResponse({ session_id: 103 }));
+      expect(await cancelledStartPromise).toBeNull();
+    });
+    expect(result.current.status).toBe("active");
+    expect(result.current.sessionId).toBe(104);
+    expect(startSession).toHaveBeenCalledTimes(5);
+  });
 });
