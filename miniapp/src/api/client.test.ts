@@ -918,13 +918,19 @@ describe("api/client", () => {
     expect(hintInit?.body).toBeUndefined();
     expect(new Headers(hintInit?.headers).has("Content-Type")).toBe(false);
 
-    // 5. submitSessionAnswer(42, text) -> POST /sessions/42/answer with { user_answer }
+    // 5. submitSessionAnswer(42, text) -> POST /sessions/42/answer with { user_answer } (no attempt_id key)
     const [answerUrl, answerInit] = fetchMock.mock.calls[4]!;
     expect(answerUrl).toBe("/api/sessions/42/answer");
     expect(answerInit?.method).toBe("POST");
     expect(answerInit?.body).toBe(
       JSON.stringify({ user_answer: "Ich bin mit dem Zug gefahren." }),
     );
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        JSON.parse(String(answerInit?.body)),
+        "attempt_id",
+      ),
+    ).toBe(false);
     expect(new Headers(answerInit?.headers).get("Content-Type")).toBe(
       "application/json",
     );
@@ -935,6 +941,123 @@ describe("api/client", () => {
     expect(abandonInit?.method).toBe("POST");
     expect(abandonInit?.body).toBeUndefined();
     expect(new Headers(abandonInit?.headers).has("Content-Type")).toBe(false);
+  });
+
+  it("includes attempt_id in submitSessionAnswer body when provided and omits it when undefined (client and named export)", async () => {
+    const sampleAnswerResponse: SessionAnswerResponse = {
+      session_id: 42,
+      attempt_id: 100,
+      status: "completed",
+      completed_exercises: 1,
+      total_exercises: 1,
+      used_hint: false,
+      evaluation: {
+        is_correct: true,
+        grammar_score: 100,
+        corrected_answer: "Ich bin mit dem Zug gefahren.",
+        word_ratings: [],
+        errors: [],
+        youtube_topic: "Perfekt",
+        summary_ua: "Відмінно!",
+      },
+      next_attempt_id: null,
+      next_exercise: null,
+      summary: {
+        total_exercises: 1,
+        correct_count: 1,
+        avg_grammar_score: 100,
+        weak_topics: [],
+      },
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeJsonResponse(sampleAnswerResponse))
+      .mockResolvedValueOnce(makeJsonResponse(sampleAnswerResponse))
+      .mockResolvedValueOnce(makeJsonResponse(sampleAnswerResponse));
+
+    const client = createApiClient({
+      getInitData: () => "attempt_init_data",
+      fetchImpl: fetchMock,
+    });
+
+    await client.submitSessionAnswer(42, "Ich bin mit dem Zug gefahren.", 100);
+    await client.submitSessionAnswer(42, "Ich bin mit dem Zug gefahren.");
+    await client.submitSessionAnswer(
+      42,
+      "Ich bin mit dem Zug gefahren.",
+      undefined,
+    );
+
+    // 1. With attemptId -> includes both user_answer and attempt_id
+    const [withIdUrl, withIdInit] = fetchMock.mock.calls[0]!;
+    expect(withIdUrl).toBe("/api/sessions/42/answer");
+    expect(withIdInit?.method).toBe("POST");
+    expect(new Headers(withIdInit?.headers).get("Content-Type")).toBe(
+      "application/json",
+    );
+    expect(new Headers(withIdInit?.headers).get("Authorization")).toBe(
+      "tma attempt_init_data",
+    );
+    expect(withIdInit?.body).toBe(
+      JSON.stringify({
+        user_answer: "Ich bin mit dem Zug gefahren.",
+        attempt_id: 100,
+      }),
+    );
+
+    // 2. Without attemptId (2 args) -> omits attempt_id key completely
+    const [, withoutIdInit] = fetchMock.mock.calls[1]!;
+    expect(new Headers(withoutIdInit?.headers).get("Content-Type")).toBe(
+      "application/json",
+    );
+    const parsedWithoutId = JSON.parse(String(withoutIdInit?.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(parsedWithoutId).toEqual({
+      user_answer: "Ich bin mit dem Zug gefahren.",
+    });
+    expect("attempt_id" in parsedWithoutId).toBe(false);
+
+    // 3. Explicit undefined -> omits attempt_id key completely
+    const [, explicitUndefInit] = fetchMock.mock.calls[2]!;
+    const parsedExplicitUndef = JSON.parse(
+      String(explicitUndefInit?.body),
+    ) as Record<string, unknown>;
+    expect(parsedExplicitUndef).toEqual({
+      user_answer: "Ich bin mit dem Zug gefahren.",
+    });
+    expect("attempt_id" in parsedExplicitUndef).toBe(false);
+
+    // 4. Named export forwards attemptId when provided and omits when undefined
+    const globalFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeJsonResponse(sampleAnswerResponse))
+      .mockResolvedValueOnce(makeJsonResponse(sampleAnswerResponse));
+    vi.stubGlobal("fetch", globalFetch);
+    try {
+      await submitSessionAnswer(42, "Hallo.", 255);
+      await submitSessionAnswer(42, "Hallo.");
+
+      expect(globalFetch.mock.calls[0]?.[0]).toBe("/api/sessions/42/answer");
+      expect(
+        new Headers(globalFetch.mock.calls[0]?.[1]?.headers).get(
+          "Content-Type",
+        ),
+      ).toBe("application/json");
+      expect(globalFetch.mock.calls[0]?.[1]?.body).toBe(
+        JSON.stringify({ user_answer: "Hallo.", attempt_id: 255 }),
+      );
+
+      const namedWithoutId = JSON.parse(
+        String(globalFetch.mock.calls[1]?.[1]?.body),
+      ) as Record<string, unknown>;
+      expect(namedWithoutId).toEqual({ user_answer: "Hallo." });
+      expect("attempt_id" in namedWithoutId).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("omits Authorization header for session methods when initData is empty and exposes working named exports", async () => {

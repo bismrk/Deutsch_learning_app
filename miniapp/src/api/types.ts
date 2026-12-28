@@ -258,6 +258,7 @@ export interface SessionHintResponse {
 
 export interface SessionAnswerRequest {
   user_answer: string;
+  attempt_id?: number;
 }
 
 export interface SessionSummary {

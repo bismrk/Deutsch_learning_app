@@ -29,6 +29,7 @@ export interface UseSessionOptions {
   submitSessionAnswer?: (
     sessionId: number,
     userAnswer: string,
+    attemptId?: number,
   ) => Promise<SessionAnswerResponse>;
   abandonSession?: (sessionId: number) => Promise<SessionAbandonResponse>;
 }
@@ -108,6 +109,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
   const isMountedRef = useRef(true);
   const requestIdRef = useRef(0);
   const sessionIdRef = useRef<number | null>(null);
+  const attemptIdRef = useRef<number | null>(null);
   const statusRef = useRef<UseSessionStatus>("idle");
   const isHintLoadingRef = useRef(false);
   const isSubmittingRef = useRef(false);
@@ -119,6 +121,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
         const next =
           typeof updater === "function" ? updater(prev) : updater;
         sessionIdRef.current = next.sessionId;
+        attemptIdRef.current = next.attemptId;
         statusRef.current = next.status;
         return next;
       });
@@ -182,6 +185,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
           error: null,
         };
         sessionIdRef.current = nextState.sessionId;
+        attemptIdRef.current = nextState.attemptId;
         statusRef.current = nextState.status;
         commitState(nextState);
         return data;
@@ -192,6 +196,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
 
         if (error instanceof ApiError && error.status === 404) {
           sessionIdRef.current = INITIAL_STATE.sessionId;
+          attemptIdRef.current = INITIAL_STATE.attemptId;
           statusRef.current = INITIAL_STATE.status;
           commitState(INITIAL_STATE);
           return null;
@@ -202,6 +207,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
           "Не вдалося завантажити активну тренувальну сесію. Перевірте з'єднання і спробуйте ще раз.",
         );
         sessionIdRef.current = INITIAL_STATE.sessionId;
+        attemptIdRef.current = INITIAL_STATE.attemptId;
         statusRef.current = "error";
         commitState({
           ...INITIAL_STATE,
@@ -271,6 +277,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
           error: null,
         };
         sessionIdRef.current = nextState.sessionId;
+        attemptIdRef.current = nextState.attemptId;
         statusRef.current = nextState.status;
         commitState(nextState);
         return data;
@@ -359,6 +366,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
   const submitAnswer = useCallback(
     async (userAnswer: string): Promise<SessionAnswerResponse | null> => {
       const activeSessionId = sessionIdRef.current;
+      const activeAttemptId = attemptIdRef.current;
       const trimmedAnswer = userAnswer.trim();
       if (
         activeSessionId === null ||
@@ -383,9 +391,13 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
       try {
         const submitter =
           submitSessionAnswerApi ??
-          ((id: number, answerText: string) =>
-            apiClient.submitSessionAnswer(id, answerText));
-        const data = await submitter(activeSessionId, trimmedAnswer);
+          ((id: number, answerText: string, attemptId?: number) =>
+            apiClient.submitSessionAnswer(id, answerText, attemptId));
+        const data = await submitter(
+          activeSessionId,
+          trimmedAnswer,
+          activeAttemptId ?? undefined,
+        );
 
         if (!isMountedRef.current || requestIdRef.current !== currentRequestId) {
           return null;
@@ -393,7 +405,9 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
 
         const isCompleted =
           data.status === "completed" || data.next_exercise === null;
+        const nextAttemptId = isCompleted ? null : data.next_attempt_id;
 
+        attemptIdRef.current = nextAttemptId;
         statusRef.current = data.status;
         commitState((prev) => ({
           ...prev,
@@ -403,7 +417,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
           currentExerciseNumber: isCompleted
             ? data.completed_exercises
             : data.completed_exercises + 1,
-          attemptId: isCompleted ? null : data.next_attempt_id,
+          attemptId: nextAttemptId,
           currentExercise: isCompleted ? null : data.next_exercise,
           usedHint: false,
           hintUa: null,
@@ -416,6 +430,12 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
         return data;
       } catch (error: unknown) {
         if (!isMountedRef.current || requestIdRef.current !== currentRequestId) {
+          return null;
+        }
+
+        if (error instanceof ApiError && error.status === 409) {
+          isSubmittingRef.current = false;
+          await restoreActiveSession();
           return null;
         }
 
@@ -436,7 +456,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
         }
       }
     },
-    [commitState, submitSessionAnswerApi],
+    [commitState, restoreActiveSession, submitSessionAnswerApi],
   );
 
   const abandonSession =
@@ -469,6 +489,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
           return null;
         }
 
+        attemptIdRef.current = null;
         statusRef.current = "abandoned";
         commitState((prev) => ({
           ...prev,
@@ -517,6 +538,7 @@ export function useSession(options: UseSessionOptions = {}): UseSessionResult {
     isSubmittingRef.current = false;
     isAbandoningRef.current = false;
     sessionIdRef.current = INITIAL_STATE.sessionId;
+    attemptIdRef.current = INITIAL_STATE.attemptId;
     statusRef.current = INITIAL_STATE.status;
     commitState(INITIAL_STATE);
   }, [commitState]);

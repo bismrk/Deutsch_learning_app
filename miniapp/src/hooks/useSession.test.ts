@@ -1,7 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError } from "../api/client";
+import { apiClient, ApiError } from "../api/client";
 import type {
   ActiveSessionResponse,
   ExerciseEvaluation,
@@ -148,7 +148,13 @@ describe("useSession", () => {
       used_hint: true,
     } satisfies SessionHintResponse);
     const submitSessionAnswer = vi
-      .fn<(id: number, answer: string) => Promise<SessionAnswerResponse>>()
+      .fn<
+        (
+          id: number,
+          answer: string,
+          attemptId?: number,
+        ) => Promise<SessionAnswerResponse>
+      >()
       .mockResolvedValueOnce({
         session_id: 55,
         attempt_id: 501,
@@ -210,6 +216,7 @@ describe("useSession", () => {
       1,
       55,
       "Ich habe eine Fahrkarte gekauft.",
+      501,
     );
     expect(result.current.status).toBe("active");
     expect(result.current.completedExercises).toBe(1);
@@ -221,10 +228,11 @@ describe("useSession", () => {
     expect(result.current.lastEvaluation).toEqual(EVALUATION_OK);
     expect(result.current.summary).toBeNull();
 
-    // Submit final answer -> completes session with summary
+    // Submit final answer -> passes updated next_attempt_id and completes session with summary
     await act(async () => {
       await result.current.submitAnswer("bin");
     });
+    expect(submitSessionAnswer).toHaveBeenNthCalledWith(2, 55, "bin", 502);
     expect(result.current.status).toBe("completed");
     expect(result.current.completedExercises).toBe(2);
     expect(result.current.attemptId).toBeNull();
@@ -941,5 +949,499 @@ describe("useSession", () => {
     expect(result.current.status).toBe("active");
     expect(result.current.sessionId).toBe(104);
     expect(startSession).toHaveBeenCalledTimes(5);
+  });
+
+  it("passes restored attemptId to submitSessionAnswer and forwards attemptId to default apiClient", async () => {
+    const getActiveSession = vi
+      .fn<() => Promise<ActiveSessionResponse>>()
+      .mockResolvedValue(
+        makeActiveResponse({ session_id: 70, attempt_id: 701 }),
+      );
+    const submitSessionAnswer = vi
+      .fn<
+        (
+          sessionId: number,
+          userAnswer: string,
+          attemptId?: number,
+        ) => Promise<SessionAnswerResponse>
+      >()
+      .mockResolvedValueOnce({
+        session_id: 70,
+        attempt_id: 701,
+        status: "active",
+        completed_exercises: 1,
+        total_exercises: 2,
+        used_hint: true,
+        evaluation: EVALUATION_OK,
+        next_attempt_id: 702,
+        next_exercise: EXERCISE_2,
+        summary: null,
+      })
+      .mockResolvedValueOnce({
+        session_id: 70,
+        attempt_id: 702,
+        status: "completed",
+        completed_exercises: 2,
+        total_exercises: 2,
+        used_hint: false,
+        evaluation: EVALUATION_OK,
+        next_attempt_id: null,
+        next_exercise: null,
+        summary: {
+          total_exercises: 2,
+          correct_count: 2,
+          avg_grammar_score: 96,
+          weak_topics: [],
+        },
+      });
+
+    const { result } = renderHook(() =>
+      useSession({ getActiveSession, submitSessionAnswer }),
+    );
+
+    await act(async () => {
+      await result.current.restoreActiveSession();
+    });
+    expect(result.current.attemptId).toBe(701);
+
+    await act(async () => {
+      await result.current.submitAnswer("Ich habe eine Fahrkarte gekauft.");
+    });
+    expect(submitSessionAnswer).toHaveBeenNthCalledWith(
+      1,
+      70,
+      "Ich habe eine Fahrkarte gekauft.",
+      701,
+    );
+    expect(result.current.attemptId).toBe(702);
+
+    await act(async () => {
+      await result.current.submitAnswer("bin");
+    });
+    expect(submitSessionAnswer).toHaveBeenNthCalledWith(2, 70, "bin", 702);
+    expect(result.current.attemptId).toBeNull();
+
+    // Verify default apiClient.submitSessionAnswer receives all 3 arguments
+    const apiSubmitSpy = vi
+      .spyOn(apiClient, "submitSessionAnswer")
+      .mockResolvedValue({
+        session_id: 71,
+        attempt_id: 801,
+        status: "completed",
+        completed_exercises: 1,
+        total_exercises: 1,
+        used_hint: false,
+        evaluation: EVALUATION_OK,
+        next_attempt_id: null,
+        next_exercise: null,
+        summary: {
+          total_exercises: 1,
+          correct_count: 1,
+          avg_grammar_score: 96,
+          weak_topics: [],
+        },
+      });
+    const startSession = vi
+      .fn()
+      .mockResolvedValue(
+        makeStartResponse({
+          session_id: 71,
+          attempt_id: 801,
+          total_exercises: 1,
+        }),
+      );
+
+    const { result: defaultClientResult } = renderHook(() =>
+      useSession({ startSession }),
+    );
+    await act(async () => {
+      await defaultClientResult.current.startSession();
+    });
+    await act(async () => {
+      await defaultClientResult.current.submitAnswer("Hallo.");
+    });
+    expect(apiSubmitSpy).toHaveBeenCalledWith(71, "Hallo.", 801);
+  });
+
+  it("auto-syncs via restoreActiveSession() on HTTP 409 in submitAnswer (200 OK, 404 Not Found, and 500 error)", async () => {
+    const conflictError = new ApiError(
+      "Стан вправи змінився. Оновіть сторінку.",
+      { status: 409, code: "conflict" },
+    );
+
+    // Scenario 1: 409 -> GET /api/sessions/active returns 200 OK with updated exercise & attempt_id
+    const startSession1 = vi
+      .fn()
+      .mockResolvedValue(makeStartResponse({ session_id: 55, attempt_id: 501 }));
+    const submitSessionAnswer1 = vi
+      .fn<
+        (
+          sessionId: number,
+          userAnswer: string,
+          attemptId?: number,
+        ) => Promise<SessionAnswerResponse>
+      >()
+      .mockRejectedValueOnce(conflictError)
+      .mockResolvedValueOnce({
+        session_id: 55,
+        attempt_id: 502,
+        status: "completed",
+        completed_exercises: 2,
+        total_exercises: 2,
+        used_hint: false,
+        evaluation: EVALUATION_OK,
+        next_attempt_id: null,
+        next_exercise: null,
+        summary: {
+          total_exercises: 2,
+          correct_count: 2,
+          avg_grammar_score: 96,
+          weak_topics: [],
+        },
+      });
+    const getActiveSession1 = vi
+      .fn<() => Promise<ActiveSessionResponse>>()
+      .mockResolvedValue(
+        makeActiveResponse({
+          session_id: 55,
+          attempt_id: 502,
+          completed_exercises: 1,
+          current_exercise_number: 2,
+          used_hint: false,
+          hint_ua: null,
+          exercise: EXERCISE_2,
+        }),
+      );
+
+    const { result: res200 } = renderHook(() =>
+      useSession({
+        startSession: startSession1,
+        submitSessionAnswer: submitSessionAnswer1,
+        getActiveSession: getActiveSession1,
+      }),
+    );
+
+    await act(async () => {
+      await res200.current.startSession();
+    });
+
+    let answer200: SessionAnswerResponse | null = null;
+    await act(async () => {
+      answer200 = await res200.current.submitAnswer("Stale answer");
+    });
+
+    expect(answer200).toBeNull();
+    expect(submitSessionAnswer1).toHaveBeenNthCalledWith(
+      1,
+      55,
+      "Stale answer",
+      501,
+    );
+    expect(getActiveSession1).toHaveBeenCalledTimes(1);
+    expect(res200.current.status).toBe("active");
+    expect(res200.current.sessionId).toBe(55);
+    expect(res200.current.attemptId).toBe(502);
+    expect(res200.current.currentExercise).toEqual(EXERCISE_2);
+    expect(res200.current.completedExercises).toBe(1);
+    expect(res200.current.currentExerciseNumber).toBe(2);
+    expect(res200.current.isSubmitting).toBe(false);
+    expect(res200.current.isLoading).toBe(false);
+    expect(res200.current.error).toBeNull();
+
+    // Subsequent submitAnswer must work cleanly and send the synced attempt_id (502)
+    await act(async () => {
+      await res200.current.submitAnswer("bin");
+    });
+    expect(submitSessionAnswer1).toHaveBeenNthCalledWith(2, 55, "bin", 502);
+    expect(res200.current.status).toBe("completed");
+
+    // Scenario 2: 409 -> GET /api/sessions/active returns 404 Not Found -> clean reset to idle
+    const startSession2 = vi
+      .fn()
+      .mockResolvedValue(makeStartResponse({ session_id: 56, attempt_id: 601 }));
+    const submitSessionAnswer2 = vi.fn().mockRejectedValue(conflictError);
+    const getActiveSession2 = vi.fn().mockRejectedValue(
+      new ApiError("Активну тренувальну сесію не знайдено.", {
+        status: 404,
+        code: "not_found",
+      }),
+    );
+
+    const { result: res404 } = renderHook(() =>
+      useSession({
+        startSession: startSession2,
+        submitSessionAnswer: submitSessionAnswer2,
+        getActiveSession: getActiveSession2,
+      }),
+    );
+
+    await act(async () => {
+      await res404.current.startSession();
+    });
+    await act(async () => {
+      expect(await res404.current.submitAnswer("Already finished")).toBeNull();
+    });
+
+    expect(getActiveSession2).toHaveBeenCalledTimes(1);
+    expect(res404.current.status).toBe("idle");
+    expect(res404.current.sessionId).toBeNull();
+    expect(res404.current.attemptId).toBeNull();
+    expect(res404.current.currentExercise).toBeNull();
+    expect(res404.current.isSubmitting).toBe(false);
+    expect(res404.current.isLoading).toBe(false);
+    expect(res404.current.error).toBeNull();
+
+    // Scenario 3: 409 -> GET /api/sessions/active fails with 500 -> error state with Ukrainian message
+    const startSession3 = vi
+      .fn()
+      .mockResolvedValue(makeStartResponse({ session_id: 57, attempt_id: 701 }));
+    const submitSessionAnswer3 = vi.fn().mockRejectedValue(conflictError);
+    const getActiveSession3 = vi.fn().mockRejectedValue(
+      new ApiError("Помилка сервера. Спробуйте ще раз трохи згодом.", {
+        status: 500,
+        code: "server",
+      }),
+    );
+
+    const { result: res500 } = renderHook(() =>
+      useSession({
+        startSession: startSession3,
+        submitSessionAnswer: submitSessionAnswer3,
+        getActiveSession: getActiveSession3,
+      }),
+    );
+
+    await act(async () => {
+      await res500.current.startSession();
+    });
+    await act(async () => {
+      expect(await res500.current.submitAnswer("Some answer")).toBeNull();
+    });
+
+    expect(getActiveSession3).toHaveBeenCalledTimes(1);
+    expect(res500.current.status).toBe("error");
+    expect(res500.current.sessionId).toBeNull();
+    expect(res500.current.attemptId).toBeNull();
+    expect(res500.current.isSubmitting).toBe(false);
+    expect(res500.current.isLoading).toBe(false);
+    expect(res500.current.error).toMatch(/Помилка сервера/i);
+  });
+
+  it("does not call getActiveSession on non-409 errors in submitAnswer and preserves active session state", async () => {
+    const startSession = vi
+      .fn()
+      .mockResolvedValue(makeStartResponse({ session_id: 55, attempt_id: 501 }));
+    const getActiveSession = vi.fn();
+    const submitSessionAnswer = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiError("Помилка авторизації Telegram.", {
+          status: 401,
+          code: "unauthorized",
+        }),
+      )
+      .mockRejectedValueOnce(
+        new ApiError("Некоректні дані запиту.", {
+          status: 422,
+          code: "validation",
+        }),
+      )
+      .mockRejectedValueOnce(
+        new ApiError("Перевищено ліміт запитів. Спробуйте повторити пізніше.", {
+          status: 429,
+          code: "rate_limit",
+        }),
+      )
+      .mockRejectedValueOnce(
+        new ApiError("Помилка сервера. Спробуйте ще раз трохи згодом.", {
+          status: 503,
+          code: "server",
+        }),
+      )
+      .mockRejectedValueOnce(
+        new ApiError(
+          "Немає з'єднання із сервером. Перевірте інтернет і спробуйте ще раз.",
+          { status: 0, code: "network" },
+        ),
+      )
+      .mockRejectedValueOnce(new Error("Unexpected client failure"));
+
+    const { result } = renderHook(() =>
+      useSession({ startSession, getActiveSession, submitSessionAnswer }),
+    );
+
+    await act(async () => {
+      await result.current.startSession();
+    });
+
+    const expectedPatterns = [
+      /авторизації/i,
+      /Некоректні дані/i,
+      /ліміт/i,
+      /Помилка сервера/i,
+      /з'єднання/i,
+      /Не вдалося перевірити відповідь/i,
+    ];
+
+    for (const pattern of expectedPatterns) {
+      await act(async () => {
+        expect(await result.current.submitAnswer("Ich habe gekauft.")).toBeNull();
+      });
+      expect(result.current.status).toBe("active");
+      expect(result.current.sessionId).toBe(55);
+      expect(result.current.attemptId).toBe(501);
+      expect(result.current.currentExercise).toEqual(EXERCISE_1);
+      expect(result.current.isSubmitting).toBe(false);
+      expect(result.current.isHintLoading).toBe(false);
+      expect(result.current.error).toMatch(pattern);
+    }
+
+    expect(getActiveSession).not.toHaveBeenCalled();
+  });
+
+  it("guards against reset, abandonSession, and unmount during 409-triggered restoreActiveSession()", async () => {
+    const conflictError = new ApiError("Конфлікт стану.", {
+      status: 409,
+      code: "conflict",
+    });
+
+    // Case 1: reset() called while 409-triggered getActiveSession() is in flight
+    let resolveRestoreAfterReset!: (value: ActiveSessionResponse) => void;
+    const startSession1 = vi.fn().mockResolvedValue(makeStartResponse());
+    const submitSessionAnswer1 = vi.fn().mockRejectedValue(conflictError);
+    const getActiveSession1 = vi.fn(
+      () =>
+        new Promise<ActiveSessionResponse>((resolve) => {
+          resolveRestoreAfterReset = resolve;
+        }),
+    );
+
+    const { result: resetHook } = renderHook(() =>
+      useSession({
+        startSession: startSession1,
+        submitSessionAnswer: submitSessionAnswer1,
+        getActiveSession: getActiveSession1,
+      }),
+    );
+
+    await act(async () => {
+      await resetHook.current.startSession();
+    });
+
+    let submitPromise1!: Promise<SessionAnswerResponse | null>;
+    await act(async () => {
+      submitPromise1 = resetHook.current.submitAnswer("My answer");
+      // Wait a microtask so 409 rejection enters restoreActiveSession()
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getActiveSession1).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      resetHook.current.reset();
+    });
+    expect(resetHook.current.status).toBe("idle");
+    expect(resetHook.current.sessionId).toBeNull();
+    expect(resetHook.current.attemptId).toBeNull();
+
+    await act(async () => {
+      resolveRestoreAfterReset(makeActiveResponse({ session_id: 99, attempt_id: 999 }));
+      expect(await submitPromise1).toBeNull();
+    });
+
+    // Stale restoreActiveSession() result must NOT overwrite idle state after reset()
+    expect(resetHook.current.status).toBe("idle");
+    expect(resetHook.current.sessionId).toBeNull();
+    expect(resetHook.current.attemptId).toBeNull();
+    expect(resetHook.current.currentExercise).toBeNull();
+    expect(resetHook.current.error).toBeNull();
+
+    // Case 2: abandonSession() called while 409-triggered getActiveSession() is in flight
+    let rejectRestoreAfterAbandon!: (reason?: unknown) => void;
+    const startSession2 = vi.fn().mockResolvedValue(makeStartResponse());
+    const submitSessionAnswer2 = vi.fn().mockRejectedValue(conflictError);
+    const getActiveSession2 = vi.fn(
+      () =>
+        new Promise<ActiveSessionResponse>((_resolve, reject) => {
+          rejectRestoreAfterAbandon = reject;
+        }),
+    );
+    const abandonSession2 = vi.fn().mockResolvedValue({
+      session_id: 55,
+      status: "abandoned",
+      completed_exercises: 0,
+      total_exercises: 2,
+    } satisfies SessionAbandonResponse);
+
+    const { result: abandonHook } = renderHook(() =>
+      useSession({
+        startSession: startSession2,
+        submitSessionAnswer: submitSessionAnswer2,
+        getActiveSession: getActiveSession2,
+        abandonSession: abandonSession2,
+      }),
+    );
+
+    await act(async () => {
+      await abandonHook.current.startSession();
+    });
+
+    let submitPromise2!: Promise<SessionAnswerResponse | null>;
+    await act(async () => {
+      submitPromise2 = abandonHook.current.submitAnswer("My answer");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getActiveSession2).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await abandonHook.current.abandonSession();
+    });
+    expect(abandonHook.current.status).toBe("abandoned");
+    expect(abandonHook.current.attemptId).toBeNull();
+
+    await act(async () => {
+      rejectRestoreAfterAbandon(
+        new ApiError("Помилка сервера.", { status: 500, code: "server" }),
+      );
+      expect(await submitPromise2).toBeNull();
+    });
+    expect(abandonHook.current.status).toBe("abandoned");
+    expect(abandonHook.current.error).toBeNull();
+
+    // Case 3: unmount while 409-triggered getActiveSession() is in flight -> no throw or state updates
+    let resolveRestoreAfterUnmount!: (value: ActiveSessionResponse) => void;
+    const startSession3 = vi.fn().mockResolvedValue(makeStartResponse());
+    const submitSessionAnswer3 = vi.fn().mockRejectedValue(conflictError);
+    const getActiveSession3 = vi.fn(
+      () =>
+        new Promise<ActiveSessionResponse>((resolve) => {
+          resolveRestoreAfterUnmount = resolve;
+        }),
+    );
+
+    const { result: unmountHook, unmount } = renderHook(() =>
+      useSession({
+        startSession: startSession3,
+        submitSessionAnswer: submitSessionAnswer3,
+        getActiveSession: getActiveSession3,
+      }),
+    );
+
+    await act(async () => {
+      await unmountHook.current.startSession();
+    });
+
+    let submitPromise3!: Promise<SessionAnswerResponse | null>;
+    await act(async () => {
+      submitPromise3 = unmountHook.current.submitAnswer("My answer");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getActiveSession3).toHaveBeenCalledTimes(1);
+
+    unmount();
+    resolveRestoreAfterUnmount(makeActiveResponse({ session_id: 88, attempt_id: 888 }));
+    expect(await submitPromise3).toBeNull();
   });
 });

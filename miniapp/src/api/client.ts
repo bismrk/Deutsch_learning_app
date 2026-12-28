@@ -79,6 +79,7 @@ export interface ApiClient {
   submitSessionAnswer: (
     sessionId: number,
     userAnswer: string,
+    attemptId?: number,
   ) => Promise<SessionAnswerResponse>;
   abandonSession: (sessionId: number) => Promise<SessionAbandonResponse>;
 }
@@ -327,8 +328,15 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
         },
       ),
 
-    submitSessionAnswer: (sessionId: number, userAnswer: string) => {
-      const body: SessionAnswerRequest = { user_answer: userAnswer };
+    submitSessionAnswer: (
+      sessionId: number,
+      userAnswer: string,
+      attemptId?: number,
+    ) => {
+      const body: SessionAnswerRequest =
+        attemptId !== undefined
+          ? { user_answer: userAnswer, attempt_id: attemptId }
+          : { user_answer: userAnswer };
       return request<SessionAnswerResponse>(
         `/sessions/${encodeURIComponent(String(sessionId))}/answer`,
         {
@@ -369,7 +377,10 @@ export const startSession = (payload?: SessionStartRequest) =>
 export const getActiveSession = () => apiClient.getActiveSession();
 export const requestSessionHint = (sessionId: number) =>
   apiClient.requestSessionHint(sessionId);
-export const submitSessionAnswer = (sessionId: number, userAnswer: string) =>
-  apiClient.submitSessionAnswer(sessionId, userAnswer);
+export const submitSessionAnswer = (
+  sessionId: number,
+  userAnswer: string,
+  attemptId?: number,
+) => apiClient.submitSessionAnswer(sessionId, userAnswer, attemptId);
 export const abandonSession = (sessionId: number) =>
   apiClient.abandonSession(sessionId);
