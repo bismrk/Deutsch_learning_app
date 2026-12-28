@@ -3737,7 +3737,7 @@ async def test_enrich_user_vocabulary_handles_concurrent_delete_and_update_durin
 async def test_enrich_user_vocabulary_phase_3_quota_race_rolls_back_only_current_batch(
     migrated_test_db_url: str,
 ) -> None:
-    """Quota exhausted concurrently during batch 2 Phase 2 raises 429 while keeping batch 1."""
+    """Quota exhausted concurrently before batch 2 raises 429 in Phase 1 with 0 batch-2 calls."""
     engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
     session_factory = create_session_factory(engine)
     test_ids = (USER_ENRICH_QUOTA_RACE_ID,)
@@ -3764,15 +3764,18 @@ async def test_enrich_user_vocabulary_phase_3_quota_race_rolls_back_only_current
             await setup_db.commit()
             word_ids = [w.id for w in words]
 
+        llm_calls_seen = 0
         async with session_factory() as worker_db:
 
-            async def _race_quota_on_second_batch(
+            async def _race_quota_during_first_batch(
                 batch: list[dict[str, Any]],
                 batch_idx: int,
             ) -> WordEnrichmentBatchResponse:
+                nonlocal llm_calls_seen
+                llm_calls_seen += 1
                 assert worker_db.in_transaction() is False
-                if batch_idx == 1:
-                    # Exhaust remaining quota slot (1 -> 2 out of limit=2) concurrently
+                if batch_idx == 0:
+                    # Batch 1 already reserved slot 1/2 in Phase 1; racer takes slot 2/2
                     async with session_factory() as racer_db:
                         await check_and_increment_llm_quota(
                             racer_db,
@@ -3800,7 +3803,7 @@ async def test_enrich_user_vocabulary_phase_3_quota_race_rolls_back_only_current
             with pytest.raises(DailyLLMLimitExceededError) as exc_info:
                 await enrich_user_vocabulary(
                     worker_db,
-                    AsyncEnrichmentLLM(handler=_race_quota_on_second_batch),  # type: ignore[arg-type]
+                    AsyncEnrichmentLLM(handler=_race_quota_during_first_batch),  # type: ignore[arg-type]
                     user_id=USER_ENRICH_QUOTA_RACE_ID,
                     batch_size=2,
                     enforce_quota=True,
@@ -3808,6 +3811,8 @@ async def test_enrich_user_vocabulary_phase_3_quota_race_rolls_back_only_current
                     now=FIXED_NOW,
                 )
             assert exc_info.value.status_code == 429
+
+        assert llm_calls_seen == 1  # Batch 2 rejected in Phase 1 before any LLM call!
 
         async with session_factory() as verify_db:
             rows = (
@@ -3822,7 +3827,7 @@ async def test_enrich_user_vocabulary_phase_3_quota_race_rolls_back_only_current
             # Batch 1 committed and preserved
             assert rows[0].part_of_speech == "noun"
             assert rows[1].part_of_speech == "noun"
-            # Batch 2 rolled back cleanly
+            # Batch 2 untouched
             assert rows[2].part_of_speech is None
             assert rows[3].part_of_speech is None
 
@@ -3928,5 +3933,151 @@ async def test_enrich_user_vocabulary_phase_2_llm_error_preserves_prior_batches_
     finally:
         async with session_factory() as cleanup_db:
             await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_enrich_user_vocabulary_phase_1_quota_refund_policy_invalid_vs_infra_and_no_quota(
+    migrated_test_db_url: str,
+) -> None:
+    """LLMInvalidResponseError keeps quota deducted; LLMConfigurationError refunds; no-quota=0."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    test_uid = 8_999_000_099
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id == test_uid))
+            await setup_db.commit()
+            _, deck = await _seed_user_and_deck(
+                setup_db,
+                test_uid,
+                daily_llm_calls=0,
+                llm_calls_reset_date=FIXED_NOW.date(),
+            )
+            words = [
+                await _add_word(
+                    setup_db,
+                    deck_id=deck.id,
+                    word_de=f"Thema{i}",
+                    translation_ua=f"тема {i}",
+                )
+                for i in range(1, 5)
+            ]
+            await setup_db.commit()
+            word_ids = [w.id for w in words]
+
+        # 1. Batch 2 fails with LLMInvalidResponseError -> batch 1 saved, quota stays 2 (kept)
+        async with session_factory() as worker_db:
+
+            async def _invalid_on_second(
+                batch: list[dict[str, Any]],
+                batch_idx: int,
+            ) -> WordEnrichmentBatchResponse:
+                assert worker_db.in_transaction() is False
+                if batch_idx == 1:
+                    raise LLMInvalidResponseError("Malformed batch JSON")
+                return WordEnrichmentBatchResponse(
+                    items=[
+                        WordEnrichmentLLMItem(
+                            word_id=entry["word_id"],
+                            part_of_speech="noun",
+                            article="das",
+                            partizip_ii=None,
+                            cefr_level="A2",
+                            example_de=f"Das **{entry['word_de']}** ist interessant.",
+                            translation_en=f"Topic {entry['word_id']}",
+                        )
+                        for entry in batch
+                    ],
+                )
+
+            with pytest.raises(LLMInvalidResponseError):
+                await enrich_user_vocabulary(
+                    worker_db,
+                    AsyncEnrichmentLLM(handler=_invalid_on_second),  # type: ignore[arg-type]
+                    user_id=test_uid,
+                    batch_size=2,
+                    enforce_quota=True,
+                    settings=Settings(_env_file=None, daily_llm_limit=5),
+                    now=FIXED_NOW,
+                )
+
+        async with session_factory() as check_db:
+            rows = (
+                (
+                    await check_db.execute(
+                        select(Word).where(Word.id.in_(word_ids)).order_by(Word.id.asc()),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert rows[0].part_of_speech == "noun"
+            assert rows[1].part_of_speech == "noun"
+            assert rows[2].part_of_speech is None
+            assert rows[3].part_of_speech is None
+
+            user_row = (
+                await check_db.execute(select(User).where(User.telegram_id == test_uid))
+            ).scalar_one()
+            assert user_row.daily_llm_calls == 2
+
+        # 2. Retry remaining words with LLMConfigurationError -> quota refunded back to 2
+        async with session_factory() as worker_db:
+
+            async def _config_error(
+                _batch: list[dict[str, Any]],
+                _batch_idx: int,
+            ) -> WordEnrichmentBatchResponse:
+                assert worker_db.in_transaction() is False
+                raise LLMConfigurationError("Missing API key")
+
+            with pytest.raises(LLMConfigurationError):
+                await enrich_user_vocabulary(
+                    worker_db,
+                    AsyncEnrichmentLLM(handler=_config_error),  # type: ignore[arg-type]
+                    user_id=test_uid,
+                    batch_size=2,
+                    enforce_quota=True,
+                    settings=Settings(_env_file=None, daily_llm_limit=5),
+                    now=FIXED_NOW,
+                )
+
+        async with session_factory() as check_db:
+            user_row = (
+                await check_db.execute(select(User).where(User.telegram_id == test_uid))
+            ).scalar_one()
+            assert user_row.daily_llm_calls == 2  # 2 + 1 reserved - 1 refunded
+
+        # 3. enforce_quota=False with LLMInvalidResponseError does not touch quota at all
+        async with session_factory() as worker_db:
+
+            async def _invalid_no_quota(
+                _batch: list[dict[str, Any]],
+                _batch_idx: int,
+            ) -> WordEnrichmentBatchResponse:
+                assert worker_db.in_transaction() is False
+                raise LLMInvalidResponseError("Malformed JSON without quota")
+
+            with pytest.raises(LLMInvalidResponseError):
+                await enrich_user_vocabulary(
+                    worker_db,
+                    AsyncEnrichmentLLM(handler=_invalid_no_quota),  # type: ignore[arg-type]
+                    user_id=test_uid,
+                    batch_size=2,
+                    enforce_quota=False,
+                    settings=Settings(_env_file=None, daily_llm_limit=5),
+                    now=FIXED_NOW,
+                )
+
+        async with session_factory() as check_db:
+            user_row = (
+                await check_db.execute(select(User).where(User.telegram_id == test_uid))
+            ).scalar_one()
+            assert user_row.daily_llm_calls == 2
+    finally:
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id == test_uid))
             await cleanup_db.commit()
         await engine.dispose()

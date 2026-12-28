@@ -30,6 +30,7 @@ EXPECTED_CUSTOM_INDEXES = frozenset(
         "ix_attempts_user_id_created_at_desc",
         "uq_words_deck_id_word_de_normalized",
         "uq_weekly_snapshots_user_id_week_start",
+        "uq_sessions_one_active_or_generating_per_user",
     },
 )
 
@@ -179,6 +180,17 @@ async def test_required_indexes_exist_in_pg_indexes(db_session: AsyncSession) ->
     rl_word_table, rl_word_def = indexes["ix_review_log_user_id_word_id_reviewed_at"]
     assert rl_word_table == "review_log"
     assert "(user_id, word_id, reviewed_at)" in rl_word_def
+
+    # 7. Partial unique index on sessions(user_id) WHERE status IN ('active', 'generating')
+    assert "uq_sessions_one_active_or_generating_per_user" in indexes
+    sess_idx_table, sess_idx_def = indexes["uq_sessions_one_active_or_generating_per_user"]
+    assert sess_idx_table == "sessions"
+    assert sess_idx_def.startswith("CREATE UNIQUE INDEX ")
+    assert "(user_id)" in sess_idx_def
+    sess_idx_def_lower = sess_idx_def.lower()
+    assert "where" in sess_idx_def_lower
+    assert "active" in sess_idx_def_lower
+    assert "generating" in sess_idx_def_lower
 
 
 async def _fetch_words_columns(database_url: str) -> dict[str, tuple[str, str]]:
@@ -822,9 +834,11 @@ async def test_review_log_migration_cycle_preserves_existing_data_and_alembic_ch
                 )
             ).scalar_one()
 
-        # 2. Upgrade to head -> review_log table, CHECKs, CASCADE FKs, and indexes exist
-        up_head = alembic_runner(test_database_url, "upgrade", "head")
-        assert up_head.returncode == 0, f"STDERR:\n{up_head.stderr}\nSTDOUT:\n{up_head.stdout}"
+        # 2. Upgrade to c26b8393eab5 -> review_log table, CHECKs, CASCADE FKs, and indexes exist
+        up_review_log = alembic_runner(test_database_url, "upgrade", "c26b8393eab5")
+        assert up_review_log.returncode == 0, (
+            f"STDERR:\n{up_review_log.stderr}\nSTDOUT:\n{up_review_log.stdout}"
+        )
 
         tables_after_up, indexes_after_up = await _fetch_public_tables_and_indexes(
             test_database_url,
@@ -962,5 +976,148 @@ async def test_review_log_migration_cycle_preserves_existing_data_and_alembic_ch
             await conn.execute(
                 text("DELETE FROM users WHERE telegram_id = :uid"),
                 {"uid": migration_user_id},
+            )
+        await engine.dispose()
+
+
+async def test_session_generating_status_and_partial_unique_index_migration_cycle(
+    test_database_url: str,
+    alembic_runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    user_active_id = 9_880_000_006
+    user_generating_id = 9_880_000_007
+    test_uids = (user_active_id, user_generating_id)
+    engine = create_async_db_engine(test_database_url, poolclass=NullPool)
+    try:
+        # 1. Start at previous revision c26b8393eab5 (3-status CHECK, no partial unique index)
+        down_prev = alembic_runner(test_database_url, "downgrade", "c26b8393eab5")
+        assert down_prev.returncode == 0, (
+            f"STDERR:\n{down_prev.stderr}\nSTDOUT:\n{down_prev.stdout}"
+        )
+
+        _, indexes_before = await _fetch_public_tables_and_indexes(test_database_url)
+        assert "uq_sessions_one_active_or_generating_per_user" not in indexes_before
+
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id IN (:u1, :u2)"),
+                {"u1": user_active_id, "u2": user_generating_id},
+            )
+            await conn.execute(
+                text("INSERT INTO users (telegram_id) VALUES (:u1), (:u2)"),
+                {"u1": user_active_id, "u2": user_generating_id},
+            )
+            active_sid = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO sessions (user_id, mode, total_exercises, status) "
+                        "VALUES (:uid, 'mix', 5, 'active') RETURNING id",
+                    ),
+                    {"uid": user_active_id},
+                )
+            ).scalar_one()
+            completed_sid = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO sessions (user_id, mode, total_exercises, status) "
+                        "VALUES (:uid, 'mix', 5, 'completed') RETURNING id",
+                    ),
+                    {"uid": user_active_id},
+                )
+            ).scalar_one()
+
+        # 2. Upgrade to head -> 4-status CHECK + partial unique index created, existing rows intact
+        up_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert up_head.returncode == 0, f"STDERR:\n{up_head.stderr}\nSTDOUT:\n{up_head.stdout}"
+
+        _, indexes_after_up = await _fetch_public_tables_and_indexes(test_database_url)
+        assert "uq_sessions_one_active_or_generating_per_user" in indexes_after_up
+
+        async with engine.begin() as conn:
+            preserved = (
+                await conn.execute(
+                    text("SELECT id, status FROM sessions WHERE id IN (:s1, :s2) ORDER BY id"),
+                    {"s1": active_sid, "s2": completed_sid},
+                )
+            ).all()
+            assert [(r.id, r.status) for r in preserved] == [
+                (active_sid, "active"),
+                (completed_sid, "completed"),
+            ]
+
+            # Insert a 'generating' session row to verify downgrade handles it safely
+            gen_sid = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO sessions (user_id, mode, total_exercises, status) "
+                        "VALUES (:uid, 'mix', 3, 'generating') RETURNING id",
+                    ),
+                    {"uid": user_generating_id},
+                )
+            ).scalar_one()
+            assert gen_sid >= 1
+
+        # 3. Downgrade -1 WITH a 'generating' row present -> succeeds cleanly, index dropped
+        down_one = alembic_runner(test_database_url, "downgrade", "-1")
+        assert down_one.returncode == 0, f"STDERR:\n{down_one.stderr}\nSTDOUT:\n{down_one.stdout}"
+
+        _, indexes_after_down = await _fetch_public_tables_and_indexes(test_database_url)
+        assert "uq_sessions_one_active_or_generating_per_user" not in indexes_after_down
+
+        async with engine.connect() as conn:
+            remaining_generating = (
+                await conn.execute(
+                    text("SELECT COUNT(*) FROM sessions WHERE status = 'generating'"),
+                )
+            ).scalar_one()
+            assert remaining_generating == 0
+
+            preserved_after_down = (
+                await conn.execute(
+                    text("SELECT id, status FROM sessions WHERE id IN (:s1, :s2) ORDER BY id"),
+                    {"s1": active_sid, "s2": completed_sid},
+                )
+            ).all()
+            assert [(r.id, r.status) for r in preserved_after_down] == [
+                (active_sid, "active"),
+                (completed_sid, "completed"),
+            ]
+
+            check_def = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT pg_get_constraintdef(con.oid)
+                        FROM pg_constraint con
+                        JOIN pg_class rel ON rel.oid = con.conrelid
+                        JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                        WHERE nsp.nspname = 'public'
+                          AND rel.relname = 'sessions'
+                          AND con.conname = 'ck_sessions_status_valid'
+                        """,
+                    ),
+                )
+            ).scalar_one()
+            assert "generating" not in check_def
+
+        # 4. Re-upgrade to head and verify `alembic check` exits with 0
+        reup_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert reup_head.returncode == 0, (
+            f"STDERR:\n{reup_head.stderr}\nSTDOUT:\n{reup_head.stdout}"
+        )
+
+        _, indexes_after_reup = await _fetch_public_tables_and_indexes(test_database_url)
+        assert "uq_sessions_one_active_or_generating_per_user" in indexes_after_reup
+
+        check_res = alembic_runner(test_database_url, "check")
+        assert check_res.returncode == 0, (
+            f"STDERR:\n{check_res.stderr}\nSTDOUT:\n{check_res.stdout}"
+        )
+    finally:
+        alembic_runner(test_database_url, "upgrade", "head")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id IN (:u1, :u2)"),
+                {"u1": test_uids[0], "u2": test_uids[1]},
             )
         await engine.dispose()

@@ -23,7 +23,11 @@ from app.core.rate_limit import (
     check_and_increment_llm_quota,
     enforce_daily_llm_limit,
     ensure_llm_quota_available,
+    refund_llm_quota,
     resolve_utc_date,
+)
+from app.core.rate_limit import (
+    __all__ as RATE_LIMIT_EXPORTS,
 )
 from app.db.base import create_async_db_engine, create_session_factory, get_db
 from app.db.models import User
@@ -986,3 +990,197 @@ async def test_ensure_llm_quota_available_zero_limit_settings_and_user_isolation
         remaining=2,
         reset_date=DAY_1,
     )
+
+
+# ---------------------------------------------------------------------------
+# Unit & PostgreSQL tests for count parameter and refund_llm_quota (#48)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_count", [0, -1, -100, True, False, "1", 1.5, None])
+async def test_check_and_increment_rejects_invalid_count(
+    bad_count: Any,
+) -> None:
+    with pytest.raises(ValueError, match="count"):
+        await check_and_increment_llm_quota(
+            None,  # type: ignore[arg-type]
+            USER_A_ID,
+            count=bad_count,
+            daily_limit=10,
+            today=DAY_1,
+        )
+
+
+async def test_check_and_increment_count_enforces_limit_atomically(
+    db_session: AsyncSession,
+) -> None:
+    db_session.add(User(telegram_id=USER_A_ID, daily_llm_calls=0, llm_calls_reset_date=DAY_1))
+    await db_session.flush()
+
+    first = await check_and_increment_llm_quota(
+        db_session,
+        USER_A_ID,
+        count=2,
+        daily_limit=3,
+        today=DAY_1,
+    )
+    assert first == LLMQuotaStatus(
+        user_id=USER_A_ID,
+        daily_llm_calls=2,
+        daily_llm_limit=3,
+        remaining=1,
+        reset_date=DAY_1,
+    )
+
+    # Requesting 2 when only 1 remains must fail with 429 without mutating counter
+    with pytest.raises(DailyLLMLimitExceededError) as exc_info:
+        await check_and_increment_llm_quota(
+            db_session,
+            USER_A_ID,
+            count=2,
+            daily_limit=3,
+            today=DAY_1,
+        )
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.daily_llm_calls == 2
+
+    # Requesting the remaining 1 succeeds cleanly
+    last = await check_and_increment_llm_quota(
+        db_session,
+        USER_A_ID,
+        count=1,
+        daily_limit=3,
+        today=DAY_1,
+    )
+    assert last.daily_llm_calls == 3
+    assert last.remaining == 0
+
+
+def test_refund_llm_quota_is_exported_in_all() -> None:
+    assert "refund_llm_quota" in RATE_LIMIT_EXPORTS
+
+
+@pytest.mark.parametrize(
+    ("bad_user_id", "bad_count"),
+    [
+        (0, 1),
+        (-1, 1),
+        (True, 1),
+        (1 << 63, 1),
+        ("123", 1),
+        (USER_A_ID, 0),
+        (USER_A_ID, -3),
+        (USER_A_ID, True),
+        (USER_A_ID, False),
+        (USER_A_ID, "1"),
+        (USER_A_ID, 1.5),
+    ],
+)
+async def test_refund_llm_quota_rejects_invalid_arguments(
+    bad_user_id: Any,
+    bad_count: Any,
+) -> None:
+    with pytest.raises(ValueError):
+        await refund_llm_quota(
+            None,  # type: ignore[arg-type]
+            bad_user_id,
+            count=bad_count,
+            today=DAY_1,
+        )
+
+
+async def test_refund_llm_quota_rejects_naive_datetime_and_bad_today_type() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await refund_llm_quota(
+            None,  # type: ignore[arg-type]
+            USER_A_ID,
+            count=1,
+            today=datetime(2026, 5, 1, 12, 0),
+        )
+
+    with pytest.raises(TypeError):
+        await refund_llm_quota(
+            None,  # type: ignore[arg-type]
+            USER_A_ID,
+            count=1,
+            today="2026-05-01",  # type: ignore[arg-type]
+        )
+
+
+async def test_refund_llm_quota_edge_cases_clamping_utc_day_for_update_and_isolation(
+    db_session: AsyncSession,
+) -> None:
+    # 1. Missing user -> returns 0 and NEVER creates a User row
+    missing_id = 6_100_000_088
+    assert await refund_llm_quota(db_session, missing_id, count=1, today=DAY_1) == 0
+    assert await db_session.get(User, missing_id) is None
+
+    db_session.add_all(
+        [
+            User(telegram_id=USER_A_ID, daily_llm_calls=3, llm_calls_reset_date=DAY_1),
+            User(telegram_id=USER_B_ID, daily_llm_calls=5, llm_calls_reset_date=None),
+        ],
+    )
+    await db_session.flush()
+
+    # 2. NULL llm_calls_reset_date -> returns 0, counter untouched
+    assert await refund_llm_quota(db_session, USER_B_ID, count=2, today=DAY_1) == 0
+    user_b = await db_session.get(User, USER_B_ID)
+    assert user_b is not None
+    assert user_b.daily_llm_calls == 5
+    assert user_b.llm_calls_reset_date is None
+
+    # 3. Different UTC day (next day or earlier day) -> returns 0, counter untouched
+    assert await refund_llm_quota(db_session, USER_A_ID, count=1, today=DAY_2) == 0
+    user_a = await db_session.get(User, USER_A_ID)
+    assert user_a is not None
+    assert user_a.daily_llm_calls == 3
+
+    # 4. Same UTC day via offset datetime + SELECT ... FOR UPDATE lock
+    executed_sql: list[str] = []
+    sync_engine = db_session.get_bind().engine
+
+    def _capture_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        # 2026-05-02 01:30 UTC+03:00 == 2026-05-01 22:30 UTC (DAY_1)
+        offset_plus_3 = timezone(timedelta(hours=3))
+        refunded_1 = await refund_llm_quota(
+            db_session,
+            USER_A_ID,
+            count=2,
+            today=datetime(2026, 5, 2, 1, 30, tzinfo=offset_plus_3),
+        )
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _capture_sql)
+
+    assert refunded_1 == 2
+    assert any("FROM users" in sql and "FOR UPDATE" in sql for sql in executed_sql)
+    user_a = await db_session.get(User, USER_A_ID)
+    assert user_a is not None
+    assert user_a.daily_llm_calls == 1
+
+    # 5. Clamping at 0: refunding count=5 when daily_llm_calls=1 refunds only 1 (never negative)
+    assert await refund_llm_quota(db_session, USER_A_ID, count=5, today=DAY_1) == 1
+    user_a = await db_session.get(User, USER_A_ID)
+    assert user_a is not None
+    assert user_a.daily_llm_calls == 0
+
+    # Refunding again when already at 0 returns 0
+    assert await refund_llm_quota(db_session, USER_A_ID, count=1, today=DAY_1) == 0
+    assert user_a.daily_llm_calls == 0
+
+    # 6. User B remained strictly isolated throughout
+    user_b = await db_session.get(User, USER_B_ID)
+    assert user_b is not None
+    assert user_b.daily_llm_calls == 5
+    assert user_b.llm_calls_reset_date is None

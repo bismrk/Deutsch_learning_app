@@ -1357,3 +1357,82 @@ async def test_review_log_cascade_delete_on_word_and_user_orm_and_sql(
     assert await db_session.get(ReviewLog, log_user_sql_id) is None
     assert await db_session.get(Deck, shared_deck_id) is not None
     assert await db_session.get(Word, shared_word_id) is not None
+
+
+async def test_sessions_partial_unique_index_enforces_single_active_or_generating_per_user(
+    db_session: AsyncSession,
+) -> None:
+    """Partial unique index blocks active+active, active+generating, generating+generating."""
+    db_session.add_all(
+        [
+            User(telegram_id=LARGE_TELEGRAM_ID_A),
+            User(telegram_id=LARGE_TELEGRAM_ID_B),
+        ],
+    )
+    await db_session.commit()
+
+    # 1. Multiple 'completed' and 'abandoned' sessions for the same user are always allowed
+    db_session.add_all(
+        [
+            TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="completed"),
+            TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="completed"),
+            TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="abandoned"),
+            TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="abandoned"),
+        ],
+    )
+    await db_session.commit()
+
+    # 2. Insert one 'active' session for User A -> succeeds alongside completed/abandoned
+    active_a = TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="active")
+    db_session.add(active_a)
+    await db_session.commit()
+    active_a_id = active_a.id
+
+    # 2a. active + active for User A -> IntegrityError
+    db_session.add(TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="active"))
+    with pytest.raises(IntegrityError):
+        await db_session.flush()
+    await db_session.rollback()
+
+    # 2b. active + generating for User A -> IntegrityError
+    db_session.add(TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="generating"))
+    with pytest.raises(IntegrityError):
+        await db_session.flush()
+    await db_session.rollback()
+
+    # 2c. Different user (User B) CAN insert 'generating' concurrently while User A is 'active'
+    gen_b = TrainingSession(user_id=LARGE_TELEGRAM_ID_B, status="generating")
+    db_session.add(gen_b)
+    await db_session.commit()
+
+    # 3. Flip User A's active session to 'completed', then insert 'generating' for User A
+    fetched_active_a = await db_session.get(TrainingSession, active_a_id)
+    assert fetched_active_a is not None
+    fetched_active_a.status = "completed"
+    await db_session.commit()
+
+    # Both User A and User B now simultaneously have 'generating' sessions -> allowed!
+    gen_a = TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="generating")
+    db_session.add(gen_a)
+    await db_session.commit()
+
+    # 3a. generating + generating for User A -> IntegrityError
+    db_session.add(TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="generating"))
+    with pytest.raises(IntegrityError):
+        await db_session.flush()
+    await db_session.rollback()
+
+    # 3b. generating + active for User A -> IntegrityError
+    db_session.add(TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="active"))
+    with pytest.raises(IntegrityError):
+        await db_session.flush()
+    await db_session.rollback()
+
+    # 3c. Additional 'completed'/'abandoned' sessions remain allowed while 'generating' exists
+    db_session.add_all(
+        [
+            TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="completed"),
+            TrainingSession(user_id=LARGE_TELEGRAM_ID_A, status="abandoned"),
+        ],
+    )
+    await db_session.commit()

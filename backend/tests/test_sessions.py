@@ -26,9 +26,14 @@ from app.api.sessions import get_llm_service
 from app.config import Settings
 from app.core.auth import TELEGRAM_WEBAPP_HMAC_KEY
 from app.core.fsrs_engine import review_card
-from app.core.llm_service import LLMInvalidResponseError, LLMService, LLMUnavailableError
+from app.core.llm_service import (
+    LLMConfigurationError,
+    LLMInvalidResponseError,
+    LLMService,
+    LLMUnavailableError,
+)
 from app.core.prompts import GRAMMAR_TOPICS
-from app.core.rate_limit import check_and_increment_llm_quota
+from app.core.rate_limit import DailyLLMLimitExceededError, check_and_increment_llm_quota
 from app.core.session_prefetch import SessionPrefetcher
 from app.core.sessions_service import (
     EXERCISE_GENERATION_BATCH_SIZE,
@@ -1473,7 +1478,7 @@ async def test_llm_failures_rollback_cleanly_preserving_transactional_invariant(
     ).scalar_one()
     assert user_after_503.daily_llm_calls == 0
 
-    # 2. LLMInvalidResponseError on start -> 502, no session/attempt, quota rolled back to 0
+    # 2. LLMInvalidResponseError on start -> 502, no session/attempt, quota stays incremented (1)
     fake_llm.generation_errors.append(LLMInvalidResponseError("Malformed JSON"))
     resp_502 = await sessions_client.post(
         "/api/sessions/start",
@@ -1486,8 +1491,16 @@ async def test_llm_failures_rollback_cleanly_preserving_transactional_invariant(
             select(TrainingSession).where(TrainingSession.user_id == USER_A_ID),
         )
     ).scalars().all() == []
+    user_after_502 = (
+        await db_session.execute(
+            select(User)
+            .where(User.telegram_id == USER_A_ID)
+            .execution_options(populate_existing=True),
+        )
+    ).scalar_one()
+    assert user_after_502.daily_llm_calls == 1
 
-    # 3. Valid start succeeds (1 LLM call used)
+    # 3. Valid start succeeds (+1 LLM call -> daily_llm_calls == 2)
     start_resp = await sessions_client.post(
         "/api/sessions/start",
         json={"total_exercises": 2},
@@ -1557,7 +1570,9 @@ async def test_llm_failures_rollback_cleanly_preserving_transactional_invariant(
             .execution_options(populate_existing=True),
         )
     ).scalar_one()
-    assert user_after_rollback.daily_llm_calls == 1
+    # 1 (start 502 invalid response) + 1 (valid start) + 1 (eval 502 invalid response) = 3;
+    # both 503 LLMUnavailableError calls were refunded
+    assert user_after_rollback.daily_llm_calls == 3
 
     # Active session is still recoverable and retrying the answer succeeds cleanly!
     active_resp = await sessions_client.get("/api/sessions/active", headers=headers)
@@ -2055,8 +2070,9 @@ async def test_concurrent_answer_same_attempt_returns_200_and_409_without_double
                     select(User).where(User.telegram_id == USER_CONC_ANSWER_ID),
                 )
             ).scalar_one()
-            # 1 (/start) + 1 (prefetch #2) + 1 (winning /answer) = 3; losing 409 deducted 0 quota
-            assert user_row.daily_llm_calls == 3
+            # 1 (/start) + 1 (prefetch #2) + 2 (both /answer Phase-1 eval reservations; 409 does
+            # not refund already-executed LLM evaluation) = 4
+            assert user_row.daily_llm_calls == 4
     finally:
         await prefetcher.shutdown()
         async with session_factory() as cleanup_db:
@@ -2177,8 +2193,8 @@ async def test_abandon_during_answer_llm_causes_409_without_fsrs_or_quota_mutati
                     select(User).where(User.telegram_id == USER_CONC_ABANDON_ID),
                 )
             ).scalar_one()
-            # 1 (/start) + 1 (prefetch #2); 409 /answer deducted 0 quota
-            assert user_row.daily_llm_calls == 2
+            # 1 (/start) + 1 (prefetch #2) + 1 (/answer Phase-1 eval kept on Phase-3 409)
+            assert user_row.daily_llm_calls == 3
     finally:
         await prefetcher.shutdown()
         async with session_factory() as cleanup_db:
@@ -2330,19 +2346,19 @@ async def test_concurrent_start_same_user_returns_201_and_409_with_single_active
                 exercises_per_set=2,
             )
 
-        arrivals = 0
-        both_in_gen = asyncio.Event()
+        first_start_in_llm = asyncio.Event()
+        release_first_start = asyncio.Event()
+        start_gen_calls = 0
 
-        async def _sync_starts(response_model: type[BaseModel], _call_index: int) -> None:
-            nonlocal arrivals
+        async def _pause_winning_start(response_model: type[BaseModel], call_index: int) -> None:
+            nonlocal start_gen_calls
             assert response_model is GeneratedExercise
-            if not both_in_gen.is_set():
-                arrivals += 1
-                if arrivals == 2:
-                    both_in_gen.set()
-                await asyncio.wait_for(both_in_gen.wait(), timeout=5.0)
+            if call_index == 0:
+                start_gen_calls += 1
+                first_start_in_llm.set()
+                await asyncio.wait_for(release_first_start.wait(), timeout=5.0)
 
-        hooked_llm = HookedFakeLLMService(on_call=_sync_starts)
+        hooked_llm = HookedFakeLLMService(on_call=_pause_winning_start)
         prefetcher = SessionPrefetcher(session_factory=session_factory)
         test_app = _create_multiconn_sessions_app(
             session_factory,
@@ -2355,14 +2371,22 @@ async def test_concurrent_start_same_user_returns_201_and_409_with_single_active
             transport=ASGITransport(app=test_app),
             base_url="http://testserver",
         ) as client:
-            resp_1, resp_2 = await asyncio.gather(
-                client.post("/api/sessions/start", json={"total_exercises": 2}, headers=headers),
+            task_1 = asyncio.create_task(
                 client.post("/api/sessions/start", json={"total_exercises": 2}, headers=headers),
             )
+            await asyncio.wait_for(first_start_in_llm.wait(), timeout=5.0)
+            # While request 1 holds the 'generating' row in Phase 2, request 2 hits 409 immediately
+            resp_2 = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 2},
+                headers=headers,
+            )
+            release_first_start.set()
+            resp_1 = await task_1
 
-        assert sorted([resp_1.status_code, resp_2.status_code]) == [201, 409]
-        winning_resp = resp_1 if resp_1.status_code == 201 else resp_2
-        winning_sid = winning_resp.json()["session_id"]
+        assert [resp_1.status_code, resp_2.status_code] == [201, 409]
+        assert start_gen_calls == 1
+        winning_sid = resp_1.json()["session_id"]
         await prefetcher.wait_for(winning_sid, timeout=5.0)
 
         async with session_factory() as verify_db:
@@ -2434,22 +2458,32 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
             )
             ans_word_ids = [w.id for w in words_ans]
 
-        # Part A: /start (daily_llm_limit=1) -> quota consumed concurrently during Phase 2
-        async def _exhaust_start_quota(response_model: type[BaseModel], _call_index: int) -> None:
+        # Part A: /start (daily_llm_limit=1) reserves its slot atomically in Phase 1 before LLM,
+        # so a concurrent racer trying to claim slot 1/1 during Phase 2 gets 429 immediately!
+        racer_rejected_429 = False
+
+        async def _racer_attempts_quota_during_start(
+            response_model: type[BaseModel],
+            _call_index: int,
+        ) -> None:
+            nonlocal racer_rejected_429
             assert response_model is GeneratedExercise
             async with session_factory() as racer_db:
-                await check_and_increment_llm_quota(
-                    racer_db,
-                    USER_CONC_QUOTA_START_ID,
-                    daily_limit=1,
-                    today=FIXED_NOW,
-                )
-                await racer_db.commit()
+                with pytest.raises(DailyLLMLimitExceededError) as exc_info:
+                    await check_and_increment_llm_quota(
+                        racer_db,
+                        USER_CONC_QUOTA_START_ID,
+                        daily_limit=1,
+                        today=FIXED_NOW,
+                    )
+                assert exc_info.value.status_code == 429
+                await racer_db.rollback()
+                racer_rejected_429 = True
 
         prefetcher_start = SessionPrefetcher(session_factory=session_factory)
         app_start = _create_multiconn_sessions_app(
             session_factory,
-            HookedFakeLLMService(on_call=_exhaust_start_quota),
+            HookedFakeLLMService(on_call=_racer_attempts_quota_during_start),
             daily_llm_limit=1,
             prefetcher=prefetcher_start,
         )
@@ -2457,22 +2491,29 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
             transport=ASGITransport(app=app_start),
             base_url="http://testserver",
         ) as client:
-            start_429 = await client.post(
+            start_ok_a = await client.post(
                 "/api/sessions/start",
                 json={"total_exercises": 1},
                 headers=build_bot_headers(USER_CONC_QUOTA_START_ID),
             )
-            assert start_429.status_code == 429
+            assert start_ok_a.status_code == 201
         await prefetcher_start.shutdown()
+        assert racer_rejected_429 is True
 
         async with session_factory() as verify_db:
-            assert (
-                await verify_db.execute(
-                    select(TrainingSession).where(
-                        TrainingSession.user_id == USER_CONC_QUOTA_START_ID,
-                    ),
+            sessions_a = (
+                (
+                    await verify_db.execute(
+                        select(TrainingSession).where(
+                            TrainingSession.user_id == USER_CONC_QUOTA_START_ID,
+                        ),
+                    )
                 )
-            ).scalars().all() == []
+                .scalars()
+                .all()
+            )
+            assert len(sessions_a) == 1
+            assert sessions_a[0].status == "active"
             u_start = (
                 await verify_db.execute(
                     select(User).where(User.telegram_id == USER_CONC_QUOTA_START_ID),
@@ -2480,12 +2521,18 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
             ).scalar_one()
             assert u_start.daily_llm_calls == 1
 
-        # Part B: /answer (daily_llm_limit=3; /start uses 1 + prefetch #2 uses 1 -> 1 left;
-        # racer takes last 1 during /answer Phase 2 -> Phase 3 rollback & 429)
+        # Part B: /answer needing fallback (daily_llm_limit=3; seeded 1-attempt session, 1 used ->
+        # Phase 1 passes required_calls=2 pre-check & reserves eval slot 2/3; racer takes slot 3/3
+        # during eval -> fallback reservation rejects with 429 BEFORE calling fallback LLM and
+        # keeps the 1st eval call deducted without mutating attempts/FSRS)
         racer_fired = False
+        fallback_gen_called = False
 
-        async def _exhaust_answer_quota(response_model: type[BaseModel], _call_index: int) -> None:
-            nonlocal racer_fired
+        async def _exhaust_fallback_quota_during_eval(
+            response_model: type[BaseModel],
+            _call_index: int,
+        ) -> None:
+            nonlocal racer_fired, fallback_gen_called
             if response_model is ExerciseEvaluation and not racer_fired:
                 racer_fired = True
                 async with session_factory() as racer_db:
@@ -2496,11 +2543,58 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
                         today=FIXED_NOW,
                     )
                     await racer_db.commit()
+            elif response_model is GeneratedExercise and racer_fired:
+                fallback_gen_called = True
+
+        async with session_factory() as seed_ans_db:
+            ans_user = (
+                await seed_ans_db.execute(
+                    select(User).where(User.telegram_id == USER_CONC_QUOTA_ANSWER_ID),
+                )
+            ).scalar_one()
+            ans_user.daily_llm_calls = 1
+            ans_user.llm_calls_reset_date = FIXED_NOW.date()
+            sess_b = TrainingSession(
+                user_id=USER_CONC_QUOTA_ANSWER_ID,
+                mode="mix",
+                target_topic=None,
+                total_exercises=2,
+                status="active",
+                created_at=FIXED_NOW,
+            )
+            seed_ans_db.add(sess_b)
+            await seed_ans_db.flush()
+            first_ex_b = GeneratedExercise(
+                exercise_type="translation",
+                level="B1",
+                grammar_topic=GRAMMAR_TOPICS["B1"][0],
+                target_word_ids=ans_word_ids,
+                instruction_ua="Переклади:",
+                task_text="Сад гарний.",
+                hint_ua="Підказка",
+                reference_answer="Der Garten ist schön.",
+            )
+            att_b = Attempt(
+                session_id=sess_b.id,
+                user_id=USER_CONC_QUOTA_ANSWER_ID,
+                word_ids=ans_word_ids,
+                exercise_type=first_ex_b.exercise_type,
+                level=first_ex_b.level,
+                grammar_topic=first_ex_b.grammar_topic,
+                question_payload=first_ex_b.model_dump(),
+                user_answer=None,
+                used_hint=False,
+                created_at=FIXED_NOW,
+            )
+            seed_ans_db.add(att_b)
+            await seed_ans_db.commit()
+            sid = sess_b.id
+            aid = att_b.id
 
         prefetcher_ans = SessionPrefetcher(session_factory=session_factory)
         app_answer = _create_multiconn_sessions_app(
             session_factory,
-            HookedFakeLLMService(on_call=_exhaust_answer_quota),
+            HookedFakeLLMService(on_call=_exhaust_fallback_quota_during_eval),
             daily_llm_limit=3,
             prefetcher=prefetcher_ans,
         )
@@ -2510,17 +2604,6 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
                 transport=ASGITransport(app=app_answer),
                 base_url="http://testserver",
             ) as client:
-                start_ok = await client.post(
-                    "/api/sessions/start",
-                    json={"total_exercises": 2},
-                    headers=headers_ans,
-                )
-                assert start_ok.status_code == 201
-                sid = start_ok.json()["session_id"]
-                aid = start_ok.json()["attempt_id"]
-                await prefetcher_ans.wait_for(sid, timeout=5.0)
-
-                # Prefetched /answer needs 1 quota slot; racer leaves 0 -> Phase 3 rollback & 429
                 ans_429 = await client.post(
                     f"/api/sessions/{sid}/answer",
                     json={"user_answer": "Der Garten ist schön."},
@@ -2530,6 +2613,7 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
         finally:
             await prefetcher_ans.shutdown()
 
+        assert fallback_gen_called is False
         async with session_factory() as verify_db:
             attempts = (
                 (
@@ -2540,7 +2624,7 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
                 .scalars()
                 .all()
             )
-            assert len(attempts) == 2
+            assert len(attempts) == 1
             assert attempts[0].id == aid
             assert all(attempt.user_answer is None for attempt in attempts)
 
@@ -2563,7 +2647,7 @@ async def test_quota_exhausted_concurrently_during_phase_2_rolls_back_phase_3_wi
                     select(User).where(User.telegram_id == USER_CONC_QUOTA_ANSWER_ID),
                 )
             ).scalar_one()
-            # 1 (/start) + 1 (prefetch #2) + 1 (racer) = 3; Phase 3 rolled back cleanly
+            # 1 (initial) + 1 (eval reserved in Phase 1, kept on fallback 429) + 1 (racer) = 3
             assert u_ans.daily_llm_calls == 3
     finally:
         async with session_factory() as cleanup_db:
@@ -2962,7 +3046,9 @@ async def test_legacy_session_fallback_generates_next_exercise_and_rolls_back_on
             .execution_options(populate_existing=True),
         )
     ).scalar_one()
-    assert user_after_errors.daily_llm_calls == 0
+    # Call 1 (503 fallback): eval kept (+1), fallback refunded (+0) -> 1
+    # Call 2 (502 invalid response fallback): eval kept (+1), fallback kept (+1) -> 3
+    assert user_after_errors.daily_llm_calls == 3
 
     # 2. Answer #1 on legacy session -> 2 LLM calls (eval + GeneratedExercise), quota +2
     calls_before = len(fake_llm.calls)
@@ -3016,7 +3102,8 @@ async def test_legacy_session_fallback_generates_next_exercise_and_rolls_back_on
             .execution_options(populate_existing=True),
         )
     ).scalar_one()
-    assert final_user.daily_llm_calls == 5
+    # 3 (prior evals + invalid-response fallback) + 2 + 2 + 1 = 8
+    assert final_user.daily_llm_calls == 8
 
 
 async def test_pregenerated_unfinished_attempts_do_not_skew_radar_stats_or_abandon_count(
@@ -3516,7 +3603,8 @@ async def test_prefetch_start_generates_one_exercise_and_background_adds_second(
             await asyncio.wait_for(prefetch_entered.wait(), timeout=5.0)
             assert prefetcher.is_running(session_id) is True
 
-            # Before prefetch finishes, DB holds strictly 1 Attempt and quota == 1
+            # Before prefetch finishes, DB holds 1 Attempt and quota == 2 (1 /start + 1 reserved
+            # by prefetch in Phase 1 before calling LLM)
             async with session_factory() as mid_db:
                 attempts_before = (
                     (
@@ -3535,7 +3623,7 @@ async def test_prefetch_start_generates_one_exercise_and_background_adds_second(
                     )
                 ).scalar_one()
             assert [a.id for a in attempts_before] == [attempt_1_id]
-            assert user_before.daily_llm_calls == 1
+            assert user_before.daily_llm_calls == 2
 
             # Release prefetch -> Attempt #2 is added in background & quota becomes 2
             release_prefetch.set()
@@ -4103,7 +4191,8 @@ async def test_prefetch_failures_and_quota_429_preserve_quota_and_answer_falls_b
                     )
                 ).scalar_one()
             assert len(attempts_2) == 1
-            assert user_2.daily_llm_calls == 4  # 3 + 1 (/start); prefetch charged 0
+            # 3 + 1 (/start) + 1 (prefetch LLMInvalidResponseError stays deducted!) = 5
+            assert user_2.daily_llm_calls == 5
 
             ans_2 = await client.post(
                 f"/api/sessions/{sid_2}/answer",
@@ -4548,9 +4637,10 @@ async def test_prefetch_phase3_for_update_dedup_on_concurrent_insert_and_abandon
                 )
             ).scalar_one()
         assert len(attempts_a) == 2  # No duplicate 3rd attempt inserted
-        assert user_a.daily_llm_calls == 0  # Stale prefetch rolled back without charging quota
+        # Prefetch reserved 1 quota call in Phase 1 and called LLM; Phase 3 discard does NOT refund
+        assert user_a.daily_llm_calls == 1
 
-        # Case B: Session abandoned in DB right before prefetch enters Phase 3 -> 0 attempts/quota
+        # Case B: Session abandoned in DB right before prefetch enters Phase 3 -> 0 attempts added
         in_llm_b = asyncio.Event()
         release_b = asyncio.Event()
 
@@ -4559,6 +4649,14 @@ async def test_prefetch_phase3_for_update_dedup_on_concurrent_insert_and_abandon
             await asyncio.wait_for(release_b.wait(), timeout=5.0)
 
         async with session_factory() as seed_db:
+            prev_sess_a = (
+                await seed_db.execute(
+                    select(TrainingSession).where(TrainingSession.id == sid_a),
+                )
+            ).scalar_one()
+            prev_sess_a.status = "abandoned"
+            await seed_db.flush()
+
             sess_b = TrainingSession(
                 user_id=USER_PREFETCH_DEDUP_ID,
                 mode="mix",
@@ -4620,10 +4718,542 @@ async def test_prefetch_phase3_for_update_dedup_on_concurrent_insert_and_abandon
                 )
             ).scalar_one()
         assert len(attempts_b) == 1
-        assert user_b.daily_llm_calls == 0
+        # 1 (Case A) + 1 (Case B reserved in Phase 1 and called LLM; Phase 3 discard keeps charged)
+        assert user_b.daily_llm_calls == 2
     finally:
         await prefetcher.shutdown()
         async with session_factory() as cleanup_db:
             await cleanup_db.execute(delete(User).where(User.telegram_id == USER_PREFETCH_DEDUP_ID))
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL integration tests: #48 Phase-1 quota reservation & DB single-flight
+# ---------------------------------------------------------------------------
+
+USER_STRESS_START_ID = 7_960_000_001
+USER_STALE_GEN_A_ID = 7_960_000_002
+USER_STALE_GEN_B_ID = 7_960_000_003
+USER_CONFIG_ERR_ID = 7_960_000_004
+
+
+async def test_parallel_start_stress_single_flight_and_zero_extra_llm_calls(
+    migrated_test_db_url: str,
+) -> None:
+    """8 parallel /start calls for one user -> 1x 201 (1 LLM call, quota=1 pre-prefetch), 7x 409."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    test_ids = (USER_STRESS_START_ID,)
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await setup_db.commit()
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_STRESS_START_ID,
+                words_data=[
+                    ("der Bahnhof", "вокзал"),
+                    ("die Abfahrt", "відправлення"),
+                    ("das Gleis", "колія"),
+                    ("der Zug", "потяг"),
+                ],
+                exercises_per_set=2,
+            )
+
+        start_llm_calls = 0
+        prefetch_entered = asyncio.Event()
+        release_prefetch = asyncio.Event()
+
+        async def _track_start_and_pause_prefetch(
+            response_model: type[BaseModel],
+            call_index: int,
+        ) -> None:
+            nonlocal start_llm_calls
+            assert response_model is GeneratedExercise
+            if call_index == 0:
+                start_llm_calls += 1
+                await asyncio.sleep(0.05)
+            else:
+                prefetch_entered.set()
+                await asyncio.wait_for(release_prefetch.wait(), timeout=5.0)
+
+        hooked_llm = HookedFakeLLMService(on_call=_track_start_and_pause_prefetch)
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            hooked_llm,
+            daily_llm_limit=20,
+            prefetcher=prefetcher,
+        )
+        headers = build_tma_headers(USER_STRESS_START_ID)
+
+        # Gate prefetch scheduling until we verify exact pre-prefetch quota == 1
+        scheduled_args: list[dict[str, Any]] = []
+        orig_schedule = prefetcher.schedule
+
+        def _capture_schedule(**kwargs: Any) -> Any:
+            scheduled_args.append(kwargs)
+            return None
+
+        prefetcher.schedule = _capture_schedule  # type: ignore[method-assign]
+
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            responses = await asyncio.gather(
+                *[
+                    client.post(
+                        "/api/sessions/start",
+                        json={"total_exercises": 2},
+                        headers=headers,
+                    )
+                    for _ in range(8)
+                ],
+            )
+
+        status_codes = [resp.status_code for resp in responses]
+        assert status_codes.count(201) == 1
+        assert status_codes.count(409) == 7
+        assert start_llm_calls == 1
+        assert len(hooked_llm.calls) == 1
+        assert len(scheduled_args) == 1
+
+        async with session_factory() as verify_db:
+            sessions_rows = (
+                (
+                    await verify_db.execute(
+                        select(TrainingSession).where(
+                            TrainingSession.user_id == USER_STRESS_START_ID,
+                        ),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(sessions_rows) == 1
+            assert sessions_rows[0].status == "active"
+
+            attempts_rows = (
+                (
+                    await verify_db.execute(
+                        select(Attempt).where(Attempt.user_id == USER_STRESS_START_ID),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(attempts_rows) == 1
+
+            user_row = (
+                await verify_db.execute(
+                    select(User).where(User.telegram_id == USER_STRESS_START_ID),
+                )
+            ).scalar_one()
+            # Strictly 1 LLM call deducted before prefetch; 7 rejected 409s charged 0 quota
+            assert user_row.daily_llm_calls == 1
+
+        # Now run the captured prefetch and verify it cleanly adds Attempt #2 (quota == 2)
+        prefetcher.schedule = orig_schedule  # type: ignore[method-assign]
+        orig_schedule(**scheduled_args[0])
+        await asyncio.wait_for(prefetch_entered.wait(), timeout=5.0)
+        release_prefetch.set()
+        assert await prefetcher.wait_for(sessions_rows[0].id, timeout=5.0) is True
+
+        async with session_factory() as after_db:
+            final_attempts = (
+                (
+                    await after_db.execute(
+                        select(Attempt).where(Attempt.session_id == sessions_rows[0].id),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            final_user = (
+                await after_db.execute(
+                    select(User).where(User.telegram_id == USER_STRESS_START_ID),
+                )
+            ).scalar_one()
+            assert len(final_attempts) == 2
+            assert final_user.daily_llm_calls == 2
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_generating_session_endpoint_isolation_stale_cleanup_and_user_isolation(
+    migrated_test_db_url: str,
+) -> None:
+    """Verify 'generating' isolation on all endpoints, fresh 409, stale >2m cleanup & user_id."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    test_ids = (USER_STALE_GEN_A_ID, USER_STALE_GEN_B_ID)
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await setup_db.commit()
+            _, words_a = await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_STALE_GEN_A_ID,
+                words_data=[("das Buch", "книга"), ("der Stift", "ручка")],
+            )
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_STALE_GEN_B_ID,
+                words_data=[("der Apfel", "яблуко"), ("die Birne", "груша")],
+            )
+            # Seed a fresh (< 2 min) 'generating' session for User A
+            fresh_gen_a = TrainingSession(
+                user_id=USER_STALE_GEN_A_ID,
+                mode="mix",
+                target_topic=None,
+                total_exercises=2,
+                status="generating",
+                created_at=FIXED_NOW - timedelta(seconds=60),
+            )
+            setup_db.add(fresh_gen_a)
+            await setup_db.commit()
+            fresh_gen_a_id = fresh_gen_a.id
+            word_a_id = words_a[0].id
+
+        fake_llm = FakeLLMService()
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            fake_llm,
+            daily_llm_limit=20,
+            prefetcher=prefetcher,
+        )
+        headers_a = build_tma_headers(USER_STALE_GEN_A_ID)
+        headers_b = build_bot_headers(USER_STALE_GEN_B_ID)
+
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            # 1. Endpoint isolation for fresh 'generating' session
+            assert (await client.get("/api/sessions/active", headers=headers_a)).status_code == 404
+            assert (
+                await client.post(f"/api/sessions/{fresh_gen_a_id}/hint", headers=headers_a)
+            ).status_code == 409
+            assert (
+                await client.post(
+                    f"/api/sessions/{fresh_gen_a_id}/answer",
+                    json={"user_answer": "Das Buch."},
+                    headers=headers_a,
+                )
+            ).status_code == 409
+            assert (
+                await client.post(f"/api/sessions/{fresh_gen_a_id}/abandon", headers=headers_a)
+            ).status_code == 409
+            # Fresh (< 2 min) 'generating' blocks /start with 409 and 0 LLM calls / 0 quota
+            start_blocked = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 1},
+                headers=headers_a,
+            )
+            assert start_blocked.status_code == 409
+            assert len(fake_llm.calls) == 0
+
+            # Verify status was NOT silently changed by /abandon or any other endpoint
+            async with session_factory() as check_db:
+                row_a = (
+                    await check_db.execute(
+                        select(TrainingSession).where(TrainingSession.id == fresh_gen_a_id),
+                    )
+                ).scalar_one()
+                assert row_a.status == "generating"
+                u_a = (
+                    await check_db.execute(
+                        select(User).where(User.telegram_id == USER_STALE_GEN_A_ID),
+                    )
+                ).scalar_one()
+                assert u_a.daily_llm_calls == 0
+
+            # 2. User B is completely unaffected by User A's 'generating' session
+            start_b = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 1},
+                headers=headers_b,
+            )
+            assert start_b.status_code == 201
+            await client.post(
+                f"/api/sessions/{start_b.json()['session_id']}/abandon",
+                headers=headers_b,
+            )
+
+            # 3. Age User A's 'generating' row beyond 2 min AND seed stale 'generating' for User B
+            async with session_factory() as age_db:
+                row_a = (
+                    await age_db.execute(
+                        select(TrainingSession).where(TrainingSession.id == fresh_gen_a_id),
+                    )
+                ).scalar_one()
+                row_a.created_at = FIXED_NOW - timedelta(minutes=3)
+
+                stale_gen_b = TrainingSession(
+                    user_id=USER_STALE_GEN_B_ID,
+                    mode="mix",
+                    target_topic=None,
+                    total_exercises=2,
+                    status="generating",
+                    created_at=FIXED_NOW - timedelta(minutes=5),
+                )
+                age_db.add(stale_gen_b)
+                await age_db.commit()
+                stale_gen_b_id = stale_gen_b.id
+
+            # User A's /start cleans up ONLY User A's stale 'generating' row and succeeds (201)
+            start_a_recovered = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 1},
+                headers=headers_a,
+            )
+            assert start_a_recovered.status_code == 201
+            recovered_sid = start_a_recovered.json()["session_id"]
+            assert recovered_sid != fresh_gen_a_id
+
+            async with session_factory() as check_db:
+                assert await check_db.get(TrainingSession, fresh_gen_a_id) is None
+                # User B's stale 'generating' row must NOT be touched by User A!
+                still_b = await check_db.get(TrainingSession, stale_gen_b_id)
+                assert still_b is not None
+                assert still_b.status == "generating"
+
+            # Abandon recovered session so we can test stale 'generating' WITH an attempt (>0)
+            await client.post(f"/api/sessions/{recovered_sid}/abandon", headers=headers_a)
+
+            # 4. Stale 'generating' row WITH an existing Attempt must NOT be auto-deleted
+            async with session_factory() as seed_with_attempt_db:
+                stale_with_att = TrainingSession(
+                    user_id=USER_STALE_GEN_A_ID,
+                    mode="mix",
+                    target_topic=None,
+                    total_exercises=1,
+                    status="generating",
+                    created_at=FIXED_NOW - timedelta(minutes=5),
+                )
+                seed_with_attempt_db.add(stale_with_att)
+                await seed_with_attempt_db.flush()
+                seed_with_attempt_db.add(
+                    Attempt(
+                        session_id=stale_with_att.id,
+                        user_id=USER_STALE_GEN_A_ID,
+                        word_ids=[word_a_id],
+                        exercise_type="translation",
+                        level="B1",
+                        grammar_topic=GRAMMAR_TOPICS["B1"][0],
+                        question_payload=GeneratedExercise(
+                            exercise_type="translation",
+                            level="B1",
+                            grammar_topic=GRAMMAR_TOPICS["B1"][0],
+                            target_word_ids=[word_a_id],
+                            instruction_ua="Переклади:",
+                            task_text="Книга тут.",
+                            hint_ua="Підказка",
+                            reference_answer="Das Buch ist hier.",
+                        ).model_dump(),
+                        created_at=FIXED_NOW - timedelta(minutes=5),
+                    ),
+                )
+                await seed_with_attempt_db.commit()
+                stale_with_att_id = stale_with_att.id
+
+            calls_before = len(fake_llm.calls)
+            blocked_with_att = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 1},
+                headers=headers_a,
+            )
+            assert blocked_with_att.status_code == 409
+            assert len(fake_llm.calls) == calls_before
+
+            async with session_factory() as check_db:
+                assert await check_db.get(TrainingSession, stale_with_att_id) is not None
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await cleanup_db.commit()
+        await engine.dispose()
+
+
+async def test_llm_configuration_error_and_phase3_generating_drift_quota_policy(
+    migrated_test_db_url: str,
+) -> None:
+    """Verify LLMConfigurationError refunds across /start, /answer, fallback, prefetch & drift."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    test_ids = (USER_CONFIG_ERR_ID,)
+
+    try:
+        async with session_factory() as setup_db:
+            await setup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
+            await setup_db.commit()
+            await seed_user_with_words(
+                setup_db,
+                telegram_id=USER_CONFIG_ERR_ID,
+                words_data=[("das Haus", "будинок"), ("der Baum", "дерево")],
+            )
+
+        fake_llm = FakeLLMService()
+        test_app = _create_multiconn_sessions_app(
+            session_factory,
+            fake_llm,
+            daily_llm_limit=20,
+            prefetcher=prefetcher,
+        )
+        headers = build_bot_headers(USER_CONFIG_ERR_ID)
+
+        async with AsyncClient(
+            transport=ASGITransport(app=test_app),
+            base_url="http://testserver",
+        ) as client:
+            # 1. LLMConfigurationError on /start -> 503, 'generating' deleted, quota refunded to 0
+            fake_llm.generation_errors.append(LLMConfigurationError("Missing API key"))
+            start_503 = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 2},
+                headers=headers,
+            )
+            assert start_503.status_code == 503
+
+            async with session_factory() as check_db:
+                assert (
+                    await check_db.execute(
+                        select(TrainingSession).where(
+                            TrainingSession.user_id == USER_CONFIG_ERR_ID,
+                        ),
+                    )
+                ).scalars().all() == []
+                u = (
+                    await check_db.execute(
+                        select(User).where(User.telegram_id == USER_CONFIG_ERR_ID),
+                    )
+                ).scalar_one()
+                assert u.daily_llm_calls == 0
+
+            # 2. Valid /start with total_exercises=2; queue LLMConfigurationError for prefetch #2
+            # -> /start succeeds (quota=1), prefetch fails and refunds back to quota=1!
+            orig_gen = fake_llm.generate_structured
+            gen_calls = 0
+
+            async def _fail_prefetch_with_config_err(**kwargs: Any) -> BaseModel:
+                nonlocal gen_calls
+                if kwargs.get("response_model") is GeneratedExercise:
+                    gen_calls += 1
+                    if gen_calls == 2:
+                        raise LLMConfigurationError("Prefetch missing key")
+                return await orig_gen(**kwargs)
+
+            fake_llm.generate_structured = _fail_prefetch_with_config_err  # type: ignore[method-assign]
+            start_ok = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 2},
+                headers=headers,
+            )
+            assert start_ok.status_code == 201
+            sid = start_ok.json()["session_id"]
+            await prefetcher.wait_for(sid, timeout=5.0)
+            fake_llm.generate_structured = orig_gen  # type: ignore[method-assign]
+
+            async with session_factory() as check_db:
+                u = (
+                    await check_db.execute(
+                        select(User).where(User.telegram_id == USER_CONFIG_ERR_ID),
+                    )
+                ).scalar_one()
+                assert u.daily_llm_calls == 1  # Prefetch LLMConfigurationError refunded cleanly
+
+            # 3. LLMConfigurationError on /answer evaluation -> 503, quota refunded (stays 1)
+            fake_llm.evaluation_errors.append(LLMConfigurationError("Eval missing key"))
+            ans_eval_503 = await client.post(
+                f"/api/sessions/{sid}/answer",
+                json={"user_answer": "Das Haus ist groß."},
+                headers=headers,
+            )
+            assert ans_eval_503.status_code == 503
+
+            async with session_factory() as check_db:
+                u = (
+                    await check_db.execute(
+                        select(User).where(User.telegram_id == USER_CONFIG_ERR_ID),
+                    )
+                ).scalar_one()
+                assert u.daily_llm_calls == 1
+
+            # 4. LLMConfigurationError on /answer fallback generation -> 503, ONLY 2nd call refunded
+            # (1st evaluation call stays charged -> quota == 2!)
+            fake_llm.generation_errors.append(LLMConfigurationError("Fallback missing key"))
+            ans_fb_503 = await client.post(
+                f"/api/sessions/{sid}/answer",
+                json={"user_answer": "Das Haus ist groß."},
+                headers=headers,
+            )
+            assert ans_fb_503.status_code == 503
+
+            async with session_factory() as check_db:
+                u = (
+                    await check_db.execute(
+                        select(User).where(User.telegram_id == USER_CONFIG_ERR_ID),
+                    )
+                ).scalar_one()
+                assert u.daily_llm_calls == 2
+
+            # Abandon session to test Phase-3 generating drift on /start
+            await client.post(f"/api/sessions/{sid}/abandon", headers=headers)
+
+        # 5. If 'generating' row disappears externally during Phase 2 -> Phase 3 returns 409
+        # WITHOUT refunding the spent LLM quota (2 -> 3)!
+        async def _delete_generating_during_phase_2(
+            response_model: type[BaseModel],
+            _call_index: int,
+        ) -> None:
+            if response_model is GeneratedExercise:
+                async with session_factory() as ext_db:
+                    await ext_db.execute(
+                        delete(TrainingSession).where(
+                            TrainingSession.user_id == USER_CONFIG_ERR_ID,
+                            TrainingSession.status == "generating",
+                        ),
+                    )
+                    await ext_db.commit()
+
+        drift_app = _create_multiconn_sessions_app(
+            session_factory,
+            HookedFakeLLMService(on_call=_delete_generating_during_phase_2),
+            daily_llm_limit=20,
+            prefetcher=prefetcher,
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=drift_app),
+            base_url="http://testserver",
+        ) as client:
+            drift_resp = await client.post(
+                "/api/sessions/start",
+                json={"total_exercises": 1},
+                headers=headers,
+            )
+            assert drift_resp.status_code == 409
+
+        async with session_factory() as check_db:
+            u = (
+                await check_db.execute(
+                    select(User).where(User.telegram_id == USER_CONFIG_ERR_ID),
+                )
+            ).scalar_one()
+            assert u.daily_llm_calls == 3  # Phase-3 409 keeps spent LLM quota deducted
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as cleanup_db:
+            await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
             await cleanup_db.commit()
         await engine.dispose()
