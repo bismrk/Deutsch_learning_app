@@ -327,8 +327,14 @@ class TrainingSession(Base):
         CheckConstraint("mode IN ('mix', 'topic')", name="mode_valid"),
         CheckConstraint("total_exercises >= 1", name="total_exercises_positive"),
         CheckConstraint(
-            "status IN ('active', 'completed', 'abandoned')",
+            "status IN ('generating', 'active', 'completed', 'abandoned')",
             name="status_valid",
+        ),
+        Index(
+            "uq_sessions_one_active_or_generating_per_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("status IN ('active', 'generating')"),
         ),
     )
 

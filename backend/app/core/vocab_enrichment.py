@@ -18,11 +18,11 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.core.llm_service import LLMError, LLMService
+from app.core.llm_service import LLMError, LLMInvalidResponseError, LLMService
 from app.core.rate_limit import (
     DailyLLMLimitExceededError,
     check_and_increment_llm_quota,
-    ensure_llm_quota_available,
+    refund_llm_quota,
 )
 from app.core.sheets_sync import normalize_word_key
 from app.db.base import dispose_engine, get_session_factory
@@ -552,6 +552,28 @@ def _apply_batch_enrichment(
     return processed, verbs_updated
 
 
+async def _refund_enrichment_quota(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    now: datetime | None,
+) -> None:
+    """Refund 1 reserved LLM quota call after a non-parse enrichment failure."""
+    try:
+        if db.in_transaction():
+            await db.rollback()
+        await refund_llm_quota(db, user_id, count=1, today=now)
+        await db.commit()
+    except Exception:
+        if db.in_transaction():
+            await db.rollback()
+        logger.warning(
+            "Failed to refund LLM quota for vocabulary enrichment user %s",
+            user_id,
+            exc_info=True,
+        )
+
+
 async def enrich_user_vocabulary(
     db: AsyncSession,
     llm_service: LLMService,
@@ -598,7 +620,7 @@ async def enrich_user_vocabulary(
     for start in range(0, len(candidate_ids), batch_size):
         chunk_ids = candidate_ids[start : start + batch_size]
 
-        # Phase 1: short read-only batch load + prompt prep + read-only quota pre-check.
+        # Phase 1: short batch load + prompt prep + atomic 1-call quota reservation + commit.
         batch_words = await _load_user_words_by_ids(
             db,
             user_id=user_id,
@@ -611,10 +633,10 @@ async def enrich_user_vocabulary(
         system_prompt, user_prompt = build_enrichment_prompts(batch_words)
         if enforce_quota:
             try:
-                await ensure_llm_quota_available(
+                await check_and_increment_llm_quota(
                     db,
                     user_id,
-                    required_calls=1,
+                    count=1,
                     settings=settings,
                     today=now,
                 )
@@ -625,23 +647,26 @@ async def enrich_user_vocabulary(
         await db.commit()
 
         # Phase 2: external LLM call strictly outside any open DB transaction.
-        batch_response = await llm_service.generate_structured(
-            response_model=WordEnrichmentBatchResponse,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            temperature=0.0,
-        )
-
-        # Phase 3: short write transaction with atomic quota deduction and fresh reload.
         try:
+            batch_response = await llm_service.generate_structured(
+                response_model=WordEnrichmentBatchResponse,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=0.0,
+            )
+        except LLMInvalidResponseError:
+            raise
+        except LLMError:
             if enforce_quota:
-                await check_and_increment_llm_quota(
-                    db,
-                    user_id,
-                    settings=settings,
-                    today=now,
-                )
+                await _refund_enrichment_quota(db, user_id=user_id, now=now)
+            raise
+        except Exception:
+            if enforce_quota:
+                await _refund_enrichment_quota(db, user_id=user_id, now=now)
+            raise
 
+        # Phase 3: short write transaction with fresh reload and article collision checks.
+        try:
             fresh_batch_words = await _load_user_words_by_ids(
                 db,
                 user_id=user_id,
@@ -668,7 +693,7 @@ async def enrich_user_vocabulary(
             await db.commit()
             total_processed += batch_processed
             total_verbs_updated += batch_verbs
-        except (DailyLLMLimitExceededError, LLMError, Exception):
+        except Exception:
             await db.rollback()
             raise
 

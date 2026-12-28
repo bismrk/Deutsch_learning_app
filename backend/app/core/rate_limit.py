@@ -89,6 +89,14 @@ def _validate_required_calls(required_calls: object) -> int:
     return int(required_calls)
 
 
+def _validate_count(count: object) -> int:
+    if isinstance(count, bool) or not isinstance(count, int):
+        raise ValueError(f"count must be an integer, got {count!r}.")
+    if count < 1:
+        raise ValueError(f"count must be at least 1, got {count}.")
+    return int(count)
+
+
 def _resolve_daily_limit(
     daily_limit: int | None,
     settings: Settings | None,
@@ -164,6 +172,7 @@ async def check_and_increment_llm_quota(
     db: AsyncSession,
     user_id: int,
     *,
+    count: int = 1,
     daily_limit: int | None = None,
     settings: Settings | None = None,
     today: date | datetime | None = None,
@@ -177,10 +186,11 @@ async def check_and_increment_llm_quota(
 
     Flushes changes within the caller's transaction without committing so the caller
     retains transactional control. Raises ``DailyLLMLimitExceededError`` (HTTP 429)
-    without exceeding the limit whenever ``daily_llm_calls >= daily_limit``, including
-    when ``daily_limit == 0``.
+    without exceeding the limit whenever ``daily_limit == 0`` or
+    ``daily_llm_calls + count > daily_limit``.
     """
     validated_user_id = _validate_user_id(user_id)
+    validated_count = _validate_count(count)
     resolved_today = resolve_utc_date(today)
     resolved_limit = _resolve_daily_limit(daily_limit, settings)
 
@@ -203,7 +213,7 @@ async def check_and_increment_llm_quota(
         user.llm_calls_reset_date if user.llm_calls_reset_date is not None else resolved_today
     )
 
-    if user.daily_llm_calls >= resolved_limit:
+    if resolved_limit == 0 or user.daily_llm_calls + validated_count > resolved_limit:
         if needs_reset:
             await db.flush()
         raise DailyLLMLimitExceededError(
@@ -213,7 +223,7 @@ async def check_and_increment_llm_quota(
             reset_date=effective_reset_date,
         )
 
-    user.daily_llm_calls += 1
+    user.daily_llm_calls += validated_count
     await db.flush()
 
     return LLMQuotaStatus(
@@ -223,6 +233,43 @@ async def check_and_increment_llm_quota(
         remaining=resolved_limit - user.daily_llm_calls,
         reset_date=effective_reset_date,
     )
+
+
+async def refund_llm_quota(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    count: int = 1,
+    today: date | datetime | None = None,
+) -> int:
+    """Safely refund previously reserved daily LLM quota calls for ``user_id``.
+
+    Acquires a row-level ``SELECT ... FOR UPDATE`` lock on ``users``. Never creates a
+    missing user row (returns ``0``), never mutates a counter belonging to a different
+    UTC day (``llm_calls_reset_date != resolved_today`` or ``None`` -> returns ``0``),
+    and clamps the decrement so ``daily_llm_calls`` never drops below ``0``.
+    """
+    validated_user_id = _validate_user_id(user_id)
+    validated_count = _validate_count(count)
+    resolved_today = resolve_utc_date(today)
+
+    stmt = (
+        select(User)
+        .where(User.telegram_id == validated_user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    user = (await db.execute(stmt)).scalar_one_or_none()
+    if user is None:
+        return 0
+
+    if user.llm_calls_reset_date != resolved_today:
+        return 0
+
+    refunded = min(user.daily_llm_calls, validated_count)
+    user.daily_llm_calls -= refunded
+    await db.flush()
+    return refunded
 
 
 async def enforce_daily_llm_limit(
@@ -254,5 +301,6 @@ __all__ = [
     "check_and_increment_llm_quota",
     "enforce_daily_llm_limit",
     "ensure_llm_quota_available",
+    "refund_llm_quota",
     "resolve_utc_date",
 ]

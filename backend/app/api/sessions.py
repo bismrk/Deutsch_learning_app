@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Any, NoReturn
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Request, status
-from sqlalchemy import select
+from sqlalchemy import delete, exists, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -32,6 +34,7 @@ from app.core.rate_limit import (
     DailyLLMLimitExceededError,
     check_and_increment_llm_quota,
     ensure_llm_quota_available,
+    refund_llm_quota,
 )
 from app.core.session_prefetch import SessionPrefetcher
 from app.core.sessions_service import (
@@ -62,8 +65,10 @@ from app.schemas.sessions import (
 from app.schemas.users import UserLevel
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
+logger = logging.getLogger(__name__)
 
 _PG_INT32_MAX = 2_147_483_647
+STALE_GENERATING_TTL_MINUTES = 2
 
 
 def _validate_session_id_or_404(session_id: int) -> None:
@@ -171,6 +176,63 @@ def _resolve_prefetch_llm_service(
     return None
 
 
+async def _cleanup_generating_session(
+    db: AsyncSession,
+    *,
+    session_id: int,
+    user_id: int,
+    refund_quota: bool,
+    now: datetime,
+) -> None:
+    """Delete a failed ``generating`` placeholder session and optionally refund 1 quota call."""
+    try:
+        if db.in_transaction():
+            await db.rollback()
+        await db.execute(
+            delete(TrainingSession).where(
+                TrainingSession.id == session_id,
+                TrainingSession.user_id == user_id,
+                TrainingSession.status == "generating",
+            ),
+        )
+        if refund_quota:
+            await refund_llm_quota(db, user_id, count=1, today=now)
+        await db.commit()
+    except Exception:
+        if db.in_transaction():
+            await db.rollback()
+        logger.warning(
+            "Failed to clean up generating session %s for user %s",
+            session_id,
+            user_id,
+            exc_info=True,
+        )
+
+
+async def _refund_answer_quota(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    now: datetime,
+    session_id: int,
+) -> None:
+    """Refund 1 reserved LLM quota call after an infrastructure/transport error in ``/answer``."""
+    try:
+        if db.in_transaction():
+            await db.rollback()
+        await refund_llm_quota(db, user_id, count=1, today=now)
+        await db.commit()
+    except Exception:
+        if db.in_transaction():
+            await db.rollback()
+        logger.warning(
+            "Failed to refund LLM quota for session %s user %s",
+            session_id,
+            user_id,
+            exc_info=True,
+        )
+
+
 @router.post(
     "/start",
     status_code=status.HTTP_201_CREATED,
@@ -190,27 +252,43 @@ async def start_session(
     resolved_payload = payload if payload is not None else SessionStartRequest()
     resolved_settings = _resolve_active_settings(request, settings)
 
-    # Phase 1: short read + exercise #1 planning + read-only quota pre-check (no locks across LLM).
+    # Phase 1: short atomic tx — cleanup stale generating, DB single-flight, & reserve 1 quota.
     user, _ = await ensure_user_initialized(db, user_id, for_update=False)
 
-    existing_active_id = (
+    stale_cutoff = now - timedelta(minutes=STALE_GENERATING_TTL_MINUTES)
+    has_attempts = exists(select(Attempt.id).where(Attempt.session_id == TrainingSession.id))
+    await db.execute(
+        delete(TrainingSession).where(
+            TrainingSession.user_id == user_id,
+            TrainingSession.status == "generating",
+            TrainingSession.created_at < stale_cutoff,
+            ~has_attempts,
+        ),
+    )
+
+    existing_session = (
         await db.execute(
-            select(TrainingSession.id)
+            select(TrainingSession.id, TrainingSession.status)
             .where(
                 TrainingSession.user_id == user_id,
-                TrainingSession.status == "active",
+                TrainingSession.status.in_(("active", "generating")),
             )
             .limit(1),
         )
-    ).scalar_one_or_none()
-    if existing_active_id is not None:
+    ).one_or_none()
+    if existing_session is not None:
         await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
+        detail = (
+            "Тренувальна сесія вже створюється. Зачекайте кілька секунд."
+            if existing_session.status == "generating"
+            else (
                 "У вас уже є активна тренувальна сесія. "
                 "Завершіть або скасуйте її перед початком нової."
-            ),
+            )
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=detail,
         )
 
     user_level: UserLevel = user.level  # type: ignore[assignment]
@@ -239,11 +317,32 @@ async def start_session(
         previous_topics=[],
     )
 
+    training_session = TrainingSession(
+        user_id=user_id,
+        mode=resolved_payload.mode,
+        target_topic=resolved_payload.target_topic,
+        total_exercises=total_exercises,
+        status="generating",
+        created_at=now,
+    )
+    db.add(training_session)
     try:
-        await ensure_llm_quota_available(
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "У вас уже є активна тренувальна сесія або вона саме створюється. "
+                "Зачекайте кілька секунд чи завершіть поточну."
+            ),
+        ) from exc
+
+    try:
+        await check_and_increment_llm_quota(
             db,
             user_id,
-            required_calls=1,
+            count=1,
             settings=resolved_settings,
             today=now,
         )
@@ -251,6 +350,7 @@ async def start_session(
         await db.rollback()
         raise
 
+    generating_session_id = training_session.id
     await db.commit()
 
     # Phase 2: external 1-exercise LLM call strictly outside any open DB transaction.
@@ -263,51 +363,44 @@ async def start_session(
             selected_words=first_words,
         )
     except LLMError as exc:
+        await _cleanup_generating_session(
+            db,
+            session_id=generating_session_id,
+            user_id=user_id,
+            refund_quota=not isinstance(exc, LLMInvalidResponseError),
+            now=now,
+        )
         _raise_http_for_llm_error(exc)
+    except Exception:
+        await _cleanup_generating_session(
+            db,
+            session_id=generating_session_id,
+            user_id=user_id,
+            refund_quota=True,
+            now=now,
+        )
+        raise
 
-    # Phase 3: short write transaction with row lock, optimistic active-session re-check & quota.
+    # Phase 3: short write transaction — verify generating session, insert Attempt #1, flip active.
     try:
-        await ensure_user_initialized(db, user_id, for_update=True)
-
-        existing_active_id = (
-            await db.execute(
-                select(TrainingSession.id)
-                .where(
-                    TrainingSession.user_id == user_id,
-                    TrainingSession.status == "active",
-                )
-                .limit(1),
+        locked_session_stmt = (
+            select(TrainingSession)
+            .where(
+                TrainingSession.id == generating_session_id,
+                TrainingSession.user_id == user_id,
             )
-        ).scalar_one_or_none()
-        if existing_active_id is not None:
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        locked_session = (await db.execute(locked_session_stmt)).scalar_one_or_none()
+        if locked_session is None or locked_session.status != "generating":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "У вас уже є активна тренувальна сесія. "
-                    "Завершіть або скасуйте її перед початком нової."
-                ),
+                detail="Стан тренувальної сесії змінився під час створення. Спробуйте ще раз.",
             )
 
-        await check_and_increment_llm_quota(
-            db,
-            user_id,
-            settings=resolved_settings,
-            today=now,
-        )
-
-        training_session = TrainingSession(
-            user_id=user_id,
-            mode=resolved_payload.mode,
-            target_topic=resolved_payload.target_topic,
-            total_exercises=total_exercises,
-            status="active",
-            created_at=now,
-        )
-        db.add(training_session)
-        await db.flush()
-
         first_attempt = Attempt(
-            session_id=training_session.id,
+            session_id=locked_session.id,
             user_id=user_id,
             word_ids=first_word_ids,
             exercise_type=first_exercise.exercise_type,
@@ -323,11 +416,9 @@ async def start_session(
             created_at=now,
         )
         db.add(first_attempt)
+        locked_session.status = "active"
         await db.flush()
         await db.commit()
-    except DailyLLMLimitExceededError:
-        await db.rollback()
-        raise
     except HTTPException:
         await db.rollback()
         raise
@@ -335,9 +426,9 @@ async def start_session(
         await db.rollback()
         raise
 
-    if training_session.total_exercises > 1:
+    if locked_session.total_exercises > 1:
         prefetcher.schedule(
-            session_id=training_session.id,
+            session_id=locked_session.id,
             user_id=user_id,
             llm_service=_resolve_prefetch_llm_service(request, llm_service),
             settings=resolved_settings,
@@ -345,14 +436,14 @@ async def start_session(
         )
 
     return SessionStartResponse(
-        session_id=training_session.id,
-        mode=training_session.mode,  # type: ignore[arg-type]
-        target_topic=training_session.target_topic,
-        total_exercises=training_session.total_exercises,
+        session_id=locked_session.id,
+        mode=locked_session.mode,  # type: ignore[arg-type]
+        target_topic=locked_session.target_topic,
+        total_exercises=locked_session.total_exercises,
         completed_exercises=0,
         current_exercise_number=1,
-        status=training_session.status,  # type: ignore[arg-type]
-        created_at=training_session.created_at,
+        status=locked_session.status,  # type: ignore[arg-type]
+        created_at=locked_session.created_at,
         attempt_id=first_attempt.id,
         used_hint=False,
         exercise=first_exercise.to_public(),
@@ -430,9 +521,16 @@ async def request_session_hint(
         for_update=True,
     )
     if training_session.status != "active":
+        session_status = training_session.status
+        await db.rollback()
+        detail = (
+            "Тренувальна сесія ще створюється. Зачекайте кілька секунд."
+            if session_status == "generating"
+            else "Підказка недоступна для завершеної або скасованої сесії."
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Підказка недоступна для завершеної або скасованої сесії.",
+            detail=detail,
         )
 
     attempts = await _load_session_attempts(
@@ -471,7 +569,7 @@ async def submit_session_answer(
     """Evaluate the user's answer, update FSRS cards with hint anti-cheat, and advance the set."""
     resolved_settings = _resolve_active_settings(request, settings)
 
-    # Phase 1: short read-only snapshot without FOR UPDATE + read-only quota pre-check.
+    # Phase 1: short snapshot + atomic 1-call quota reservation (optional read-only 2-call check).
     training_session = await _load_user_session(
         db,
         session_id=session_id,
@@ -479,10 +577,16 @@ async def submit_session_answer(
         for_update=False,
     )
     if training_session.status != "active":
+        session_status = training_session.status
         await db.rollback()
+        detail = (
+            "Тренувальна сесія ще створюється. Зачекайте кілька секунд."
+            if session_status == "generating"
+            else "Неможливо надіслати відповідь для завершеної або скасованої сесії."
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Неможливо надіслати відповідь для завершеної або скасованої сесії.",
+            detail=detail,
         )
 
     attempts = await _load_session_attempts(
@@ -522,7 +626,6 @@ async def submit_session_answer(
     needs_immediate_fallback = (
         (not is_last_exercise) and (not has_prefetched_next) and (not prefetch_in_flight)
     )
-    prechecked_calls = 2 if needs_immediate_fallback else 1
 
     current_exercise = GeneratedExercise.model_validate(current_attempt.question_payload)
     target_words = await load_attempt_target_words(
@@ -564,10 +667,18 @@ async def submit_session_answer(
         )
 
     try:
-        await ensure_llm_quota_available(
+        if needs_immediate_fallback:
+            await ensure_llm_quota_available(
+                db,
+                user_id,
+                required_calls=2,
+                settings=resolved_settings,
+                today=now,
+            )
+        await check_and_increment_llm_quota(
             db,
             user_id,
-            required_calls=prechecked_calls,
+            count=1,
             settings=resolved_settings,
             today=now,
         )
@@ -588,7 +699,22 @@ async def submit_session_answer(
             used_hint=initial_used_hint,
         )
     except LLMError as exc:
+        if not isinstance(exc, LLMInvalidResponseError):
+            await _refund_answer_quota(
+                db,
+                user_id=user_id,
+                now=now,
+                session_id=session_id,
+            )
         _raise_http_for_llm_error(exc)
+    except Exception:
+        await _refund_answer_quota(
+            db,
+            user_id=user_id,
+            now=now,
+            session_id=session_id,
+        )
+        raise
 
     next_generated: GeneratedExercise | None = None
     next_word_ids: list[int] = []
@@ -612,19 +738,6 @@ async def submit_session_answer(
         if prefetched_after_wait is not None:
             await db.commit()
         else:
-            if prechecked_calls < 2:
-                try:
-                    await ensure_llm_quota_available(
-                        db,
-                        user_id,
-                        required_calls=2,
-                        settings=resolved_settings,
-                        today=now,
-                    )
-                except DailyLLMLimitExceededError:
-                    await db.rollback()
-                    raise
-
             if user_level is None or next_exercise_type is None or next_grammar_topic is None:
                 user = (
                     await db.execute(
@@ -657,6 +770,18 @@ async def submit_session_answer(
                     previous_topics=[item.grammar_topic for item in seen_attempts],
                 )
 
+            try:
+                await check_and_increment_llm_quota(
+                    db,
+                    user_id,
+                    count=1,
+                    settings=resolved_settings,
+                    today=now,
+                )
+            except DailyLLMLimitExceededError:
+                await db.rollback()
+                raise
+
             await db.commit()
 
             try:
@@ -668,9 +793,24 @@ async def submit_session_answer(
                     selected_words=next_words,
                 )
             except LLMError as exc:
+                if not isinstance(exc, LLMInvalidResponseError):
+                    await _refund_answer_quota(
+                        db,
+                        user_id=user_id,
+                        now=now,
+                        session_id=session_id,
+                    )
                 _raise_http_for_llm_error(exc)
+            except Exception:
+                await _refund_answer_quota(
+                    db,
+                    user_id=user_id,
+                    now=now,
+                    session_id=session_id,
+                )
+                raise
 
-    # Phase 3: short write transaction with FOR UPDATE, optimistic re-check, anti-cheat & quota.
+    # Phase 3: short write transaction with FOR UPDATE, optimistic re-check, & hint anti-cheat.
     try:
         locked_session = await _load_user_session(
             db,
@@ -725,16 +865,6 @@ async def submit_session_answer(
             effective_evaluation,
             used_hint=effective_used_hint,
         )
-
-        # Atomically deduct quota (1 for final/prefetched; 2 for synchronous fallback).
-        quota_calls_to_charge = 2 if used_fallback_generation else 1
-        for _ in range(quota_calls_to_charge):
-            await check_and_increment_llm_quota(
-                db,
-                user_id,
-                settings=resolved_settings,
-                today=now,
-            )
 
         if raw_rating_inputs:
             await apply_word_ratings(
@@ -852,7 +982,14 @@ async def abandon_session(
         user_id=user_id,
         for_update=True,
     )
+    if training_session.status == "generating":
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Неможливо скасувати сесію, доки вона ще створюється.",
+        )
     if training_session.status == "completed":
+        await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Неможливо скасувати вже завершену сесію.",
@@ -880,6 +1017,7 @@ async def abandon_session(
 
 
 __all__ = [
+    "STALE_GENERATING_TTL_MINUTES",
     "get_llm_service",
     "get_session_prefetcher",
     "router",

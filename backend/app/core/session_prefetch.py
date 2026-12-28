@@ -12,11 +12,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
-from app.core.llm_service import LLMError, LLMService
+from app.core.llm_service import LLMError, LLMInvalidResponseError, LLMService
 from app.core.rate_limit import (
     DailyLLMLimitExceededError,
     check_and_increment_llm_quota,
-    ensure_llm_quota_available,
+    refund_llm_quota,
 )
 from app.core.sessions_service import (
     choose_grammar_topic,
@@ -50,6 +50,29 @@ def _should_open_task_scoped_llm(llm_service: LLMService | None) -> bool:
     return type(llm_service) is LLMService and bool(
         getattr(llm_service, "_owns_http_client", True),
     )
+
+
+async def _refund_prefetch_quota(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    now: datetime,
+    session_id: int,
+) -> None:
+    """Refund 1 reserved LLM quota call after a prefetch infrastructure/cancellation failure."""
+    try:
+        if db.in_transaction():
+            await db.rollback()
+        await refund_llm_quota(db, user_id, count=1, today=now)
+        await db.commit()
+    except Exception:
+        if db.in_transaction():
+            await db.rollback()
+        logger.warning(
+            "Failed to refund LLM quota for prefetch session %s",
+            session_id,
+            exc_info=True,
+        )
 
 
 class SessionPrefetcher:
@@ -179,8 +202,9 @@ class SessionPrefetcher:
         pending: list[asyncio.Task[None]] = []
         for task in tasks:
             if not task.done():
-                self._cancelling.add(task)
-                task.cancel()
+                if task not in self._cancelling:
+                    self._cancelling.add(task)
+                    task.cancel()
                 pending.append(task)
 
         if not pending:
@@ -215,7 +239,7 @@ class SessionPrefetcher:
         factory = self._resolve_session_factory()
         try:
             async with factory() as db:
-                # Phase 1: short read-only snapshot (no FOR UPDATE) + commit before LLM.
+                # Phase 1: short snapshot + atomic 1-call quota reservation + commit before LLM.
                 session_stmt = (
                     select(TrainingSession)
                     .where(
@@ -282,10 +306,10 @@ class SessionPrefetcher:
                 )
 
                 try:
-                    await ensure_llm_quota_available(
+                    await check_and_increment_llm_quota(
                         db,
                         user_id,
-                        required_calls=1,
+                        count=1,
                         settings=settings,
                         today=now,
                     )
@@ -321,12 +345,31 @@ class SessionPrefetcher:
                         )
                 except asyncio.CancelledError:
                     logger.debug("Prefetch LLM call cancelled for session %s", session_id)
+                    await _refund_prefetch_quota(
+                        db,
+                        user_id=user_id,
+                        now=now,
+                        session_id=session_id,
+                    )
                     raise
+                except LLMInvalidResponseError as exc:
+                    logger.warning(
+                        "Prefetch LLM call returned invalid response for session %s: %s",
+                        session_id,
+                        exc,
+                    )
+                    return
                 except LLMError as exc:
                     logger.warning(
                         "Prefetch LLM call failed for session %s: %s",
                         session_id,
                         exc,
+                    )
+                    await _refund_prefetch_quota(
+                        db,
+                        user_id=user_id,
+                        now=now,
+                        session_id=session_id,
                     )
                     return
                 except Exception:
@@ -334,6 +377,12 @@ class SessionPrefetcher:
                         "Unexpected error during prefetch LLM call for session %s",
                         session_id,
                         exc_info=True,
+                    )
+                    await _refund_prefetch_quota(
+                        db,
+                        user_id=user_id,
+                        now=now,
+                        session_id=session_id,
                     )
                     return
 
@@ -371,21 +420,6 @@ class SessionPrefetcher:
                         or len(locked_attempts) != expected_attempts_count
                     ):
                         await db.rollback()
-                        return
-
-                    try:
-                        await check_and_increment_llm_quota(
-                            db,
-                            user_id,
-                            settings=settings,
-                            today=now,
-                        )
-                    except DailyLLMLimitExceededError:
-                        await db.rollback()
-                        logger.info(
-                            "Prefetch commit skipped for session %s: quota exhausted in Phase 3",
-                            session_id,
-                        )
                         return
 
                     prefetched_attempt = Attempt(
