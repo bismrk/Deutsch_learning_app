@@ -123,6 +123,7 @@ class SessionAnswerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     user_answer: UserAnswerStr
+    attempt_id: StrictInt | None = Field(default=None, ge=1, le=2_147_483_647)
 
 
 class SessionSummary(BaseModel):

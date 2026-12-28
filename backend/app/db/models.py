@@ -424,6 +424,10 @@ class Attempt(Base):
         JSONB,
         nullable=True,
     )
+    evaluation_payload: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB,
+        nullable=True,
+    )
     youtube_topic: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from typing import Annotated, Any, NoReturn
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Request, status
+from pydantic import ValidationError
 from sqlalchemy import delete, exists, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -51,7 +52,7 @@ from app.core.sessions_service import (
 from app.db.base import get_db
 from app.db.models import Attempt, TrainingSession, User
 from app.db.users import ensure_user_initialized
-from app.schemas.exercises import ExerciseType, GeneratedExercise
+from app.schemas.exercises import ExerciseEvaluation, ExerciseType, GeneratedExercise
 from app.schemas.sessions import (
     ActiveSessionResponse,
     SessionAbandonResponse,
@@ -164,6 +165,74 @@ def _find_next_unfinished_attempt(
         if attempt.id > after_attempt_id and attempt.user_answer is None:
             return attempt
     return None
+
+
+def _build_idempotent_answer_response(
+    *,
+    training_session: TrainingSession,
+    attempts: Sequence[Attempt],
+    attempt: Attempt,
+) -> SessionAnswerResponse:
+    """Reconstruct ``SessionAnswerResponse`` for an already evaluated attempt."""
+    if attempt.evaluation_payload is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Результат перевірки цієї вправи недоступний для повторного відтворення.",
+        )
+
+    try:
+        evaluation = ExerciseEvaluation.model_validate(attempt.evaluation_payload)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Збережений результат перевірки вправи пошкоджений або несумісний.",
+        ) from exc
+
+    completed_attempts = [item for item in attempts if item.user_answer is not None]
+    completed_up_to_count = sum(1 for item in completed_attempts if item.id <= attempt.id)
+    next_attempt = next((item for item in attempts if item.id > attempt.id), None)
+
+    is_final_completed_attempt = training_session.status == "completed" and (
+        next_attempt is None
+        or (
+            bool(completed_attempts)
+            and attempt.id == completed_attempts[-1].id
+            and completed_up_to_count >= training_session.total_exercises
+        )
+    )
+    if is_final_completed_attempt:
+        return SessionAnswerResponse(
+            session_id=training_session.id,
+            attempt_id=attempt.id,
+            status="completed",
+            completed_exercises=len(completed_attempts),
+            total_exercises=training_session.total_exercises,
+            used_hint=bool(attempt.used_hint),
+            evaluation=evaluation,
+            next_attempt_id=None,
+            next_exercise=None,
+            summary=build_session_summary(completed_attempts),
+        )
+
+    if next_attempt is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Стан тренувальної сесії неузгоджений. Оновіть поточну вправу.",
+        )
+
+    next_exercise_model = GeneratedExercise.model_validate(next_attempt.question_payload)
+    return SessionAnswerResponse(
+        session_id=training_session.id,
+        attempt_id=attempt.id,
+        status="active",
+        completed_exercises=completed_up_to_count,
+        total_exercises=training_session.total_exercises,
+        used_hint=bool(attempt.used_hint),
+        evaluation=evaluation,
+        next_attempt_id=next_attempt.id,
+        next_exercise=next_exercise_model.to_public(),
+        summary=None,
+    )
 
 
 def _resolve_prefetch_llm_service(
@@ -412,6 +481,7 @@ async def start_session(
             is_correct=None,
             grammar_score=None,
             fsrs_ratings=None,
+            evaluation_payload=None,
             youtube_topic=None,
             created_at=now,
         )
@@ -569,20 +639,20 @@ async def submit_session_answer(
     """Evaluate the user's answer, update FSRS cards with hint anti-cheat, and advance the set."""
     resolved_settings = _resolve_active_settings(request, settings)
 
-    # Phase 1: short snapshot + atomic 1-call quota reservation (optional read-only 2-call check).
+    # Phase 1: short snapshot + idempotent replay check + atomic 1-call quota reservation.
     training_session = await _load_user_session(
         db,
         session_id=session_id,
         user_id=user_id,
         for_update=False,
     )
-    if training_session.status != "active":
+    if training_session.status not in ("active", "completed"):
         session_status = training_session.status
         await db.rollback()
         detail = (
             "Тренувальна сесія ще створюється. Зачекайте кілька секунд."
             if session_status == "generating"
-            else "Неможливо надіслати відповідь для завершеної або скасованої сесії."
+            else "Неможливо надіслати відповідь для скасованої сесії."
         )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -596,12 +666,88 @@ async def submit_session_answer(
         for_update=False,
     )
     current_attempt = _find_current_unfinished_attempt(attempts)
-    if current_attempt is None:
+
+    if payload.attempt_id is not None:
+        target_attempt = next(
+            (attempt for attempt in attempts if attempt.id == payload.attempt_id),
+            None,
+        )
+        if target_attempt is None:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Зазначену вправу не знайдено в межах цієї тренувальної сесії.",
+            )
+        if target_attempt.user_answer is not None:
+            if (
+                target_attempt.user_answer == payload.user_answer
+                and target_attempt.evaluation_payload is not None
+            ):
+                try:
+                    replay_response = _build_idempotent_answer_response(
+                        training_session=training_session,
+                        attempts=attempts,
+                        attempt=target_attempt,
+                    )
+                except HTTPException:
+                    await db.rollback()
+                    raise
+                await db.rollback()
+                return replay_response
+            detail = (
+                "На цю вправу вже надіслано іншу відповідь."
+                if target_attempt.user_answer != payload.user_answer
+                else "Результат перевірки цієї вправи недоступний для повторного відтворення."
+            )
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=detail,
+            )
+        if training_session.status != "active":
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Неможливо надіслати відповідь для завершеної сесії.",
+            )
+        if current_attempt is None or target_attempt.id != current_attempt.id:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Зазначена вправа ще не є поточною активною вправою сесії.",
+            )
+    elif training_session.status == "completed":
+        completed_attempts = [attempt for attempt in attempts if attempt.user_answer is not None]
+        last_answered = completed_attempts[-1] if completed_attempts else None
+        if (
+            last_answered is not None
+            and last_answered.user_answer == payload.user_answer
+            and last_answered.evaluation_payload is not None
+        ):
+            try:
+                replay_response = _build_idempotent_answer_response(
+                    training_session=training_session,
+                    attempts=attempts,
+                    attempt=last_answered,
+                )
+            except HTTPException:
+                await db.rollback()
+                raise
+            await db.rollback()
+            return replay_response
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Неможливо надіслати відповідь для завершеної сесії.",
+        )
+    elif current_attempt is None:
         await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="У сесії відсутня поточна незавершена вправа.",
         )
+
+    assert current_attempt is not None
 
     expected_attempt_id = current_attempt.id
     expected_attempt_word_ids = list(current_attempt.word_ids)
@@ -731,12 +877,18 @@ async def submit_session_answer(
             user_id=user_id,
             for_update=False,
         )
+        refreshed_target = next(
+            (item for item in refreshed_attempts if item.id == expected_attempt_id),
+            None,
+        )
         prefetched_after_wait = _find_next_unfinished_attempt(
             refreshed_attempts,
             after_attempt_id=expected_attempt_id,
         )
-        if prefetched_after_wait is not None:
-            await db.commit()
+        if prefetched_after_wait is not None or (
+            refreshed_target is not None and refreshed_target.user_answer is not None
+        ):
+            await db.rollback()
         else:
             if user_level is None or next_exercise_type is None or next_grammar_topic is None:
                 user = (
@@ -818,10 +970,15 @@ async def submit_session_answer(
             user_id=user_id,
             for_update=True,
         )
-        if locked_session.status != "active":
+        if locked_session.status not in ("active", "completed"):
+            detail = (
+                "Тренувальна сесія ще створюється. Зачекайте кілька секунд."
+                if locked_session.status == "generating"
+                else "Неможливо надіслати відповідь для скасованої сесії."
+            )
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Неможливо надіслати відповідь для завершеної або скасованої сесії.",
+                detail=detail,
             )
 
         locked_attempts = await _load_session_attempts(
@@ -830,6 +987,39 @@ async def submit_session_answer(
             user_id=user_id,
             for_update=True,
         )
+        locked_target_attempt = next(
+            (attempt for attempt in locked_attempts if attempt.id == expected_attempt_id),
+            None,
+        )
+        if locked_target_attempt is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Поточну вправу вже оброблено або стан сесії змінився.",
+            )
+
+        if locked_target_attempt.user_answer is not None:
+            if (
+                locked_target_attempt.user_answer == payload.user_answer
+                and locked_target_attempt.evaluation_payload is not None
+            ):
+                replay_response = _build_idempotent_answer_response(
+                    training_session=locked_session,
+                    attempts=locked_attempts,
+                    attempt=locked_target_attempt,
+                )
+                await db.rollback()
+                return replay_response
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Поточну вправу вже оброблено або стан сесії змінився.",
+            )
+
+        if locked_session.status != "active":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Неможливо надіслати відповідь для завершеної сесії.",
+            )
+
         locked_current_attempt = _find_current_unfinished_attempt(locked_attempts)
         locked_completed_before = [
             attempt for attempt in locked_attempts if attempt.user_answer is not None
@@ -882,6 +1072,7 @@ async def submit_session_answer(
         locked_current_attempt.fsrs_ratings = [
             item.model_dump() for item in effective_evaluation.word_ratings
         ]
+        locked_current_attempt.evaluation_payload = effective_evaluation.model_dump()
         locked_current_attempt.youtube_topic = effective_evaluation.youtube_topic
         await db.flush()
 
