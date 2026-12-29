@@ -30,6 +30,7 @@ _VALID_ORM_STATES = frozenset(
 MIN_RATING = int(Rating.Again)
 MAX_RATING = int(Rating.Easy)
 HINT_MAX_RATING = int(Rating.Hard)
+MAX_REVIEW_DURATION_MS = 3_600_000
 
 _PG_INT32_MAX = 2_147_483_647
 
@@ -118,6 +119,28 @@ def _validate_review_source(source: object) -> ReviewSource:
             f"source must be one of {sorted(VALID_REVIEW_SOURCES)}, got {source!r}",
         )
     return source  # type: ignore[return-value]
+
+
+def _validate_optional_attempt_id(attempt_id: object) -> int | None:
+    if attempt_id is None:
+        return None
+    validated = _validate_int_not_bool(attempt_id, field_name="attempt_id")
+    if validated < 1 or validated > _PG_INT32_MAX:
+        raise ValueError(
+            f"attempt_id must be between 1 and {_PG_INT32_MAX}, got {validated}",
+        )
+    return validated
+
+
+def _validate_optional_duration_ms(duration_ms: object) -> int | None:
+    if duration_ms is None:
+        return None
+    validated = _validate_int_not_bool(duration_ms, field_name="duration_ms")
+    if validated < 0 or validated > MAX_REVIEW_DURATION_MS:
+        raise ValueError(
+            f"duration_ms must be between 0 and {MAX_REVIEW_DURATION_MS}, got {validated}",
+        )
+    return validated
 
 
 def apply_hint_anticheat(rating: int | Rating, *, used_hint: bool = False) -> Rating:
@@ -481,18 +504,22 @@ async def apply_word_ratings(
     *,
     used_hint: bool = False,
     source: ReviewSource = "session",
+    attempt_id: int | None = None,
+    duration_ms: int | None = None,
     now: datetime | None = None,
     scheduler: Scheduler | None = None,
 ) -> list[WordRatingResult]:
     """Apply FSRS ratings to a batch of words owned by ``user_id`` and log each review.
 
-    Validates ``source``, all ratings, and ``now`` before touching the database. Strictly
-    filters ``UserWordFSRS`` rows by ``user_id`` so foreign or non-existent ``word_id``
-    values never modify another user's cards or write ``ReviewLog`` rows. Flushes updated
-    cards and new ``ReviewLog`` rows together without committing so the caller retains full
-    transactional control.
+    Validates ``source``, ``attempt_id``, ``duration_ms``, all ratings, and ``now`` before
+    touching the database. Strictly filters ``UserWordFSRS`` rows by ``user_id`` so foreign
+    or non-existent ``word_id`` values never modify another user's cards or write
+    ``ReviewLog`` rows. Flushes updated cards and new ``ReviewLog`` rows together without
+    committing so the caller retains full transactional control.
     """
     validated_source = _validate_review_source(source)
+    validated_attempt_id = _validate_optional_attempt_id(attempt_id)
+    validated_duration_ms = _validate_optional_duration_ms(duration_ms)
     now_utc = _resolve_now_utc(now)
     validated_entries = _normalize_ratings_batch(ratings, used_hint=used_hint)
     if not validated_entries:
@@ -537,6 +564,8 @@ async def apply_word_ratings(
             ReviewLog(
                 user_id=user_id,
                 word_id=card_row.word_id,
+                attempt_id=validated_attempt_id,
+                duration_ms=validated_duration_ms,
                 rating=int(effective_rating),
                 source=validated_source,
                 state_before=state_before,
@@ -631,6 +660,7 @@ __all__ = [
     "CARD_STATE_REVIEW",
     "HINT_MAX_RATING",
     "MAX_RATING",
+    "MAX_REVIEW_DURATION_MS",
     "MIN_RATING",
     "VALID_REVIEW_SOURCES",
     "PriorityTier",

@@ -1063,6 +1063,7 @@ async def submit_session_answer(
                 raw_rating_inputs,
                 used_hint=effective_used_hint,
                 source="session",
+                attempt_id=locked_current_attempt.id,
                 now=now,
             )
 

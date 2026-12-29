@@ -284,6 +284,10 @@ class ReviewLog(Base):
         CheckConstraint("source IN ('cards', 'session')", name="source_valid"),
         CheckConstraint("state_before >= 0 AND state_before <= 3", name="state_before_range"),
         CheckConstraint("state_after >= 0 AND state_after <= 3", name="state_after_range"),
+        CheckConstraint(
+            "duration_ms IS NULL OR (duration_ms >= 0 AND duration_ms <= 3600000)",
+            name="duration_ms_range",
+        ),
         Index("ix_review_log_user_id_reviewed_at_desc", "user_id", desc("reviewed_at")),
         Index(
             "ix_review_log_user_id_word_id_reviewed_at",
@@ -291,6 +295,7 @@ class ReviewLog(Base):
             "word_id",
             "reviewed_at",
         ),
+        Index("ix_review_log_attempt_id", "attempt_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -304,6 +309,12 @@ class ReviewLog(Base):
         ForeignKey("words.id", ondelete="CASCADE"),
         nullable=False,
     )
+    attempt_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("attempts.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     rating: Mapped[int] = mapped_column(Integer, nullable=False)
     source: Mapped[str] = mapped_column(String(16), nullable=False)
     state_before: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -317,6 +328,7 @@ class ReviewLog(Base):
 
     user: Mapped["User"] = relationship(back_populates="review_logs")
     word: Mapped["Word"] = relationship(back_populates="review_logs")
+    attempt: Mapped["Attempt | None"] = relationship(back_populates="review_logs")
 
 
 class TrainingSession(Base):
@@ -438,6 +450,10 @@ class Attempt(Base):
 
     session: Mapped["TrainingSession"] = relationship(back_populates="attempts")
     user: Mapped["User"] = relationship(back_populates="attempts")
+    review_logs: Mapped[list["ReviewLog"]] = relationship(
+        back_populates="attempt",
+        passive_deletes=True,
+    )
 
 
 class WeeklySnapshot(Base):

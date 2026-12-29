@@ -489,6 +489,7 @@ async def review_user_card(
     rating: int,
     *,
     now: datetime,
+    duration_ms: int | None = None,
 ) -> CardReviewResponse:
     """Apply an FSRS review rating (1–4) to a card owned by ``user_id`` and commit."""
     now_utc = _ensure_utc(now, field_name="now")
@@ -501,6 +502,7 @@ async def review_user_card(
         [WordRatingInput(word_id=word_id, rating=rating)],
         used_hint=False,
         source="cards",
+        duration_ms=duration_ms,
         now=now_utc,
     )
     if not results:

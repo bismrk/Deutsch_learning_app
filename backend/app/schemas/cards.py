@@ -76,6 +76,7 @@ class CardReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     rating: StrictInt = Field(ge=MIN_FSRS_RATING, le=MAX_FSRS_RATING)
+    duration_ms: StrictInt | None = Field(default=None, ge=0, le=3_600_000)
 
 
 class CardReviewResponse(BaseModel):

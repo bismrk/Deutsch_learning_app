@@ -82,6 +82,7 @@ async def submit_card_review(
             word_id,
             payload.rating,
             now=now,
+            duration_ms=payload.duration_ms,
         )
     except CardNotFoundError as exc:
         raise HTTPException(
