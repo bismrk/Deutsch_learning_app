@@ -84,7 +84,7 @@ function AppShell() {
             data-tab="stats"
             hidden={activeTab !== "stats"}
           >
-            <StatsPage />
+            <StatsPage isActive={activeTab === "stats"} />
           </div>
         ) : null}
         {visitedTabs.has("cards") ? (
@@ -94,6 +94,7 @@ function AppShell() {
             hidden={activeTab !== "cards"}
           >
             <CardsPage
+              isActive={activeTab === "cards"}
               onNavigateToDictionary={() => handleSelectTab("dictionary")}
             />
           </div>
@@ -104,7 +105,7 @@ function AppShell() {
             data-tab="dictionary"
             hidden={activeTab !== "dictionary"}
           >
-            <DictionaryPage />
+            <DictionaryPage isActive={activeTab === "dictionary"} />
           </div>
         ) : null}
         {visitedTabs.has("settings") ? (

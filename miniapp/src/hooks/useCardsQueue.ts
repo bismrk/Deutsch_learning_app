@@ -11,6 +11,7 @@ import type {
   GetNextCardParams,
   NextCardResponse,
 } from "../api/types";
+import { useActiveRefresh } from "./useActiveRefresh";
 
 export type CardsLoadStatus = "loading" | "error" | "ready";
 export type CardSide = "front" | "back";
@@ -42,6 +43,7 @@ function writeStoredBoolean(key: string, enabled: boolean): void {
 }
 
 export interface UseCardsQueueOptions {
+  isActive?: boolean;
   loadCategories?: () => Promise<CardCategoriesResponse>;
   loadNextCard?: (params?: GetNextCardParams) => Promise<NextCardResponse>;
   submitReview?: (
@@ -69,7 +71,7 @@ export interface UseCardsQueueResult {
   inputHint: string | null;
   isSubmittingReview: boolean;
   reviewError: string | null;
-  fetchCategories: () => Promise<void>;
+  fetchCategories: (options?: { silent?: boolean }) => Promise<void>;
   retryCard: () => Promise<void>;
   selectCategory: (item: CardCategorySummary) => void;
   backToCategories: () => void;
@@ -85,7 +87,12 @@ export interface UseCardsQueueResult {
 export function useCardsQueue(
   options: UseCardsQueueOptions = {},
 ): UseCardsQueueResult {
-  const { loadCategories, loadNextCard, submitReview } = options;
+  const {
+    isActive = true,
+    loadCategories,
+    loadNextCard,
+    submitReview,
+  } = options;
 
   const [categoriesStatus, setCategoriesStatus] =
     useState<CardsLoadStatus>("loading");
@@ -125,38 +132,55 @@ export function useCardsQueue(
   const trainingSessionIdRef = useRef(0);
   const isSubmittingReviewRef = useRef(false);
   const lastLoadParamsRef = useRef<GetNextCardParams | undefined>(undefined);
+  const categoriesResponseRef = useRef<CardCategoriesResponse | null>(null);
+  categoriesResponseRef.current = categoriesResponse;
+  const selectedCategoryRef = useRef<CardCategory | null>(null);
+  selectedCategoryRef.current = selectedCategory;
 
-  const fetchCategories = useCallback(async () => {
-    const currentRequestId = ++categoriesRequestIdRef.current;
-    setCategoriesStatus("loading");
-    setCategoriesError(null);
+  const fetchCategories = useCallback(
+    async (fetchOptions?: { silent?: boolean }) => {
+      const isSilent =
+        Boolean(fetchOptions?.silent) && categoriesResponseRef.current !== null;
+      const currentRequestId = ++categoriesRequestIdRef.current;
 
-    try {
-      const fetcher = loadCategories ?? (() => apiClient.getCardCategories());
-      const data = await fetcher();
-      if (
-        !isMountedRef.current ||
-        categoriesRequestIdRef.current !== currentRequestId
-      ) {
-        return;
+      if (!isSilent) {
+        setCategoriesStatus("loading");
+        setCategoriesError(null);
       }
-      setCategoriesResponse(data);
-      setCategoriesStatus("ready");
-    } catch (error: unknown) {
-      if (
-        !isMountedRef.current ||
-        categoriesRequestIdRef.current !== currentRequestId
-      ) {
-        return;
+
+      try {
+        const fetcher = loadCategories ?? (() => apiClient.getCardCategories());
+        const data = await fetcher();
+        if (
+          !isMountedRef.current ||
+          categoriesRequestIdRef.current !== currentRequestId
+        ) {
+          return;
+        }
+        categoriesResponseRef.current = data;
+        setCategoriesResponse(data);
+        setCategoriesError(null);
+        setCategoriesStatus("ready");
+      } catch (error: unknown) {
+        if (
+          !isMountedRef.current ||
+          categoriesRequestIdRef.current !== currentRequestId
+        ) {
+          return;
+        }
+        if (isSilent) {
+          return;
+        }
+        const message =
+          error instanceof ApiError
+            ? error.message
+            : "Не вдалося завантажити категорії слів. Перевірте з'єднання і спробуйте ще раз.";
+        setCategoriesError(message);
+        setCategoriesStatus("error");
       }
-      const message =
-        error instanceof ApiError
-          ? error.message
-          : "Не вдалося завантажити категорії слів. Перевірте з'єднання і спробуйте ще раз.";
-      setCategoriesError(message);
-      setCategoriesStatus("error");
-    }
-  }, [loadCategories]);
+    },
+    [loadCategories],
+  );
 
   const fetchCard = useCallback(
     async (params: GetNextCardParams) => {
@@ -216,6 +240,15 @@ export function useCardsQueue(
     };
   }, [fetchCategories]);
 
+  const handleActiveRefresh = useCallback(() => {
+    if (selectedCategoryRef.current !== null) {
+      return;
+    }
+    void fetchCategories({ silent: true });
+  }, [fetchCategories]);
+
+  useActiveRefresh(isActive, handleActiveRefresh);
+
   const togglePartizipMode = useCallback(() => {
     setPartizipMode((prev) => {
       const next = !prev;
@@ -240,6 +273,7 @@ export function useCardsQueue(
       categoriesRequestIdRef.current += 1;
       trainingSessionIdRef.current += 1;
       isSubmittingReviewRef.current = false;
+      selectedCategoryRef.current = item.category;
       setIsSubmittingReview(false);
       setSelectedCategory(item.category);
       setSelectedCategoryLabel(item.label_ua);
@@ -260,6 +294,7 @@ export function useCardsQueue(
     cardRequestIdRef.current += 1;
     trainingSessionIdRef.current += 1;
     isSubmittingReviewRef.current = false;
+    selectedCategoryRef.current = null;
     setIsSubmittingReview(false);
     setSelectedCategory(null);
     setSelectedCategoryLabel(null);

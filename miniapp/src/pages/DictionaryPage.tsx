@@ -14,6 +14,7 @@ import type {
   WordItem,
   WordListResponse,
 } from "../api/types";
+import { useActiveRefresh } from "../hooks/useActiveRefresh";
 
 type ListLoadStatus = "loading" | "error" | "success";
 
@@ -113,6 +114,7 @@ export function formatSyncSheetsError(error: unknown): string {
 }
 
 export interface DictionaryPageProps {
+  isActive?: boolean;
   loadWords?: (params?: GetWordsParams) => Promise<WordListResponse>;
   importWords?: (text: string) => Promise<WordImportResponse>;
   syncSheets?: () => Promise<WordImportResponse>;
@@ -121,6 +123,7 @@ export interface DictionaryPageProps {
 }
 
 export function DictionaryPage({
+  isActive = true,
   loadWords,
   importWords,
   syncSheets,
@@ -165,6 +168,9 @@ export function DictionaryPage({
   const isMountedRef = useRef(true);
   const requestIdRef = useRef(0);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statusRef = useRef<ListLoadStatus>(status);
+  statusRef.current = status;
+  const isLoadingMoreRef = useRef(false);
   const isImportingRef = useRef(false);
   const isSyncingRef = useRef(false);
   const isEnrichingRef = useRef(false);
@@ -173,14 +179,25 @@ export function DictionaryPage({
   const deletingWordIdRef = useRef<number | null>(null);
 
   const fetchWords = useCallback(
-    async (searchQuery: string, options?: { appendOffset?: number }) => {
+    async (
+      searchQuery: string,
+      options?: { appendOffset?: number; silent?: boolean },
+    ) => {
       const appendOffset = options?.appendOffset;
       const isAppending = appendOffset !== undefined && appendOffset > 0;
+      const isSilent =
+        !isAppending &&
+        Boolean(options?.silent) &&
+        statusRef.current === "success";
       const currentRequestId = ++requestIdRef.current;
 
       if (isAppending) {
+        isLoadingMoreRef.current = true;
         setIsLoadingMore(true);
-      } else {
+      } else if (!isSilent) {
+        isLoadingMoreRef.current = false;
+        setIsLoadingMore(false);
+        statusRef.current = "loading";
         setStatus("loading");
         setLoadError(null);
       }
@@ -209,13 +226,19 @@ export function DictionaryPage({
             const nextItems = response.items.filter((item) => !seenIds.has(item.id));
             return [...prev, ...nextItems];
           });
+          isLoadingMoreRef.current = false;
           setIsLoadingMore(false);
         } else {
           setWords(response.items);
+          setLoadError(null);
+          statusRef.current = "success";
           setStatus("success");
         }
       } catch (error: unknown) {
         if (!isMountedRef.current || requestIdRef.current !== currentRequestId) {
+          return;
+        }
+        if (isSilent) {
           return;
         }
         const message =
@@ -223,10 +246,12 @@ export function DictionaryPage({
             ? error.message
             : "Не вдалося завантажити словник. Перевірте з'єднання і спробуйте ще раз.";
         if (isAppending) {
+          isLoadingMoreRef.current = false;
           setIsLoadingMore(false);
           setDeleteFeedback({ kind: "error", text: message });
         } else {
           setLoadError(message);
+          statusRef.current = "error";
           setStatus("error");
         }
       }
@@ -249,6 +274,21 @@ export function DictionaryPage({
   useEffect(() => {
     void fetchWords(appliedSearch);
   }, [appliedSearch, fetchWords]);
+
+  const handleActiveRefresh = useCallback(() => {
+    if (
+      isImportingRef.current ||
+      isSyncingRef.current ||
+      isEnrichingRef.current ||
+      deletingWordIdRef.current !== null ||
+      isLoadingMoreRef.current
+    ) {
+      return;
+    }
+    void fetchWords(appliedSearchRef.current, { silent: true });
+  }, [fetchWords]);
+
+  useActiveRefresh(isActive, handleActiveRefresh);
 
   const cancelPendingSearchDebounce = () => {
     if (debounceTimerRef.current !== null) {

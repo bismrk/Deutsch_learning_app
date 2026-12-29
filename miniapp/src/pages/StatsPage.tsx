@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiClient, ApiError } from "../api/client";
 import type { RadarAxis, RadarStatsResponse, WeakTopicItem } from "../api/types";
 import { RadarChart } from "../components/RadarChart";
+import { useActiveRefresh } from "../hooks/useActiveRefresh";
 import { getTelegramWebApp, type TelegramWebApp } from "../telegram";
 
 type StatsLoadStatus = "loading" | "error" | "success";
@@ -92,44 +93,59 @@ function AxisCard({ axis }: { axis: RadarAxis }) {
 }
 
 export interface StatsPageProps {
+  isActive?: boolean;
   loadRadarStats?: () => Promise<RadarStatsResponse>;
 }
 
-export function StatsPage({ loadRadarStats }: StatsPageProps) {
+export function StatsPage({ isActive = true, loadRadarStats }: StatsPageProps) {
   const [status, setStatus] = useState<StatsLoadStatus>("loading");
   const [data, setData] = useState<RadarStatsResponse | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const isMountedRef = useRef(true);
   const requestIdRef = useRef(0);
+  const dataRef = useRef<RadarStatsResponse | null>(null);
+  dataRef.current = data;
 
-  const fetchStats = useCallback(async () => {
-    const currentRequestId = ++requestIdRef.current;
-    setStatus("loading");
-    setErrorMessage(null);
+  const fetchStats = useCallback(
+    async (options?: { silent?: boolean }) => {
+      const isSilent = Boolean(options?.silent) && dataRef.current !== null;
+      const currentRequestId = ++requestIdRef.current;
 
-    try {
-      const fetcher = loadRadarStats ?? (() => apiClient.getRadarStats());
-      const response = await fetcher();
-      if (!isMountedRef.current || requestIdRef.current !== currentRequestId) {
-        return;
+      if (!isSilent) {
+        setStatus("loading");
+        setErrorMessage(null);
       }
-      setData(response);
-      setStatus("success");
-    } catch (error: unknown) {
-      if (!isMountedRef.current || requestIdRef.current !== currentRequestId) {
-        return;
+
+      try {
+        const fetcher = loadRadarStats ?? (() => apiClient.getRadarStats());
+        const response = await fetcher();
+        if (!isMountedRef.current || requestIdRef.current !== currentRequestId) {
+          return;
+        }
+        dataRef.current = response;
+        setData(response);
+        setErrorMessage(null);
+        setStatus("success");
+      } catch (error: unknown) {
+        if (!isMountedRef.current || requestIdRef.current !== currentRequestId) {
+          return;
+        }
+        if (isSilent) {
+          return;
+        }
+        if (error instanceof ApiError) {
+          setErrorMessage(error.message);
+        } else {
+          setErrorMessage(
+            "Не вдалося завантажити статистику. Перевірте з'єднання і спробуйте ще раз.",
+          );
+        }
+        setStatus("error");
       }
-      if (error instanceof ApiError) {
-        setErrorMessage(error.message);
-      } else {
-        setErrorMessage(
-          "Не вдалося завантажити статистику. Перевірте з'єднання і спробуйте ще раз.",
-        );
-      }
-      setStatus("error");
-    }
-  }, [loadRadarStats]);
+    },
+    [loadRadarStats],
+  );
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -140,6 +156,12 @@ export function StatsPage({ loadRadarStats }: StatsPageProps) {
       requestIdRef.current += 1;
     };
   }, [fetchStats]);
+
+  const handleActiveRefresh = useCallback(() => {
+    void fetchStats({ silent: true });
+  }, [fetchStats]);
+
+  useActiveRefresh(isActive, handleActiveRefresh);
 
   if (status === "loading") {
     return (

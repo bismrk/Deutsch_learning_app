@@ -17,6 +17,7 @@ import {
 export { ENGLISH_MODE_STORAGE_KEY, PARTIZIP_MODE_STORAGE_KEY };
 
 export interface CardsPageProps {
+  isActive?: boolean;
   onNavigateToDictionary?: () => void;
   loadCategories?: () => Promise<CardCategoriesResponse>;
   loadNextCard?: (params?: GetNextCardParams) => Promise<NextCardResponse>;
@@ -44,6 +45,7 @@ function TrainingNavBar({
 }
 
 export function CardsPage({
+  isActive = true,
   onNavigateToDictionary,
   loadCategories,
   loadNextCard,
@@ -79,6 +81,7 @@ export function CardsPage({
     startPracticeAhead,
     selectRating,
   } = useCardsQueue({
+    isActive,
     loadCategories,
     loadNextCard,
     submitReview,
