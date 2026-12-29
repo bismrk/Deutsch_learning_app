@@ -45,6 +45,13 @@ function makeJsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function setDocumentVisibility(state: DocumentVisibilityState): void {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: state,
+  });
+}
+
 const ZERO_STATS: RadarStatsResponse = {
   axes: [
     { axis: "vocab", label_ua: "Словник", score: 0, status: "active" },
@@ -124,6 +131,7 @@ describe("StatsPage", () => {
 
   afterEach(() => {
     cleanup();
+    setDocumentVisibility("visible");
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     window.localStorage.clear();
@@ -442,5 +450,274 @@ describe("StatsPage", () => {
     expect(formatAttemptsCount(14)).toBe("14 спроб");
     expect(formatAttemptsCount(21)).toBe("21 спроба");
     expect(formatAttemptsCount(23)).toBe("23 спроби");
+  });
+
+  it("fetches once on mount and silently refreshes scores without skeleton on isActive false -> true", async () => {
+    let resolveSecond!: (value: RadarStatsResponse) => void;
+    const updatedStats: RadarStatsResponse = {
+      ...POPULATED_STATS,
+      axes: POPULATED_STATS.axes.map((axis) =>
+        axis.axis === "vocab" ? { ...axis, score: 88 } : axis,
+      ),
+    };
+
+    const loadRadarStats = vi
+      .fn<() => Promise<RadarStatsResponse>>()
+      .mockResolvedValueOnce(POPULATED_STATS)
+      .mockImplementationOnce(
+        () =>
+          new Promise<RadarStatsResponse>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    const { rerender } = render(
+      <ThemeProvider>
+        <StatsPage isActive={true} loadRadarStats={loadRadarStats} />
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("72")).toBeTruthy();
+    });
+    expect(loadRadarStats).toHaveBeenCalledTimes(1);
+
+    // Deactivate -> no fetch
+    rerender(
+      <ThemeProvider>
+        <StatsPage isActive={false} loadRadarStats={loadRadarStats} />
+      </ThemeProvider>,
+    );
+    expect(loadRadarStats).toHaveBeenCalledTimes(1);
+
+    // Reactivate -> silent refresh starts WITHOUT loading skeleton
+    rerender(
+      <ThemeProvider>
+        <StatsPage isActive={true} loadRadarStats={loadRadarStats} />
+      </ThemeProvider>,
+    );
+    expect(loadRadarStats).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("Завантажуємо вашу статистику…")).toBeNull();
+    expect(screen.getByTestId("radar-canvas")).toBeTruthy();
+    expect(screen.getByText("72")).toBeTruthy();
+
+    resolveSecond(updatedStats);
+    await waitFor(() => {
+      expect(screen.getByText("88")).toBeTruthy();
+    });
+    expect(loadRadarStats).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes on visibilitychange only when visible and isActive === true, and removes listener on unmount", async () => {
+    const addSpy = vi.spyOn(document, "addEventListener");
+    const removeSpy = vi.spyOn(document, "removeEventListener");
+
+    const refreshedStats: RadarStatsResponse = {
+      ...POPULATED_STATS,
+      axes: POPULATED_STATS.axes.map((axis) =>
+        axis.axis === "grammar" ? { ...axis, score: 81 } : axis,
+      ),
+    };
+
+    const loadRadarStats = vi
+      .fn<() => Promise<RadarStatsResponse>>()
+      .mockResolvedValueOnce(POPULATED_STATS)
+      .mockResolvedValueOnce(refreshedStats);
+
+    setDocumentVisibility("visible");
+    const { rerender, unmount } = render(
+      <ThemeProvider>
+        <StatsPage isActive={true} loadRadarStats={loadRadarStats} />
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("58")).toBeTruthy();
+    });
+    expect(loadRadarStats).toHaveBeenCalledTimes(1);
+
+    // hidden -> no refresh
+    setDocumentVisibility("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(loadRadarStats).toHaveBeenCalledTimes(1);
+
+    // visible while active -> silent refresh
+    setDocumentVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => {
+      expect(screen.getByText("81")).toBeTruthy();
+    });
+    expect(loadRadarStats).toHaveBeenCalledTimes(2);
+
+    // Inactive -> listener removed, visible event ignored
+    rerender(
+      <ThemeProvider>
+        <StatsPage isActive={false} loadRadarStats={loadRadarStats} />
+      </ThemeProvider>,
+    );
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(loadRadarStats).toHaveBeenCalledTimes(2);
+
+    // Unmount -> all visibilitychange listeners removed
+    unmount();
+    const added = addSpy.mock.calls.filter(([e]) => e === "visibilitychange").length;
+    const removed = removeSpy.mock.calls.filter(([e]) => e === "visibilitychange").length;
+    expect(removed).toBe(added);
+  });
+
+  it("keeps already loaded radar on transient silent refresh errors (network, 5xx, 401)", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeJsonResponse(POPULATED_STATS))
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(makeJsonResponse({ detail: "Server error" }, 500))
+      .mockResolvedValueOnce(makeJsonResponse({ detail: "Unauthorized" }, 401));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { rerender } = render(
+      <ThemeProvider>
+        <StatsPage isActive={true} />
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("72")).toBeTruthy();
+    });
+
+    for (let i = 0; i < 3; i += 1) {
+      rerender(
+        <ThemeProvider>
+          <StatsPage isActive={false} />
+        </ThemeProvider>,
+      );
+      rerender(
+        <ThemeProvider>
+          <StatsPage isActive={true} />
+        </ThemeProvider>,
+      );
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(i + 2);
+      });
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByTestId("radar-canvas")).toBeTruthy();
+      expect(screen.getByText("72")).toBeTruthy();
+    }
+  });
+
+  it("performs visible auto-recovery retry when data === null (after previous error)", async () => {
+    let resolveRecovery!: (value: RadarStatsResponse) => void;
+    const loadRadarStats = vi
+      .fn<() => Promise<RadarStatsResponse>>()
+      .mockRejectedValueOnce(new TypeError("Offline"))
+      .mockImplementationOnce(
+        () =>
+          new Promise<RadarStatsResponse>((resolve) => {
+            resolveRecovery = resolve;
+          }),
+      );
+
+    const { rerender } = render(
+      <ThemeProvider>
+        <StatsPage isActive={true} loadRadarStats={loadRadarStats} />
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+
+    rerender(
+      <ThemeProvider>
+        <StatsPage isActive={false} loadRadarStats={loadRadarStats} />
+      </ThemeProvider>,
+    );
+    rerender(
+      <ThemeProvider>
+        <StatsPage isActive={true} loadRadarStats={loadRadarStats} />
+      </ThemeProvider>,
+    );
+
+    // Visible loading state shown when recovering from data === null
+    expect(screen.getByText("Завантажуємо вашу статистику…")).toBeTruthy();
+
+    resolveRecovery(POPULATED_STATS);
+    await waitFor(() => {
+      expect(screen.getByTestId("radar-canvas")).toBeTruthy();
+      expect(screen.getByText("72")).toBeTruthy();
+    });
+  });
+
+  it("ignores stale out-of-order silent refresh responses", async () => {
+    let resolveStale!: (value: RadarStatsResponse) => void;
+    let resolveFresh!: (value: RadarStatsResponse) => void;
+
+    const staleStats: RadarStatsResponse = {
+      ...POPULATED_STATS,
+      axes: POPULATED_STATS.axes.map((axis) =>
+        axis.axis === "vocab" ? { ...axis, score: 11 } : axis,
+      ),
+    };
+    const freshStats: RadarStatsResponse = {
+      ...POPULATED_STATS,
+      axes: POPULATED_STATS.axes.map((axis) =>
+        axis.axis === "vocab" ? { ...axis, score: 95 } : axis,
+      ),
+    };
+
+    const loadRadarStats = vi
+      .fn<() => Promise<RadarStatsResponse>>()
+      .mockResolvedValueOnce(POPULATED_STATS)
+      .mockImplementationOnce(
+        () =>
+          new Promise<RadarStatsResponse>((resolve) => {
+            resolveStale = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<RadarStatsResponse>((resolve) => {
+            resolveFresh = resolve;
+          }),
+      );
+
+    const { rerender } = render(
+      <ThemeProvider>
+        <StatsPage isActive={true} loadRadarStats={loadRadarStats} />
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("72")).toBeTruthy();
+    });
+
+    // Trigger stale request #2
+    rerender(
+      <ThemeProvider>
+        <StatsPage isActive={false} loadRadarStats={loadRadarStats} />
+      </ThemeProvider>,
+    );
+    rerender(
+      <ThemeProvider>
+        <StatsPage isActive={true} loadRadarStats={loadRadarStats} />
+      </ThemeProvider>,
+    );
+
+    // Trigger newer request #3 via visibilitychange before #2 resolves
+    setDocumentVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(loadRadarStats).toHaveBeenCalledTimes(3);
+
+    // Newer response arrives first
+    resolveFresh(freshStats);
+    await waitFor(() => {
+      expect(screen.getByText("95")).toBeTruthy();
+    });
+
+    // Stale response arrives later -> must be ignored
+    resolveStale(staleStats);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByText("95")).toBeTruthy();
+    expect(screen.queryByText("11")).toBeNull();
   });
 });

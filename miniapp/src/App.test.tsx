@@ -584,4 +584,129 @@ describe("App", () => {
       expect(screen.getByRole("alert")).toBeTruthy();
     });
   });
+
+  it("silently refreshes StatsPage scores across stats -> cards -> stats without loading skeleton", async () => {
+    let statsCallCount = 0;
+    const UPDATED_RADAR_STATS = {
+      ...SAMPLE_RADAR_STATS,
+      axes: SAMPLE_RADAR_STATS.axes.map((axis) =>
+        axis.axis === "vocab" ? { ...axis, score: 85 } : axis,
+      ),
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === "/api/stats/radar") {
+        statsCallCount += 1;
+        return makeJsonResponse(
+          statsCallCount === 1 ? SAMPLE_RADAR_STATS : UPDATED_RADAR_STATS,
+        );
+      }
+      if (url === "/api/cards/categories") {
+        return makeJsonResponse(SAMPLE_CARD_CATEGORIES);
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("60")).toBeTruthy();
+    });
+    expect(statsCallCount).toBe(1);
+
+    const nav = screen.getByRole("navigation", { name: "Основна навігація" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Картки" }));
+    await waitFor(() => {
+      expect(screen.getByText("Оберіть частину мови")).toBeTruthy();
+    });
+
+    // Return to Stats -> silent refresh updates score 60 -> 85 without showing skeleton
+    fireEvent.click(within(nav).getByRole("button", { name: "Статистика" }));
+    expect(screen.queryByText("Завантажуємо вашу статистику…")).toBeNull();
+    expect(screen.getByTestId("radar-canvas")).toBeTruthy();
+
+    await waitFor(() => {
+      expect(screen.getByText("85")).toBeTruthy();
+    });
+    expect(statsCallCount).toBe(2);
+  });
+
+  it("silently refreshes CardsPage categories across cards (picker) -> dictionary (import) -> cards", async () => {
+    let wordsImported = false;
+    let categoriesCallCount = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/stats/radar") {
+        return makeJsonResponse(SAMPLE_RADAR_STATS);
+      }
+      if (url === "/api/cards/categories") {
+        categoriesCallCount += 1;
+        return makeJsonResponse(
+          wordsImported ? SAMPLE_CARD_CATEGORIES : EMPTY_CARD_CATEGORIES,
+        );
+      }
+      if (url === "/api/words" && (init?.method ?? "GET") === "GET") {
+        return makeJsonResponse(
+          wordsImported ? SAMPLE_WORDS_LIST : { items: [], total: 0 },
+        );
+      }
+      if (url === "/api/words/import" && init?.method === "POST") {
+        wordsImported = true;
+        return makeJsonResponse({ imported: 1, duplicates: 0, skipped: 0 });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("radar-canvas")).toBeTruthy();
+    });
+
+    const nav = screen.getByRole("navigation", { name: "Основна навігація" });
+    const cardsTab = within(nav).getByRole("button", { name: "Картки" });
+
+    // Open Cards -> initially empty dictionary state
+    fireEvent.click(cardsTab);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Перейти до словника" }),
+      ).toBeTruthy();
+    });
+    expect(categoriesCallCount).toBe(1);
+
+    // Go to Dictionary and import a word
+    fireEvent.click(
+      screen.getByRole("button", { name: "Перейти до словника" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Швидке додавання слів")).toBeTruthy();
+    });
+
+    const textarea = screen.getByLabelText("Слова у форматі «слово - переклад»");
+    fireEvent.change(textarea, { target: { value: "der Bahnhof - вокзал" } });
+    fireEvent.submit(textarea.closest("form")!);
+
+    await waitFor(() => {
+      expect(screen.getByText("der Bahnhof")).toBeTruthy();
+    });
+
+    // Return to Cards -> silently refreshes categories without skeleton and unlocks Noun category
+    fireEvent.click(cardsTab);
+    expect(screen.queryByText(/Завантажуємо категорії/i)).toBeNull();
+
+    await waitFor(() => {
+      expect(screen.getByText("Оберіть частину мови")).toBeTruthy();
+    });
+    const nounButton = screen.getByRole("button", {
+      name: /Іменники/,
+    }) as HTMLButtonElement;
+    expect(nounButton.disabled).toBe(false);
+    expect(within(nounButton).getByText("Усього: 1")).toBeTruthy();
+    expect(categoriesCallCount).toBe(2);
+  });
 });

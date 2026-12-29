@@ -107,12 +107,21 @@ function makeReview(wordId: number, rating: CardRating): CardReviewResponse {
   };
 }
 
+function setDocumentVisibility(state: DocumentVisibilityState): void {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: state,
+  });
+}
+
 describe("useCardsQueue", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    setDocumentVisibility("visible");
   });
 
   afterEach(() => {
+    setDocumentVisibility("visible");
     vi.restoreAllMocks();
     window.localStorage.clear();
   });
@@ -343,5 +352,212 @@ describe("useCardsQueue", () => {
       expect(result.current.cardStatus).toBe("error");
     });
     expect(result.current.loadError).toBe("Помилка сервера.");
+  });
+
+  it("silently refreshes categories on isActive false -> true and visibilitychange when selectedCategory === null without loading flash, and keeps data on transient error", async () => {
+    let resolveSilent!: (value: CardCategoriesResponse) => void;
+    const emptyCategories: CardCategoriesResponse = {
+      categories: makeCategories().categories.map((cat) => ({
+        ...cat,
+        total_words: 0,
+        due_count: 0,
+        new_count: 0,
+      })),
+      total_words: 0,
+    };
+    const updatedCategories = makeCategories();
+    const visibleUpdatedCategories: CardCategoriesResponse = {
+      ...updatedCategories,
+      total_words: 12,
+    };
+
+    const loadCategories = vi
+      .fn<() => Promise<CardCategoriesResponse>>()
+      .mockResolvedValueOnce(emptyCategories)
+      .mockImplementationOnce(
+        () =>
+          new Promise<CardCategoriesResponse>((resolve) => {
+            resolveSilent = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(visibleUpdatedCategories)
+      .mockRejectedValueOnce(new TypeError("Offline"));
+
+    const { result, rerender } = renderHook(
+      ({ isActive }) => useCardsQueue({ isActive, loadCategories }),
+      { initialProps: { isActive: true } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.categoriesStatus).toBe("ready");
+    });
+    expect(result.current.categoriesResponse?.total_words).toBe(0);
+    expect(loadCategories).toHaveBeenCalledTimes(1);
+
+    // Deactivate -> reactivate: silent refresh keeps categoriesStatus === "ready"
+    rerender({ isActive: false });
+    rerender({ isActive: true });
+
+    expect(loadCategories).toHaveBeenCalledTimes(2);
+    expect(result.current.categoriesStatus).toBe("ready");
+    expect(result.current.categoriesResponse?.total_words).toBe(0);
+
+    await act(async () => {
+      resolveSilent(updatedCategories);
+      await Promise.resolve();
+    });
+    expect(result.current.categoriesResponse?.total_words).toBe(9);
+    expect(result.current.categoriesStatus).toBe("ready");
+
+    // visibilitychange hidden -> ignored
+    setDocumentVisibility("hidden");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(loadCategories).toHaveBeenCalledTimes(2);
+
+    // visibilitychange visible -> silent refresh #3
+    setDocumentVisibility("visible");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => {
+      expect(result.current.categoriesResponse?.total_words).toBe(12);
+    });
+    expect(result.current.categoriesStatus).toBe("ready");
+
+    // Transient silent error -> keeps already loaded categories
+    rerender({ isActive: false });
+    rerender({ isActive: true });
+    await waitFor(() => {
+      expect(loadCategories).toHaveBeenCalledTimes(4);
+    });
+    expect(result.current.categoriesStatus).toBe("ready");
+    expect(result.current.categoriesResponse?.total_words).toBe(12);
+    expect(result.current.categoriesError).toBeNull();
+  });
+
+  it("performs visible retry when categoriesResponse === null and ignores late category response after selectCategory", async () => {
+    let resolveRecovery!: (value: CardCategoriesResponse) => void;
+    let resolveLateSilent!: (value: CardCategoriesResponse) => void;
+
+    const loadCategories = vi
+      .fn<() => Promise<CardCategoriesResponse>>()
+      .mockRejectedValueOnce(new TypeError("Offline"))
+      .mockImplementationOnce(
+        () =>
+          new Promise<CardCategoriesResponse>((resolve) => {
+            resolveRecovery = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<CardCategoriesResponse>((resolve) => {
+            resolveLateSilent = resolve;
+          }),
+      );
+    const loadNextCard = vi.fn().mockResolvedValue(makeNext());
+
+    const { result, rerender } = renderHook(
+      ({ isActive }) =>
+        useCardsQueue({ isActive, loadCategories, loadNextCard }),
+      { initialProps: { isActive: true } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.categoriesStatus).toBe("error");
+    });
+
+    // Reactivate -> visible retry (loading)
+    rerender({ isActive: false });
+    rerender({ isActive: true });
+    expect(result.current.categoriesStatus).toBe("loading");
+
+    const initialCategories = makeCategories();
+    await act(async () => {
+      resolveRecovery(initialCategories);
+      await Promise.resolve();
+    });
+    expect(result.current.categoriesStatus).toBe("ready");
+
+    // Trigger silent category refresh, then immediately pick a category before it settles
+    rerender({ isActive: false });
+    rerender({ isActive: true });
+    expect(loadCategories).toHaveBeenCalledTimes(3);
+
+    act(() => {
+      result.current.selectCategory(initialCategories.categories[0]!);
+    });
+    await waitFor(() => {
+      expect(result.current.cardStatus).toBe("ready");
+    });
+
+    // Resolve stale silent categories with different total -> must be discarded
+    await act(async () => {
+      resolveLateSilent({ ...initialCategories, total_words: 999 });
+      await Promise.resolve();
+    });
+    expect(result.current.selectedCategory).toBe("noun");
+    expect(result.current.categoriesResponse?.total_words).toBe(9);
+  });
+
+  it("never fetches categories or next card on activation or visibilitychange when selectedCategory !== null", async () => {
+    const categories = makeCategories();
+    const loadCategories = vi.fn().mockResolvedValue(categories);
+    const loadNextCard = vi.fn().mockResolvedValue(makeNext());
+
+    const { result, rerender } = renderHook(
+      ({ isActive }) =>
+        useCardsQueue({ isActive, loadCategories, loadNextCard }),
+      { initialProps: { isActive: true } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.categoriesStatus).toBe("ready");
+    });
+
+    act(() => {
+      result.current.selectCategory(categories.categories[0]!);
+    });
+    await waitFor(() => {
+      expect(result.current.card?.word_de).toBe("der Zug");
+    });
+
+    // Type a draft answer on front side
+    act(() => {
+      result.current.updateAnswer("der Zu");
+    });
+
+    // Switch tab away & back and fire visibilitychange -> zero extra calls, draft preserved
+    rerender({ isActive: false });
+    rerender({ isActive: true });
+    setDocumentVisibility("visible");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    expect(loadCategories).toHaveBeenCalledTimes(1);
+    expect(loadNextCard).toHaveBeenCalledTimes(1);
+    expect(result.current.selectedCategory).toBe("noun");
+    expect(result.current.card?.word_de).toBe("der Zug");
+    expect(result.current.answer).toBe("der Zu");
+    expect(result.current.side).toBe("front");
+
+    // Flip to back side -> switch tab away & back -> still preserved with zero extra calls
+    act(() => {
+      result.current.checkAnswer();
+    });
+    expect(result.current.side).toBe("back");
+
+    rerender({ isActive: false });
+    rerender({ isActive: true });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    expect(loadCategories).toHaveBeenCalledTimes(1);
+    expect(loadNextCard).toHaveBeenCalledTimes(1);
+    expect(result.current.side).toBe("back");
+    expect(result.current.submittedAnswer).toBe("der Zu");
   });
 });

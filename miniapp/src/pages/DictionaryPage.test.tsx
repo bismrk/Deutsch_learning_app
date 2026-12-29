@@ -32,6 +32,13 @@ function makeNoContentResponse(): Response {
   return new Response(null, { status: 204 });
 }
 
+function setDocumentVisibility(state: DocumentVisibilityState): void {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: state,
+  });
+}
+
 const SAMPLE_WORDS: WordItem[] = [
   {
     id: 1,
@@ -115,10 +122,12 @@ const SAMPLE_LIST: WordListResponse = {
 describe("DictionaryPage", () => {
   beforeEach(() => {
     delete window.Telegram;
+    setDocumentVisibility("visible");
   });
 
   afterEach(() => {
     cleanup();
+    setDocumentVisibility("visible");
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     delete window.Telegram;
@@ -741,5 +750,343 @@ describe("DictionaryPage", () => {
     unmount();
     rejectPending(new Error("aborted"));
     await Promise.resolve();
+  });
+
+  it("silently refreshes list for current appliedSearch on isActive false -> true and visibilitychange without skeleton while preserving searchInput and importText drafts", async () => {
+    let resolveSilent!: (value: WordListResponse) => void;
+    const newWord: WordItem = {
+      ...SAMPLE_WORDS[0]!,
+      id: 99,
+      word_de: "der Fahrplan",
+      translation_ua: "розклад",
+    };
+
+    const loadWords = vi
+      .fn()
+      .mockResolvedValueOnce(SAMPLE_LIST)
+      .mockResolvedValueOnce({ items: [SAMPLE_WORDS[0]!], total: 1 })
+      .mockImplementationOnce(
+        () =>
+          new Promise<WordListResponse>((resolve) => {
+            resolveSilent = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({ items: [SAMPLE_WORDS[0]!, newWord], total: 2 });
+
+    const { rerender } = render(
+      <DictionaryPage isActive={true} loadWords={loadWords} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("der Zug")).toBeTruthy();
+    });
+    expect(loadWords).toHaveBeenCalledTimes(1);
+
+    // Apply search "Zug"
+    const searchInput = screen.getByLabelText(
+      "Пошук у словнику",
+    ) as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "Zug" } });
+    fireEvent.submit(searchInput.closest("form")!);
+
+    await waitFor(() => {
+      expect(loadWords).toHaveBeenLastCalledWith({ search: "Zug" });
+    });
+
+    // Type drafts in both quick-add textarea and search input (without submitting)
+    const importTextarea = screen.getByLabelText(
+      "Слова у форматі «слово - переклад»",
+    ) as HTMLTextAreaElement;
+    fireEvent.change(importTextarea, {
+      target: { value: "das Ticket - квиток" },
+    });
+
+    // Deactivate -> reactivate: silent refresh uses appliedSearch ("Zug") with NO skeleton
+    rerender(<DictionaryPage isActive={false} loadWords={loadWords} />);
+    rerender(<DictionaryPage isActive={true} loadWords={loadWords} />);
+
+    expect(loadWords).toHaveBeenCalledTimes(3);
+    expect(loadWords).toHaveBeenLastCalledWith({ search: "Zug" });
+    expect(screen.queryByText("Завантажуємо словник…")).toBeNull();
+    expect(screen.getByText("der Zug")).toBeTruthy();
+    expect(searchInput.value).toBe("Zug");
+    expect(importTextarea.value).toBe("das Ticket - квиток");
+
+    resolveSilent({ items: [SAMPLE_WORDS[0]!], total: 1 });
+    await Promise.resolve();
+
+    // visibilitychange visible -> silent refresh #4 adds new word without clearing drafts
+    setDocumentVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+
+    await waitFor(() => {
+      expect(screen.getByText("der Fahrplan")).toBeTruthy();
+    });
+    expect(loadWords).toHaveBeenCalledTimes(4);
+    expect(loadWords).toHaveBeenLastCalledWith({ search: "Zug" });
+    expect(searchInput.value).toBe("Zug");
+    expect(importTextarea.value).toBe("das Ticket - квиток");
+  });
+
+  it("keeps rendered list on transient silent error and visibly retries when initial status === 'error'", async () => {
+    let resolveRecovery!: (value: WordListResponse) => void;
+    const loadWords = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("Offline"))
+      .mockImplementationOnce(
+        () =>
+          new Promise<WordListResponse>((resolve) => {
+            resolveRecovery = resolve;
+          }),
+      )
+      .mockRejectedValueOnce(new TypeError("Temporary drop"));
+
+    const { rerender } = render(
+      <DictionaryPage isActive={true} loadWords={loadWords} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeTruthy();
+    });
+
+    // Reactivate from status === "error" -> visible loading retry
+    rerender(<DictionaryPage isActive={false} loadWords={loadWords} />);
+    rerender(<DictionaryPage isActive={true} loadWords={loadWords} />);
+    expect(screen.getByText("Завантажуємо словник…")).toBeTruthy();
+
+    resolveRecovery(SAMPLE_LIST);
+    await waitFor(() => {
+      expect(screen.getByText("der Zug")).toBeTruthy();
+    });
+
+    // Transient error during silent refresh -> list stays intact, no error alert
+    rerender(<DictionaryPage isActive={false} loadWords={loadWords} />);
+    rerender(<DictionaryPage isActive={true} loadWords={loadWords} />);
+    await waitFor(() => {
+      expect(loadWords).toHaveBeenCalledTimes(3);
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("der Zug")).toBeTruthy();
+  });
+
+  it("skips background refresh while import, sync, enrich, delete, or loadMore is in progress", async () => {
+    let resolveImport!: (value: { imported: number; duplicates: number; skipped: number }) => void;
+    let resolveSync!: (value: { imported: number; duplicates: number; skipped: number }) => void;
+    let resolveEnrich!: (value: EnrichPartizipResponse) => void;
+    let resolveDelete!: () => void;
+    let resolveLoadMore!: (value: WordListResponse) => void;
+
+    const loadWords = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [SAMPLE_WORDS[0]!], total: 2 })
+      .mockImplementationOnce(
+        () =>
+          new Promise<WordListResponse>((resolve) => {
+            resolveLoadMore = resolve;
+          }),
+      )
+      .mockResolvedValue(SAMPLE_LIST);
+
+    const importWords = vi.fn(
+      () =>
+        new Promise<{ imported: number; duplicates: number; skipped: number }>(
+          (resolve) => {
+            resolveImport = resolve;
+          },
+        ),
+    );
+    const syncSheets = vi.fn(
+      () =>
+        new Promise<{ imported: number; duplicates: number; skipped: number }>(
+          (resolve) => {
+            resolveSync = resolve;
+          },
+        ),
+    );
+    const enrichPartizip = vi.fn(
+      () =>
+        new Promise<EnrichPartizipResponse>((resolve) => {
+          resolveEnrich = resolve;
+        }),
+    );
+    const removeWord = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDelete = resolve;
+        }),
+    );
+
+    const { rerender } = render(
+      <DictionaryPage
+        isActive={true}
+        loadWords={loadWords}
+        importWords={importWords}
+        syncSheets={syncSheets}
+        enrichPartizip={enrichPartizip}
+        removeWord={removeWord}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("der Zug")).toBeTruthy();
+    });
+    expect(loadWords).toHaveBeenCalledTimes(1);
+
+    const triggerActivationAndVisibility = () => {
+      rerender(
+        <DictionaryPage
+          isActive={false}
+          loadWords={loadWords}
+          importWords={importWords}
+          syncSheets={syncSheets}
+          enrichPartizip={enrichPartizip}
+          removeWord={removeWord}
+        />,
+      );
+      rerender(
+        <DictionaryPage
+          isActive={true}
+          loadWords={loadWords}
+          importWords={importWords}
+          syncSheets={syncSheets}
+          enrichPartizip={enrichPartizip}
+          removeWord={removeWord}
+        />,
+      );
+      setDocumentVisibility("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+
+    // 1. While loadMore is in progress
+    fireEvent.click(screen.getByRole("button", { name: "Показати ще" }));
+    expect(loadWords).toHaveBeenCalledTimes(2);
+    triggerActivationAndVisibility();
+    expect(loadWords).toHaveBeenCalledTimes(2);
+    resolveLoadMore({ items: [SAMPLE_WORDS[1]!], total: 2 });
+    await waitFor(() => {
+      expect(screen.getByText("die Verspätung")).toBeTruthy();
+    });
+
+    // 2. While import is in progress
+    const textarea = screen.getByLabelText("Слова у форматі «слово - переклад»");
+    fireEvent.change(textarea, { target: { value: "der Test - тест" } });
+    fireEvent.submit(textarea.closest("form")!);
+    const countDuringImport = loadWords.mock.calls.length;
+    triggerActivationAndVisibility();
+    expect(loadWords).toHaveBeenCalledTimes(countDuringImport);
+    resolveImport({ imported: 1, duplicates: 0, skipped: 0 });
+    await waitFor(() => {
+      expect(loadWords).toHaveBeenCalledTimes(countDuringImport + 1);
+    });
+
+    // 3. While syncSheets is in progress
+    fireEvent.click(
+      screen.getByRole("button", { name: "Синхронізувати Google Sheets" }),
+    );
+    const countDuringSync = loadWords.mock.calls.length;
+    triggerActivationAndVisibility();
+    expect(loadWords).toHaveBeenCalledTimes(countDuringSync);
+    resolveSync({ imported: 0, duplicates: 1, skipped: 0 });
+    await waitFor(() => {
+      expect(loadWords).toHaveBeenCalledTimes(countDuringSync + 1);
+    });
+
+    // 4. While enrichPartizip is in progress
+    fireEvent.click(
+      screen.getByRole("button", { name: "Заповнити Partizip II" }),
+    );
+    const countDuringEnrich = loadWords.mock.calls.length;
+    triggerActivationAndVisibility();
+    expect(loadWords).toHaveBeenCalledTimes(countDuringEnrich);
+    resolveEnrich({ processed: 1, verbs_updated: 0, remaining: 0 });
+    await waitFor(() => {
+      expect(loadWords).toHaveBeenCalledTimes(countDuringEnrich + 1);
+    });
+
+    // 5. While delete is in progress
+    fireEvent.click(
+      screen.getByRole("button", { name: "Видалити слово «der Zug»" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Підтвердити видалення слова «der Zug»",
+      }),
+    );
+    const countDuringDelete = loadWords.mock.calls.length;
+    triggerActivationAndVisibility();
+    expect(loadWords).toHaveBeenCalledTimes(countDuringDelete);
+    resolveDelete();
+    await waitFor(() => {
+      expect(screen.queryByText("der Zug")).toBeNull();
+    });
+  });
+
+  it("ignores visibilitychange when hidden or inactive, discards stale responses, and cleans up listener on unmount", async () => {
+    const addSpy = vi.spyOn(document, "addEventListener");
+    const removeSpy = vi.spyOn(document, "removeEventListener");
+
+    let resolveStale!: (value: WordListResponse) => void;
+    let resolveFresh!: (value: WordListResponse) => void;
+
+    const loadWords = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [SAMPLE_WORDS[0]!], total: 1 })
+      .mockImplementationOnce(
+        () =>
+          new Promise<WordListResponse>((resolve) => {
+            resolveStale = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<WordListResponse>((resolve) => {
+            resolveFresh = resolve;
+          }),
+      );
+
+    const { rerender, unmount } = render(
+      <DictionaryPage isActive={true} loadWords={loadWords} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("der Zug")).toBeTruthy();
+    });
+
+    // hidden -> ignored
+    setDocumentVisibility("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(loadWords).toHaveBeenCalledTimes(1);
+
+    // inactive + visible -> ignored
+    rerender(<DictionaryPage isActive={false} loadWords={loadWords} />);
+    setDocumentVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(loadWords).toHaveBeenCalledTimes(1);
+
+    // Reactivate -> starts stale request #2
+    rerender(<DictionaryPage isActive={true} loadWords={loadWords} />);
+    expect(loadWords).toHaveBeenCalledTimes(2);
+
+    // visibilitychange visible -> starts fresh request #3
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(loadWords).toHaveBeenCalledTimes(3);
+
+    // Fresh resolves first
+    resolveFresh({ items: [SAMPLE_WORDS[2]!], total: 1 });
+    await waitFor(() => {
+      expect(screen.getByText("das Treffen")).toBeTruthy();
+    });
+
+    // Stale resolves later -> ignored
+    resolveStale({ items: [SAMPLE_WORDS[1]!], total: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.getByText("das Treffen")).toBeTruthy();
+    expect(screen.queryByText("die Verspätung")).toBeNull();
+
+    unmount();
+    const added = addSpy.mock.calls.filter(([e]) => e === "visibilitychange").length;
+    const removed = removeSpy.mock.calls.filter(([e]) => e === "visibilitychange").length;
+    expect(removed).toBe(added);
   });
 });

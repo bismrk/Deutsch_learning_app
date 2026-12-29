@@ -133,13 +133,22 @@ async function openCategory(label: string) {
   fireEvent.click(screen.getByRole("button", { name: new RegExp(label) }));
 }
 
+function setDocumentVisibility(state: DocumentVisibilityState): void {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: state,
+  });
+}
+
 describe("CardsPage", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    setDocumentVisibility("visible");
   });
 
   afterEach(() => {
     cleanup();
+    setDocumentVisibility("visible");
     vi.restoreAllMocks();
     window.localStorage.clear();
   });
@@ -3128,5 +3137,194 @@ describe("CardsPage", () => {
     // Zero extra API calls throughout all toggles
     expect(loadNextCard).toHaveBeenCalledTimes(1);
     expect(loadCategories).toHaveBeenCalledTimes(1);
+  });
+
+  it("silently refreshes category counters and exits empty dictionary state on isActive false -> true and visibilitychange without skeleton, keeping categories on transient error", async () => {
+    let resolveSecond!: (value: CardCategoriesResponse) => void;
+    const emptyResponse = makeCategoriesResponse({
+      categories: [
+        { category: "noun", label_ua: "Іменники", total_words: 0, due_count: 0, new_count: 0 },
+        { category: "verb", label_ua: "Дієслова", total_words: 0, due_count: 0, new_count: 0 },
+        { category: "adjective", label_ua: "Прикметники", total_words: 0, due_count: 0, new_count: 0 },
+        { category: "other", label_ua: "Інше", total_words: 0, due_count: 0, new_count: 0 },
+      ],
+      total_words: 0,
+    });
+    const populatedResponse = makeCategoriesResponse({
+      categories: [
+        { category: "noun", label_ua: "Іменники", total_words: 2, due_count: 1, new_count: 1 },
+        { category: "verb", label_ua: "Дієслова", total_words: 0, due_count: 0, new_count: 0 },
+        { category: "adjective", label_ua: "Прикметники", total_words: 0, due_count: 0, new_count: 0 },
+        { category: "other", label_ua: "Інше", total_words: 0, due_count: 0, new_count: 0 },
+      ],
+      total_words: 2,
+    });
+    const updatedViaVisibility = makeCategoriesResponse({
+      categories: [
+        { category: "noun", label_ua: "Іменники", total_words: 2, due_count: 1, new_count: 1 },
+        { category: "verb", label_ua: "Дієслова", total_words: 3, due_count: 2, new_count: 1 },
+        { category: "adjective", label_ua: "Прикметники", total_words: 0, due_count: 0, new_count: 0 },
+        { category: "other", label_ua: "Інше", total_words: 0, due_count: 0, new_count: 0 },
+      ],
+      total_words: 5,
+    });
+
+    const loadCategories = vi
+      .fn<() => Promise<CardCategoriesResponse>>()
+      .mockResolvedValueOnce(emptyResponse)
+      .mockImplementationOnce(
+        () =>
+          new Promise<CardCategoriesResponse>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(updatedViaVisibility)
+      .mockRejectedValueOnce(new TypeError("Offline"));
+    const loadNextCard = vi.fn();
+
+    const { rerender } = render(
+      <CardsPage
+        isActive={true}
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Словник поки що порожній")).toBeTruthy();
+    });
+
+    // Reactivate -> silent refresh without loading skeleton
+    rerender(
+      <CardsPage
+        isActive={false}
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+    rerender(
+      <CardsPage
+        isActive={true}
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+
+    expect(loadCategories).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/Завантажуємо категорії/i)).toBeNull();
+    expect(screen.getByText("Словник поки що порожній")).toBeTruthy();
+
+    resolveSecond(populatedResponse);
+    await waitFor(() => {
+      expect(screen.getByText("Оберіть частину мови")).toBeTruthy();
+    });
+    const verbBtnBefore = screen.getByRole("button", {
+      name: /Дієслова/,
+    }) as HTMLButtonElement;
+    expect(verbBtnBefore.disabled).toBe(true);
+
+    // visibilitychange visible -> unlocks verb category silently
+    setDocumentVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => {
+      const verbBtnAfter = screen.getByRole("button", {
+        name: /Дієслова/,
+      }) as HTMLButtonElement;
+      expect(verbBtnAfter.disabled).toBe(false);
+      expect(within(verbBtnAfter).getByText("Усього: 3")).toBeTruthy();
+    });
+
+    // Transient error on next reactivation -> categories remain visible without alert
+    rerender(
+      <CardsPage
+        isActive={false}
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+    rerender(
+      <CardsPage
+        isActive={true}
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+    await waitFor(() => {
+      expect(loadCategories).toHaveBeenCalledTimes(4);
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("Оберіть частину мови")).toBeTruthy();
+    expect(loadNextCard).not.toHaveBeenCalled();
+  });
+
+  it("does not trigger any API requests and preserves active card, draft, and open back on isActive/visibilitychange when category is selected", async () => {
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+    const loadNextCard = vi.fn().mockResolvedValue(makeNextResponse());
+
+    const { rerender } = render(
+      <CardsPage
+        isActive={true}
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+
+    await openCategory("Іменники");
+    await waitFor(() => {
+      expect(screen.getByLabelText("Введіть слово німецькою")).toBeTruthy();
+    });
+
+    const input = screen.getByLabelText(
+      "Введіть слово німецькою",
+    ) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "die Üb" } });
+
+    rerender(
+      <CardsPage
+        isActive={false}
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+    rerender(
+      <CardsPage
+        isActive={true}
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+    setDocumentVisibility("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+
+    expect(loadCategories).toHaveBeenCalledTimes(1);
+    expect(loadNextCard).toHaveBeenCalledTimes(1);
+    expect(
+      (screen.getByLabelText("Введіть слово німецькою") as HTMLInputElement)
+        .value,
+    ).toBe("die Üb");
+
+    // Open back side and repeat deactivation/reactivation
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+    expect(screen.getByTestId("flashcard-back")).toBeTruthy();
+
+    rerender(
+      <CardsPage
+        isActive={false}
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+    rerender(
+      <CardsPage
+        isActive={true}
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+      />,
+    );
+    document.dispatchEvent(new Event("visibilitychange"));
+
+    expect(loadCategories).toHaveBeenCalledTimes(1);
+    expect(loadNextCard).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("flashcard-back")).toBeTruthy();
   });
 });
