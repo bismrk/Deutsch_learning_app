@@ -70,6 +70,7 @@ export interface ApiClient {
   reviewCard: (
     wordId: number,
     rating: CardRating,
+    durationMs?: number,
   ) => Promise<CardReviewResponse>;
   startSession: (
     payload?: SessionStartRequest,
@@ -82,6 +83,18 @@ export interface ApiClient {
     attemptId?: number,
   ) => Promise<SessionAnswerResponse>;
   abandonSession: (sessionId: number) => Promise<SessionAbandonResponse>;
+}
+
+const MAX_CARD_REVIEW_DURATION_MS = 3_600_000;
+
+function normalizeDurationMs(durationMs?: number): number | undefined {
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs)) {
+    return undefined;
+  }
+  return Math.min(
+    MAX_CARD_REVIEW_DURATION_MS,
+    Math.max(0, Math.round(durationMs)),
+  );
 }
 
 function normalizeInitData(raw: string | null | undefined): string | null {
@@ -301,8 +314,12 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
       );
     },
 
-    reviewCard: (wordId: number, rating: CardRating) => {
-      const body: CardReviewRequest = { rating };
+    reviewCard: (wordId: number, rating: CardRating, durationMs?: number) => {
+      const normalizedDurationMs = normalizeDurationMs(durationMs);
+      const body: CardReviewRequest =
+        normalizedDurationMs !== undefined
+          ? { rating, duration_ms: normalizedDurationMs }
+          : { rating };
       return request<CardReviewResponse>(
         `/cards/${encodeURIComponent(String(wordId))}/review`,
         {
@@ -370,8 +387,11 @@ export const deleteWord = (wordId: number) => apiClient.deleteWord(wordId);
 export const getCardCategories = () => apiClient.getCardCategories();
 export const getNextCard = (params?: GetNextCardParams) =>
   apiClient.getNextCard(params);
-export const reviewCard = (wordId: number, rating: CardRating) =>
-  apiClient.reviewCard(wordId, rating);
+export const reviewCard = (
+  wordId: number,
+  rating: CardRating,
+  durationMs?: number,
+) => apiClient.reviewCard(wordId, rating, durationMs);
 export const startSession = (payload?: SessionStartRequest) =>
   apiClient.startSession(payload);
 export const getActiveSession = () => apiClient.getActiveSession();

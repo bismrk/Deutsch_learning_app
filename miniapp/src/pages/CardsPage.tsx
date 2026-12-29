@@ -24,6 +24,7 @@ export interface CardsPageProps {
   submitReview?: (
     wordId: number,
     rating: CardRating,
+    durationMs?: number,
   ) => Promise<CardReviewResponse>;
 }
 

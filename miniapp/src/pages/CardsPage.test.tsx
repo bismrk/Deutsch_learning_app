@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -147,6 +148,7 @@ describe("CardsPage", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     setDocumentVisibility("visible");
     vi.restoreAllMocks();
@@ -753,7 +755,7 @@ describe("CardsPage", () => {
     await waitFor(() => {
       expect(screen.getByText("вулиця")).toBeTruthy();
     });
-    expect(submitReview).toHaveBeenCalledWith(201, 3);
+    expect(submitReview).toHaveBeenCalledWith(201, 3, expect.any(Number));
     expect(loadNextCard).toHaveBeenNthCalledWith(3, {
       category: "noun",
       practiceAhead: true,
@@ -1333,7 +1335,7 @@ describe("CardsPage", () => {
     await waitFor(() => {
       expect(screen.getByText("будинок")).toBeTruthy();
     });
-    expect(submitReview).toHaveBeenCalledWith(101, 4);
+    expect(submitReview).toHaveBeenCalledWith(101, 4, expect.any(Number));
     expect(loadNextCard).toHaveBeenNthCalledWith(2, { category: "noun" });
     expect(
       (screen.getByLabelText("Введіть слово німецькою") as HTMLInputElement)
@@ -3326,5 +3328,82 @@ describe("CardsPage", () => {
     expect(loadCategories).toHaveBeenCalledTimes(1);
     expect(loadNextCard).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("flashcard-back")).toBeTruthy();
+  });
+
+  it("passes measured durationMs to submitReview without resetting on switch toggles or spelling checks", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T10:00:00.000Z"));
+
+    const verbCard = makeCard({
+      word_id: 501,
+      word_de: "gehen",
+      translation_ua: "йти",
+      translation_en: "to go",
+      part_of_speech: "verb",
+      partizip_ii: "ist gegangen",
+    });
+    const loadCategories = vi.fn().mockResolvedValue(makeCategoriesResponse());
+    const loadNextCard = vi
+      .fn<(params?: GetNextCardParams) => Promise<NextCardResponse>>()
+      .mockResolvedValueOnce(makeNextResponse({ card: verbCard }))
+      .mockResolvedValueOnce(
+        makeNextResponse({
+          card: null,
+          due_count: 0,
+          new_count: 0,
+          total_words: 8,
+        }),
+      );
+    const submitReview = vi
+      .fn<
+        (
+          wordId: number,
+          rating: CardRating,
+          durationMs?: number,
+        ) => Promise<CardReviewResponse>
+      >()
+      .mockResolvedValue(makeReviewResponse(501, 3));
+
+    render(
+      <CardsPage
+        loadCategories={loadCategories}
+        loadNextCard={loadNextCard}
+        submitReview={submitReview}
+      />,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: /Дієслова/ })).toBeTruthy();
+
+    vi.advanceTimersByTime(10_000);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Дієслова/ }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("йти")).toBeTruthy();
+
+    // Toggling switches & typing/checking answer must NOT reset elapsed timer
+    vi.advanceTimersByTime(1_000);
+    fireEvent.click(screen.getByRole("switch", { name: "Partizip II" }));
+    fireEvent.click(screen.getByRole("switch", { name: "English" }));
+
+    vi.advanceTimersByTime(1_500);
+    fireEvent.change(screen.getByLabelText("Введіть слово німецькою"), {
+      target: { value: "gehen, ist gegangen" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Перевірити" }));
+
+    vi.advanceTimersByTime(850);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Добре/ }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Усе на сьогодні повторено!")).toBeTruthy();
+
+    expect(submitReview).toHaveBeenCalledTimes(1);
+    expect(submitReview).toHaveBeenCalledWith(501, 3, 3350);
   });
 });

@@ -1,7 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError } from "../api/client";
+import { apiClient, ApiError } from "../api/client";
 import type {
   CardCategoriesResponse,
   CardCategorySummary,
@@ -121,6 +121,7 @@ describe("useCardsQueue", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     setDocumentVisibility("visible");
     vi.restoreAllMocks();
     window.localStorage.clear();
@@ -281,7 +282,7 @@ describe("useCardsQueue", () => {
       void result.current.selectRating(4);
     });
     expect(submitReview).toHaveBeenCalledTimes(1);
-    expect(submitReview).toHaveBeenCalledWith(21, 3);
+    expect(submitReview).toHaveBeenCalledWith(21, 3, expect.any(Number));
     expect(result.current.isSubmittingReview).toBe(true);
 
     await act(async () => {
@@ -559,5 +560,357 @@ describe("useCardsQueue", () => {
     expect(loadNextCard).toHaveBeenCalledTimes(1);
     expect(result.current.side).toBe("back");
     expect(result.current.submittedAnswer).toBe("der Zu");
+  });
+
+  it("measures duration_ms from card display through interactions to selectRating and resets timer on next card", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T10:00:00.000Z"));
+
+    const categories = makeCategories();
+    const loadCategories = vi.fn().mockResolvedValue(categories);
+    const loadNextCard = vi
+      .fn<(params?: GetNextCardParams) => Promise<NextCardResponse>>()
+      .mockResolvedValueOnce(makeNext({ card: makeCard({ word_id: 101 }) }))
+      .mockResolvedValueOnce(
+        makeNext({ card: makeCard({ word_id: 102, word_de: "das Haus" }) }),
+      );
+    const submitReview = vi
+      .fn<
+        (
+          wordId: number,
+          rating: CardRating,
+          durationMs?: number,
+        ) => Promise<CardReviewResponse>
+      >()
+      .mockImplementation(async (wordId, rating) => makeReview(wordId, rating));
+
+    const { result } = renderHook(() =>
+      useCardsQueue({ loadCategories, loadNextCard, submitReview }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(result.current.categoriesStatus).toBe("ready");
+
+    // Time spent on category picker must NOT count toward card duration
+    vi.advanceTimersByTime(15_000);
+
+    await act(async () => {
+      result.current.selectCategory(categories.categories[1]!);
+      await Promise.resolve();
+    });
+    expect(result.current.card?.word_id).toBe(101);
+
+    // Actions on the same card must NOT reset the start timestamp
+    vi.advanceTimersByTime(1_200);
+    act(() => {
+      result.current.togglePartizipMode();
+      result.current.toggleEnglishMode();
+    });
+
+    vi.advanceTimersByTime(800);
+    act(() => {
+      result.current.updateAnswer("der Zug");
+    });
+
+    vi.advanceTimersByTime(1_500);
+    act(() => {
+      result.current.checkAnswer();
+    });
+    expect(result.current.side).toBe("back");
+
+    vi.advanceTimersByTime(750);
+    await act(async () => {
+      await result.current.selectRating(3);
+    });
+
+    // Total elapsed for card 101 = 1200 + 800 + 1500 + 750 = 4250ms
+    expect(submitReview).toHaveBeenNthCalledWith(1, 101, 3, 4250);
+    expect(result.current.card?.word_id).toBe(102);
+
+    // Timer restarted for card 102 -> revealAnswer does NOT reset it
+    vi.advanceTimersByTime(2_100);
+    act(() => {
+      result.current.revealAnswer();
+    });
+    vi.advanceTimersByTime(900);
+
+    await act(async () => {
+      await result.current.selectRating(1);
+    });
+
+    // Total elapsed for card 102 = 2100 + 900 = 3000ms
+    expect(submitReview).toHaveBeenNthCalledWith(2, 102, 1, 3000);
+  });
+
+  it("forwards durationMs to default apiClient.reviewCard when submitReview option is omitted", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T10:00:00.000Z"));
+
+    const categories = makeCategories();
+    const loadCategories = vi.fn().mockResolvedValue(categories);
+    const loadNextCard = vi
+      .fn<(params?: GetNextCardParams) => Promise<NextCardResponse>>()
+      .mockResolvedValueOnce(makeNext({ card: makeCard({ word_id: 55 }) }))
+      .mockResolvedValueOnce(makeNext({ card: null, due_count: 0, new_count: 0 }));
+    const reviewSpy = vi
+      .spyOn(apiClient, "reviewCard")
+      .mockResolvedValue(makeReview(55, 4));
+
+    const { result } = renderHook(() =>
+      useCardsQueue({ loadCategories, loadNextCard }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      result.current.selectCategory(categories.categories[0]!);
+      await Promise.resolve();
+    });
+    expect(result.current.card?.word_id).toBe(55);
+
+    vi.advanceTimersByTime(3_450);
+    act(() => {
+      result.current.revealAnswer();
+    });
+    vi.advanceTimersByTime(550);
+
+    await act(async () => {
+      await result.current.selectRating(4);
+    });
+
+    expect(reviewSpy).toHaveBeenCalledTimes(1);
+    expect(reviewSpy).toHaveBeenCalledWith(55, 4, 4000);
+  });
+
+  it("resets timer on backToCategories, re-entering a category, startPracticeAhead, and retryCard recovery", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T10:00:00.000Z"));
+
+    const categories = makeCategories();
+    const loadCategories = vi.fn().mockResolvedValue(categories);
+    const loadNextCard = vi
+      .fn<(params?: GetNextCardParams) => Promise<NextCardResponse>>()
+      // 1. Initial noun card (abandoned via backToCategories)
+      .mockResolvedValueOnce(makeNext({ card: makeCard({ word_id: 201 }) }))
+      // 2. Re-entered noun card -> all caught up (card: null)
+      .mockResolvedValueOnce(
+        makeNext({ card: null, due_count: 0, new_count: 0 }),
+      )
+      // 3. startPracticeAhead -> card 202
+      .mockResolvedValueOnce(
+        makeNext({ card: makeCard({ word_id: 202 }), is_practice_ahead: true }),
+      )
+      // 4. Next card after rating 202 -> fails with server error
+      .mockRejectedValueOnce(
+        new ApiError("Помилка сервера.", { status: 500, code: "server" }),
+      )
+      // 5. retryCard -> succeeds with card 203
+      .mockResolvedValueOnce(
+        makeNext({ card: makeCard({ word_id: 203 }), is_practice_ahead: true }),
+      )
+      // 6. After rating 203 -> card: null
+      .mockResolvedValueOnce(
+        makeNext({ card: null, due_count: 0, new_count: 0 }),
+      );
+    const submitReview = vi
+      .fn<
+        (
+          wordId: number,
+          rating: CardRating,
+          durationMs?: number,
+        ) => Promise<CardReviewResponse>
+      >()
+      .mockImplementation(async (wordId, rating) => makeReview(wordId, rating));
+
+    const { result } = renderHook(() =>
+      useCardsQueue({ loadCategories, loadNextCard, submitReview }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Open noun -> wait 20s -> go back to categories
+    await act(async () => {
+      result.current.selectCategory(categories.categories[0]!);
+      await Promise.resolve();
+    });
+    expect(result.current.card?.word_id).toBe(201);
+    vi.advanceTimersByTime(20_000);
+
+    await act(async () => {
+      result.current.backToCategories();
+      await Promise.resolve();
+    });
+    expect(result.current.selectedCategory).toBeNull();
+    vi.advanceTimersByTime(10_000);
+
+    // Re-enter noun -> card is null (all caught up), wait 7s, then startPracticeAhead
+    await act(async () => {
+      result.current.selectCategory(categories.categories[0]!);
+      await Promise.resolve();
+    });
+    expect(result.current.card).toBeNull();
+    vi.advanceTimersByTime(7_000);
+
+    await act(async () => {
+      result.current.startPracticeAhead();
+      await Promise.resolve();
+    });
+    expect(result.current.card?.word_id).toBe(202);
+
+    // Wait 1800ms on card 202 and rate -> duration must be 1800ms (not including prior 37s)
+    vi.advanceTimersByTime(1_800);
+    await act(async () => {
+      await result.current.selectRating(3);
+    });
+    expect(submitReview).toHaveBeenNthCalledWith(1, 202, 3, 1800);
+    expect(result.current.cardStatus).toBe("error");
+
+    // Wait 9s on error screen -> retryCard succeeds with card 203
+    vi.advanceTimersByTime(9_000);
+    await act(async () => {
+      await result.current.retryCard();
+    });
+    expect(result.current.card?.word_id).toBe(203);
+
+    // Wait 2600ms on card 203 and rate -> duration must be 2600ms
+    vi.advanceTimersByTime(2_600);
+    await act(async () => {
+      await result.current.selectRating(2);
+    });
+    expect(submitReview).toHaveBeenNthCalledWith(2, 203, 2, 2600);
+  });
+
+  it("preserves card start timestamp on review error and recomputes elapsed time on retry", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-01T10:00:00.000Z"));
+
+    const categories = makeCategories();
+    const loadCategories = vi.fn().mockResolvedValue(categories);
+    const loadNextCard = vi
+      .fn<(params?: GetNextCardParams) => Promise<NextCardResponse>>()
+      .mockResolvedValueOnce(makeNext({ card: makeCard({ word_id: 301 }) }))
+      .mockResolvedValueOnce(makeNext({ card: makeCard({ word_id: 302 }) }))
+      .mockResolvedValueOnce(makeNext({ card: null, due_count: 0, new_count: 0 }));
+
+    const submitReview = vi
+      .fn<
+        (
+          wordId: number,
+          rating: CardRating,
+          durationMs?: number,
+        ) => Promise<CardReviewResponse>
+      >()
+      .mockRejectedValueOnce(
+        new ApiError("Немає з'єднання із сервером.", {
+          status: 0,
+          code: "network",
+        }),
+      )
+      .mockResolvedValueOnce(makeReview(301, 3))
+      .mockResolvedValueOnce(makeReview(302, 4));
+
+    const { result } = renderHook(() =>
+      useCardsQueue({ loadCategories, loadNextCard, submitReview }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      result.current.selectCategory(categories.categories[0]!);
+      await Promise.resolve();
+    });
+    expect(result.current.card?.word_id).toBe(301);
+
+    // First attempt after 2500ms -> network error
+    vi.advanceTimersByTime(2_500);
+    act(() => {
+      result.current.revealAnswer();
+    });
+    await act(async () => {
+      await result.current.selectRating(3);
+    });
+    expect(submitReview).toHaveBeenNthCalledWith(1, 301, 3, 2500);
+    expect(result.current.reviewError).toMatch(/Немає з'єднання/);
+    expect(result.current.card?.word_id).toBe(301);
+
+    // Retry 4000ms later -> start timestamp was preserved, so elapsed = 6500ms
+    vi.advanceTimersByTime(4_000);
+    await act(async () => {
+      await result.current.selectRating(3);
+    });
+    expect(submitReview).toHaveBeenNthCalledWith(2, 301, 3, 6500);
+    expect(result.current.card?.word_id).toBe(302);
+
+    // Next card 302 starts a fresh timer
+    vi.advanceTimersByTime(1_100);
+    await act(async () => {
+      await result.current.selectRating(4);
+    });
+    expect(submitReview).toHaveBeenNthCalledWith(3, 302, 4, 1100);
+  });
+
+  it("clamps durationMs to 0 on backwards clock skew and to 3_600_000 on pauses longer than 1 hour", async () => {
+    vi.useFakeTimers();
+    const initialTime = new Date("2026-12-01T10:00:00.000Z").getTime();
+    vi.setSystemTime(initialTime);
+
+    const categories = makeCategories();
+    const loadCategories = vi.fn().mockResolvedValue(categories);
+    const loadNextCard = vi
+      .fn<(params?: GetNextCardParams) => Promise<NextCardResponse>>()
+      .mockResolvedValueOnce(makeNext({ card: makeCard({ word_id: 401 }) }))
+      .mockResolvedValueOnce(makeNext({ card: makeCard({ word_id: 402 }) }))
+      .mockResolvedValueOnce(makeNext({ card: null, due_count: 0, new_count: 0 }));
+    const submitReview = vi
+      .fn<
+        (
+          wordId: number,
+          rating: CardRating,
+          durationMs?: number,
+        ) => Promise<CardReviewResponse>
+      >()
+      .mockImplementation(async (wordId, rating) => makeReview(wordId, rating));
+
+    const { result, rerender } = renderHook(
+      ({ isActive }) =>
+        useCardsQueue({ isActive, loadCategories, loadNextCard, submitReview }),
+      { initialProps: { isActive: true } },
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Card 401: system clock jumps backwards by 5 seconds -> clamped to 0
+    await act(async () => {
+      result.current.selectCategory(categories.categories[0]!);
+      await Promise.resolve();
+    });
+    expect(result.current.card?.word_id).toBe(401);
+
+    vi.setSystemTime(initialTime - 5_000);
+    await act(async () => {
+      await result.current.selectRating(2);
+    });
+    expect(submitReview).toHaveBeenNthCalledWith(1, 401, 2, 0);
+    expect(result.current.card?.word_id).toBe(402);
+
+    // Card 402: tab goes to background for 2 hours and returns -> clamped to 3_600_000
+    rerender({ isActive: false });
+    setDocumentVisibility("hidden");
+    vi.advanceTimersByTime(2 * 3_600_000);
+    setDocumentVisibility("visible");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    rerender({ isActive: true });
+
+    await act(async () => {
+      await result.current.selectRating(3);
+    });
+    expect(submitReview).toHaveBeenNthCalledWith(2, 402, 3, 3_600_000);
   });
 });

@@ -159,6 +159,7 @@ export interface GetNextCardParams {
 
 export interface CardReviewRequest {
   rating: CardRating;
+  duration_ms?: number;
 }
 
 export interface CardReviewResponse {

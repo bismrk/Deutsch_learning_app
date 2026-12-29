@@ -19,6 +19,8 @@ export type CardSide = "front" | "back";
 export const PARTIZIP_MODE_STORAGE_KEY = "deutsch_cards_partizip_ii";
 export const ENGLISH_MODE_STORAGE_KEY = "deutsch_cards_show_english";
 
+const MAX_CARD_REVIEW_DURATION_MS = 3_600_000;
+
 const CATEGORY_LABELS_UA: Record<CardCategory, string> = {
   noun: "Іменники",
   verb: "Дієслова",
@@ -49,6 +51,7 @@ export interface UseCardsQueueOptions {
   submitReview?: (
     wordId: number,
     rating: CardRating,
+    durationMs?: number,
   ) => Promise<CardReviewResponse>;
 }
 
@@ -131,6 +134,7 @@ export function useCardsQueue(
   const cardRequestIdRef = useRef(0);
   const trainingSessionIdRef = useRef(0);
   const isSubmittingReviewRef = useRef(false);
+  const cardShownAtRef = useRef<number | null>(null);
   const lastLoadParamsRef = useRef<GetNextCardParams | undefined>(undefined);
   const categoriesResponseRef = useRef<CardCategoriesResponse | null>(null);
   categoriesResponseRef.current = categoriesResponse;
@@ -185,6 +189,7 @@ export function useCardsQueue(
   const fetchCard = useCallback(
     async (params: GetNextCardParams) => {
       const currentRequestId = ++cardRequestIdRef.current;
+      cardShownAtRef.current = null;
       lastLoadParamsRef.current = params;
       setCardStatus("loading");
       setLoadError(null);
@@ -201,6 +206,7 @@ export function useCardsQueue(
         ) {
           return;
         }
+        cardShownAtRef.current = data.card !== null ? Date.now() : null;
         setResponse(data);
         if (data.is_practice_ahead) {
           setPracticeAheadMode(true);
@@ -218,6 +224,7 @@ export function useCardsQueue(
         ) {
           return;
         }
+        cardShownAtRef.current = null;
         const message =
           error instanceof ApiError
             ? error.message
@@ -237,6 +244,7 @@ export function useCardsQueue(
       categoriesRequestIdRef.current += 1;
       cardRequestIdRef.current += 1;
       trainingSessionIdRef.current += 1;
+      cardShownAtRef.current = null;
     };
   }, [fetchCategories]);
 
@@ -273,6 +281,7 @@ export function useCardsQueue(
       categoriesRequestIdRef.current += 1;
       trainingSessionIdRef.current += 1;
       isSubmittingReviewRef.current = false;
+      cardShownAtRef.current = null;
       selectedCategoryRef.current = item.category;
       setIsSubmittingReview(false);
       setSelectedCategory(item.category);
@@ -294,6 +303,7 @@ export function useCardsQueue(
     cardRequestIdRef.current += 1;
     trainingSessionIdRef.current += 1;
     isSubmittingReviewRef.current = false;
+    cardShownAtRef.current = null;
     selectedCategoryRef.current = null;
     setIsSubmittingReview(false);
     setSelectedCategory(null);
@@ -371,11 +381,22 @@ export function useCardsQueue(
       setReviewError(null);
 
       try {
+        const shownAt = cardShownAtRef.current;
+        const durationMs =
+          shownAt !== null
+            ? Math.min(
+                MAX_CARD_REVIEW_DURATION_MS,
+                Math.max(0, Math.round(Date.now() - shownAt)),
+              )
+            : undefined;
         const reviewer =
           submitReview ??
-          ((wordId: number, selectedRating: CardRating) =>
-            apiClient.reviewCard(wordId, selectedRating));
-        await reviewer(card.word_id, rating);
+          ((
+            wordId: number,
+            selectedRating: CardRating,
+            elapsedMs?: number,
+          ) => apiClient.reviewCard(wordId, selectedRating, elapsedMs));
+        await reviewer(card.word_id, rating, durationMs);
 
         if (
           !isMountedRef.current ||

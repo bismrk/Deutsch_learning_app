@@ -7,6 +7,7 @@ import {
   getActiveSession,
   getCardCategories,
   requestSessionHint,
+  reviewCard,
   startSession,
   submitSessionAnswer,
 } from "./client";
@@ -1279,6 +1280,181 @@ describe("api/client", () => {
         expect(apiError.status).toBe(0);
         expect(apiError.code).toBe("network");
         expect(apiError.message).toMatch(/з'єднання/i);
+        return true;
+      },
+    );
+  });
+
+  it("serializes, rounds, clamps, and omits duration_ms in reviewCard (client method and named export)", async () => {
+    const sampleReview = {
+      word_id: 77,
+      rating: 3 as const,
+      state: 1,
+      stability: 2.1,
+      difficulty: 5.0,
+      due_at: "2026-12-01T10:10:00Z",
+      reps: 1,
+      lapses: 0,
+      last_review: "2026-12-01T10:00:00Z",
+      next_interval_label_ua: "10 хв",
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => makeJsonResponse(sampleReview));
+
+    const client = createApiClient({
+      getInitData: () => "review_init_data",
+      fetchImpl: fetchMock,
+    });
+
+    // 1. Omitted (2 args) -> no duration_ms key
+    await client.reviewCard(77, 3);
+    // 2. Explicit undefined -> no duration_ms key
+    await client.reviewCard(77, 3, undefined);
+    // 3. Zero -> duration_ms: 0
+    await client.reviewCard(77, 2, 0);
+    // 4. Valid integer -> preserved
+    await client.reviewCard(77, 4, 4250);
+    // 5. Float rounding (up and down) -> StrictInt-safe integers
+    await client.reviewCard(77, 3, 1234.6);
+    await client.reviewCard(77, 3, 1234.4);
+    // 6. Negative numbers -> clamped to 0 (including -0.2 -> +0)
+    await client.reviewCard(77, 1, -500);
+    await client.reviewCard(77, 1, -0.2);
+    // 7. Upper bound and > 3_600_000 -> clamped to 3_600_000
+    await client.reviewCard(77, 3, 3_600_000);
+    await client.reviewCard(77, 3, 5_000_000);
+    // 8. Non-finite values -> key omitted completely
+    await client.reviewCard(77, 3, Number.NaN);
+    await client.reviewCard(77, 3, Number.POSITIVE_INFINITY);
+    await client.reviewCard(77, 3, Number.NEGATIVE_INFINITY);
+
+    const parsedBodies = fetchMock.mock.calls.map(([, init]) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("Authorization")).toBe("tma review_init_data");
+      expect(headers.get("Content-Type")).toBe("application/json");
+      return JSON.parse(String(init?.body)) as Record<string, unknown>;
+    });
+
+    expect(parsedBodies[0]).toEqual({ rating: 3 });
+    expect("duration_ms" in parsedBodies[0]!).toBe(false);
+
+    expect(parsedBodies[1]).toEqual({ rating: 3 });
+    expect("duration_ms" in parsedBodies[1]!).toBe(false);
+
+    expect(parsedBodies[2]).toEqual({ rating: 2, duration_ms: 0 });
+    expect(parsedBodies[3]).toEqual({ rating: 4, duration_ms: 4250 });
+    expect(parsedBodies[4]).toEqual({ rating: 3, duration_ms: 1235 });
+    expect(parsedBodies[5]).toEqual({ rating: 3, duration_ms: 1234 });
+    expect(parsedBodies[6]).toEqual({ rating: 1, duration_ms: 0 });
+    expect(parsedBodies[7]).toEqual({ rating: 1, duration_ms: 0 });
+    expect(parsedBodies[8]).toEqual({ rating: 3, duration_ms: 3_600_000 });
+    expect(parsedBodies[9]).toEqual({ rating: 3, duration_ms: 3_600_000 });
+
+    for (const nonFiniteBody of [
+      parsedBodies[10],
+      parsedBodies[11],
+      parsedBodies[12],
+    ]) {
+      expect(nonFiniteBody).toEqual({ rating: 3 });
+      expect("duration_ms" in nonFiniteBody!).toBe(false);
+    }
+
+    // Named export reviewCard forwards optional durationMs with identical sanitization
+    const globalFetch = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => makeJsonResponse(sampleReview));
+    vi.stubGlobal("fetch", globalFetch);
+    window.Telegram = {
+      WebApp: {
+        initData: "named_export_init",
+      },
+    };
+    try {
+      await reviewCard(77, 3);
+      await reviewCard(77, 3, 2500.7);
+      await reviewCard(77, 2, -10);
+      await reviewCard(77, 4, 9_999_999);
+      await reviewCard(77, 1, Number.NaN);
+      await reviewCard(77, 1, Number.POSITIVE_INFINITY);
+
+      expect(globalFetch).toHaveBeenCalledTimes(6);
+      for (const [url, init] of globalFetch.mock.calls) {
+        expect(url).toBe("/api/cards/77/review");
+        expect(init?.method).toBe("POST");
+        expect(new Headers(init?.headers).get("Authorization")).toBe(
+          "tma named_export_init",
+        );
+      }
+
+      const namedBodies = globalFetch.mock.calls.map(
+        ([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>,
+      );
+      expect(namedBodies[0]).toEqual({ rating: 3 });
+      expect("duration_ms" in namedBodies[0]!).toBe(false);
+      expect(namedBodies[1]).toEqual({ rating: 3, duration_ms: 2501 });
+      expect(namedBodies[2]).toEqual({ rating: 2, duration_ms: 0 });
+      expect(namedBodies[3]).toEqual({ rating: 4, duration_ms: 3_600_000 });
+      expect(namedBodies[4]).toEqual({ rating: 1 });
+      expect("duration_ms" in namedBodies[4]!).toBe(false);
+      expect(namedBodies[5]).toEqual({ rating: 1 });
+      expect("duration_ms" in namedBodies[5]!).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("maps 401, 404, 422, 5xx, and network errors from reviewCard to typed ApiError", async () => {
+    const cases: Array<{
+      status: number;
+      detail: string;
+      code: ApiError["code"];
+    }> = [
+      { status: 401, detail: "Invalid initData", code: "unauthorized" },
+      { status: 404, detail: "Слово не знайдено.", code: "not_found" },
+      { status: 422, detail: "Некоректний рейтинг.", code: "validation" },
+      { status: 500, detail: "Internal error", code: "server" },
+      { status: 503, detail: "Unavailable", code: "server" },
+    ];
+
+    for (const testCase of cases) {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(
+          makeJsonResponse({ detail: testCase.detail }, testCase.status),
+        );
+      const client = createApiClient({
+        getInitData: () => "tok",
+        fetchImpl: fetchMock,
+      });
+
+      await expect(client.reviewCard(77, 3, 1500)).rejects.toSatisfy(
+        (error: unknown) => {
+          expect(error).toBeInstanceOf(ApiError);
+          const apiError = error as ApiError;
+          expect(apiError.status).toBe(testCase.status);
+          expect(apiError.code).toBe(testCase.code);
+          expect(apiError.detail).toBe(testCase.detail);
+          return true;
+        },
+      );
+    }
+
+    const networkFetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(new TypeError("Offline"));
+    const networkClient = createApiClient({
+      getInitData: () => "tok",
+      fetchImpl: networkFetch,
+    });
+
+    await expect(networkClient.reviewCard(77, 3, 1500)).rejects.toSatisfy(
+      (error: unknown) => {
+        expect(error).toBeInstanceOf(ApiError);
+        const apiError = error as ApiError;
+        expect(apiError.status).toBe(0);
+        expect(apiError.code).toBe("network");
         return true;
       },
     );
