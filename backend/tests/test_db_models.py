@@ -296,8 +296,10 @@ async def test_postgres_column_types_match_specification(db_session: AsyncSessio
     ):
         assert columns[(table_name, col_name)][0] == "bigint"
 
-    # review_log non-nullable column types
+    # review_log non-nullable and nullable column types
     assert columns[("review_log", "word_id")] == ("integer", "NO")
+    assert columns[("review_log", "attempt_id")] == ("integer", "YES")
+    assert columns[("review_log", "duration_ms")] == ("integer", "YES")
     assert columns[("review_log", "rating")] == ("integer", "NO")
     assert columns[("review_log", "source")] == ("character varying", "NO")
     assert columns[("review_log", "state_before")] == ("integer", "NO")
@@ -1464,3 +1466,207 @@ async def test_sessions_partial_unique_index_enforces_single_active_or_generatin
         ],
     )
     await db_session.commit()
+
+
+async def test_review_log_attempt_id_set_null_on_delete_orm_and_sql(
+    db_session: AsyncSession,
+) -> None:
+    """Deleting an Attempt (ORM or raw SQL) preserves ReviewLog rows with attempt_id=NULL."""
+    user = User(telegram_id=LARGE_TELEGRAM_ID_A)
+    db_session.add(user)
+    await db_session.flush()
+
+    deck = Deck(owner_id=user.telegram_id, title="Attempt SetNull Deck", level="A2")
+    training_session = TrainingSession(
+        user_id=user.telegram_id,
+        mode="mix",
+        total_exercises=3,
+        status="completed",
+        created_at=FIXED_UTC_1,
+    )
+    db_session.add_all([deck, training_session])
+    await db_session.flush()
+
+    word = Word(deck_id=deck.id, word_de="das Beispiel", translation_ua="приклад", source="text")
+    db_session.add(word)
+    await db_session.flush()
+
+    attempt_orm_unloaded = Attempt(
+        session_id=training_session.id,
+        user_id=user.telegram_id,
+        word_ids=[word.id],
+        exercise_type="translation",
+        level="A2",
+        grammar_topic="Perfekt",
+        question_payload={"task_text": "q1"},
+        user_answer="a1",
+        created_at=FIXED_UTC_1,
+    )
+    attempt_orm_loaded = Attempt(
+        session_id=training_session.id,
+        user_id=user.telegram_id,
+        word_ids=[word.id],
+        exercise_type="translation",
+        level="A2",
+        grammar_topic="Perfekt",
+        question_payload={"task_text": "q2"},
+        user_answer="a2",
+        created_at=FIXED_UTC_1,
+    )
+    attempt_sql = Attempt(
+        session_id=training_session.id,
+        user_id=user.telegram_id,
+        word_ids=[word.id],
+        exercise_type="translation",
+        level="A2",
+        grammar_topic="Perfekt",
+        question_payload={"task_text": "q3"},
+        user_answer="a3",
+        created_at=FIXED_UTC_1,
+    )
+    db_session.add_all([attempt_orm_unloaded, attempt_orm_loaded, attempt_sql])
+    await db_session.flush()
+
+    log_orm_unloaded = ReviewLog(
+        user_id=user.telegram_id,
+        word_id=word.id,
+        attempt_id=attempt_orm_unloaded.id,
+        rating=3,
+        source="session",
+        state_before=0,
+        state_after=1,
+        reviewed_at=FIXED_UTC_1,
+    )
+    log_orm_loaded = ReviewLog(
+        user_id=user.telegram_id,
+        word_id=word.id,
+        attempt_id=attempt_orm_loaded.id,
+        rating=4,
+        source="session",
+        state_before=1,
+        state_after=2,
+        reviewed_at=FIXED_UTC_1,
+    )
+    log_sql = ReviewLog(
+        user_id=user.telegram_id,
+        word_id=word.id,
+        attempt_id=attempt_sql.id,
+        rating=2,
+        source="session",
+        state_before=2,
+        state_after=2,
+        reviewed_at=FIXED_UTC_2,
+    )
+    db_session.add_all([log_orm_unloaded, log_orm_loaded, log_sql])
+    await db_session.commit()
+
+    log_orm_unloaded_id = log_orm_unloaded.id
+    log_orm_loaded_id = log_orm_loaded.id
+    log_sql_id = log_sql.id
+    attempt_orm_unloaded_id = attempt_orm_unloaded.id
+    attempt_orm_loaded_id = attempt_orm_loaded.id
+    attempt_sql_id = attempt_sql.id
+
+    # 1. ORM delete when attempt.review_logs is NOT loaded -> DB ON DELETE SET NULL preserves row
+    db_session.expire_all()
+    fetched_unloaded = await db_session.get(Attempt, attempt_orm_unloaded_id)
+    assert fetched_unloaded is not None
+    await db_session.delete(fetched_unloaded)
+    await db_session.commit()
+    db_session.expire_all()
+
+    preserved_unloaded = await db_session.get(ReviewLog, log_orm_unloaded_id)
+    assert preserved_unloaded is not None
+    assert preserved_unloaded.attempt_id is None
+    assert preserved_unloaded.rating == 3
+
+    # 2. ORM delete when attempt.review_logs IS eagerly loaded -> still SET NULL, no cascade delete
+    fetched_loaded = await db_session.get(Attempt, attempt_orm_loaded_id)
+    assert fetched_loaded is not None
+    loaded_logs = (
+        (
+            await db_session.execute(
+                select(ReviewLog).where(ReviewLog.attempt_id == attempt_orm_loaded_id),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(loaded_logs) == 1
+    assert loaded_logs[0].attempt_id == attempt_orm_loaded_id
+    await db_session.delete(fetched_loaded)
+    await db_session.commit()
+    db_session.expire_all()
+
+    preserved_loaded = await db_session.get(ReviewLog, log_orm_loaded_id)
+    assert preserved_loaded is not None
+    assert preserved_loaded.attempt_id is None
+    assert preserved_loaded.rating == 4
+
+    # 3. Direct SQL DELETE FROM attempts -> PostgreSQL ON DELETE SET NULL preserves row
+    await db_session.execute(delete(Attempt).where(Attempt.id == attempt_sql_id))
+    await db_session.commit()
+    db_session.expire_all()
+
+    preserved_sql = await db_session.get(ReviewLog, log_sql_id)
+    assert preserved_sql is not None
+    assert preserved_sql.attempt_id is None
+    assert preserved_sql.rating == 2
+
+
+async def test_review_log_duration_ms_check_constraint_boundaries(
+    db_session: AsyncSession,
+) -> None:
+    """ck_review_log_duration_ms_range accepts NULL, 0, mid, 3600000 and rejects -1 & 3600001."""
+    user = User(telegram_id=LARGE_TELEGRAM_ID_A)
+    db_session.add(user)
+    await db_session.flush()
+
+    deck = Deck(owner_id=user.telegram_id, title="Duration Check Deck", level="A1")
+    db_session.add(deck)
+    await db_session.flush()
+
+    word = Word(deck_id=deck.id, word_de="die Sekunde", translation_ua="секунда", source="text")
+    db_session.add(word)
+    await db_session.commit()
+    word_id = word.id
+
+    valid_durations = (None, 0, 1500, 3_600_000)
+    valid_rows = [
+        ReviewLog(
+            user_id=LARGE_TELEGRAM_ID_A,
+            word_id=word_id,
+            duration_ms=dur,
+            rating=3,
+            source="cards",
+            state_before=0,
+            state_after=1,
+            reviewed_at=FIXED_UTC_1,
+        )
+        for dur in valid_durations
+    ]
+    db_session.add_all(valid_rows)
+    await db_session.commit()
+
+    persisted_durations = [
+        (await db_session.get(ReviewLog, row.id)).duration_ms  # type: ignore[union-attr]
+        for row in valid_rows
+    ]
+    assert persisted_durations == [None, 0, 1500, 3_600_000]
+
+    for invalid_duration in (-1, 3_600_001):
+        db_session.add(
+            ReviewLog(
+                user_id=LARGE_TELEGRAM_ID_A,
+                word_id=word_id,
+                duration_ms=invalid_duration,
+                rating=3,
+                source="cards",
+                state_before=0,
+                state_after=1,
+                reviewed_at=FIXED_UTC_1,
+            ),
+        )
+        with pytest.raises(IntegrityError):
+            await db_session.flush()
+        await db_session.rollback()

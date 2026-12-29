@@ -14,6 +14,7 @@ from app.core.fsrs_engine import (
     CARD_STATE_NEW,
     CARD_STATE_RELEARNING,
     CARD_STATE_REVIEW,
+    MAX_REVIEW_DURATION_MS,
     VALID_REVIEW_SOURCES,
     ReviewSource,
     WordRatingInput,
@@ -28,7 +29,10 @@ from app.core.fsrs_engine import (
     review_card,
     select_target_words,
 )
-from app.db.models import Deck, ReviewLog, User, UserWordFSRS, Word
+from app.core.fsrs_engine import (
+    __all__ as FSRS_ENGINE_EXPORTS,
+)
+from app.db.models import Attempt, Deck, ReviewLog, TrainingSession, User, UserWordFSRS, Word
 
 FIXED_NOW = datetime(2026, 3, 15, 12, 0, 0, tzinfo=UTC)
 FIXED_EARLIER = datetime(2026, 3, 10, 9, 0, 0, tzinfo=UTC)
@@ -1786,3 +1790,149 @@ async def test_get_user_review_logs_filtering_bounds_ordering_isolation_and_vali
                 USER_A_ID,
                 limit=bad_limit,  # type: ignore[arg-type]
             )
+
+
+def test_max_review_duration_ms_constant_and_export() -> None:
+    assert MAX_REVIEW_DURATION_MS == 3_600_000
+    assert "MAX_REVIEW_DURATION_MS" in FSRS_ENGINE_EXPORTS
+
+
+async def test_apply_word_ratings_validates_attempt_id_and_duration_ms_before_db_access() -> None:
+    class ForbiddenDB:
+        async def execute(self, *args: object, **kwargs: object) -> object:
+            raise AssertionError("DB must not be queried on validation failure")
+
+        def add(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("DB.add must not be called on validation failure")
+
+        async def flush(self) -> None:
+            raise AssertionError("DB.flush must not be called on validation failure")
+
+    forbidden_db: AsyncSession = ForbiddenDB()  # type: ignore[assignment]
+
+    # Validation happens even when ratings is empty
+    for bad_attempt_id in (0, -1, 2_147_483_648, True, False, 1.5, "1"):
+        with pytest.raises(ValueError, match="attempt_id"):
+            await apply_word_ratings(
+                forbidden_db,
+                USER_A_ID,
+                [],
+                attempt_id=bad_attempt_id,  # type: ignore[arg-type]
+                now=FIXED_NOW,
+            )
+
+    for bad_duration in (-1, MAX_REVIEW_DURATION_MS + 1, True, False, 12.5, "1000"):
+        with pytest.raises(ValueError, match="duration_ms"):
+            await apply_word_ratings(
+                forbidden_db,
+                USER_A_ID,
+                [],
+                duration_ms=bad_duration,  # type: ignore[arg-type]
+                now=FIXED_NOW,
+            )
+
+
+async def test_apply_word_ratings_persists_attempt_id_and_duration_ms_and_rejects_without_mutation(
+    db_session: AsyncSession,
+) -> None:
+    _, deck = await _seed_user_deck(db_session, USER_A_ID)
+    word, _ = await _seed_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck.id,
+        word_de="die Uhr",
+        translation_ua="годинник",
+        due_at=FIXED_EARLIER,
+        reps=0,
+    )
+    training_session = TrainingSession(
+        user_id=USER_A_ID,
+        mode="mix",
+        total_exercises=1,
+        status="active",
+        created_at=FIXED_NOW,
+    )
+    db_session.add(training_session)
+    await db_session.flush()
+
+    attempt = Attempt(
+        session_id=training_session.id,
+        user_id=USER_A_ID,
+        word_ids=[word.id],
+        exercise_type="translation",
+        level="A1",
+        grammar_topic="Präsens",
+        question_payload={"task_text": "q"},
+        created_at=FIXED_NOW,
+    )
+    db_session.add(attempt)
+    await db_session.commit()
+
+    # Invalid attempt_id / duration_ms with non-empty ratings must NOT mutate DB
+    with pytest.raises(ValueError, match="duration_ms"):
+        await apply_word_ratings(
+            db_session,
+            USER_A_ID,
+            [(word.id, 3)],
+            duration_ms=-1,
+            now=FIXED_NOW,
+        )
+    with pytest.raises(ValueError, match="attempt_id"):
+        await apply_word_ratings(
+            db_session,
+            USER_A_ID,
+            [(word.id, 3)],
+            attempt_id=0,
+            now=FIXED_NOW,
+        )
+
+    unchanged_card = await db_session.get(UserWordFSRS, (USER_A_ID, word.id))
+    assert unchanged_card is not None
+    assert unchanged_card.reps == 0
+    assert (await db_session.execute(select(ReviewLog))).scalars().all() == []
+
+    # 1. Backward-compatible call (omitting attempt_id & duration_ms -> both NULL)
+    await apply_word_ratings(
+        db_session,
+        USER_A_ID,
+        [(word.id, 3)],
+        source="cards",
+        now=FIXED_NOW,
+    )
+    # 2. Boundary duration_ms=0 + valid attempt_id
+    await apply_word_ratings(
+        db_session,
+        USER_A_ID,
+        [(word.id, 4)],
+        source="session",
+        attempt_id=attempt.id,
+        duration_ms=0,
+        now=FIXED_NOW + timedelta(minutes=1),
+    )
+    # 3. Boundary duration_ms=MAX_REVIEW_DURATION_MS with attempt_id=None
+    await apply_word_ratings(
+        db_session,
+        USER_A_ID,
+        [(word.id, 2)],
+        source="cards",
+        duration_ms=MAX_REVIEW_DURATION_MS,
+        now=FIXED_NOW + timedelta(minutes=2),
+    )
+    await db_session.commit()
+
+    logs = (
+        (
+            await db_session.execute(
+                select(ReviewLog)
+                .where(ReviewLog.user_id == USER_A_ID)
+                .order_by(ReviewLog.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert [(log.source, log.attempt_id, log.duration_ms, log.rating) for log in logs] == [
+        ("cards", None, None, 3),
+        ("session", attempt.id, 0, 4),
+        ("cards", None, MAX_REVIEW_DURATION_MS, 2),
+    ]

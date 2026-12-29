@@ -6501,3 +6501,116 @@ async def test_answer_phase3_incompatible_conflicts_legacy_null_and_abandoned_re
             await cleanup_db.execute(delete(User).where(User.telegram_id.in_(test_ids)))
             await cleanup_db.commit()
         await engine.dispose()
+
+
+async def test_session_answer_records_attempt_id_enforces_hint_cap_and_avoids_replay_duplicates(
+    sessions_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """POST /sessions/{id}/answer writes ReviewLog.attempt_id (duration_ms=None), caps hint,
+    and idempotent replay does not duplicate ReviewLog rows."""
+    await seed_user_with_words(
+        db_session,
+        telegram_id=USER_A_ID,
+        words_data=[
+            ("der Bahnhof", "вокзал"),
+            ("die Abfahrt", "відправлення"),
+            ("das Gleis", "колія"),
+        ],
+        exercises_per_set=2,
+    )
+    headers = build_tma_headers(USER_A_ID)
+
+    start_resp = await sessions_client.post(
+        "/api/sessions/start",
+        json={"total_exercises": 2},
+        headers=headers,
+    )
+    assert start_resp.status_code == 201
+    sid = start_resp.json()["session_id"]
+    attempt_1_id = start_resp.json()["attempt_id"]
+
+    # Exercise 1: request hint first -> backend must cap review_log.rating <= 2 AND set attempt_id
+    hint_resp = await sessions_client.post(f"/api/sessions/{sid}/hint", headers=headers)
+    assert hint_resp.status_code == 200
+    assert hint_resp.json()["used_hint"] is True
+
+    answer_1 = await sessions_client.post(
+        f"/api/sessions/{sid}/answer",
+        json={"user_answer": "Ich bin am Bahnhof.", "attempt_id": attempt_1_id},
+        headers=headers,
+    )
+    assert answer_1.status_code == 200
+    assert answer_1.json()["used_hint"] is True
+    attempt_2_id = answer_1.json()["next_attempt_id"]
+    assert attempt_2_id is not None
+
+    # Idempotent replay for exercise 1 must return 200 and NOT add duplicate review_log rows
+    replay_1 = await sessions_client.post(
+        f"/api/sessions/{sid}/answer",
+        json={"user_answer": "Ich bin am Bahnhof.", "attempt_id": attempt_1_id},
+        headers=headers,
+    )
+    assert replay_1.status_code == 200
+    assert replay_1.json() == answer_1.json()
+
+    # Exercise 2 (final, no hint): completes session and links ReviewLog to attempt_2_id
+    answer_2 = await sessions_client.post(
+        f"/api/sessions/{sid}/answer",
+        json={"user_answer": "Der Zug fährt von Gleis 3 ab.", "attempt_id": attempt_2_id},
+        headers=headers,
+    )
+    assert answer_2.status_code == 200
+    assert answer_2.json()["status"] == "completed"
+
+    # Idempotent replay for completed exercise 2 must NOT add duplicate review_log rows
+    replay_2 = await sessions_client.post(
+        f"/api/sessions/{sid}/answer",
+        json={"user_answer": "Der Zug fährt von Gleis 3 ab.", "attempt_id": attempt_2_id},
+        headers=headers,
+    )
+    assert replay_2.status_code == 200
+    assert replay_2.json() == answer_2.json()
+
+    logs_1 = (
+        (
+            await db_session.execute(
+                select(ReviewLog)
+                .where(ReviewLog.user_id == USER_A_ID, ReviewLog.attempt_id == attempt_1_id)
+                .order_by(ReviewLog.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    logs_2 = (
+        (
+            await db_session.execute(
+                select(ReviewLog)
+                .where(ReviewLog.user_id == USER_A_ID, ReviewLog.attempt_id == attempt_2_id)
+                .order_by(ReviewLog.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    all_logs = (
+        (await db_session.execute(select(ReviewLog).where(ReviewLog.user_id == USER_A_ID)))
+        .scalars()
+        .all()
+    )
+
+    assert len(logs_1) == len(answer_1.json()["evaluation"]["word_ratings"])
+    assert len(logs_1) > 0
+    assert all(log.source == "session" for log in logs_1)
+    assert all(log.attempt_id == attempt_1_id for log in logs_1)
+    assert all(log.duration_ms is None for log in logs_1)
+    assert all(log.rating <= 2 for log in logs_1)
+
+    assert len(logs_2) == len(answer_2.json()["evaluation"]["word_ratings"])
+    assert len(logs_2) > 0
+    assert all(log.source == "session" for log in logs_2)
+    assert all(log.attempt_id == attempt_2_id for log in logs_2)
+    assert all(log.duration_ms is None for log in logs_2)
+
+    assert len(all_logs) == len(logs_1) + len(logs_2)

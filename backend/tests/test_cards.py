@@ -2992,3 +2992,129 @@ async def test_readonly_card_endpoints_previews_and_invalid_review_ids_never_wri
 
     all_logs = (await db_session.execute(select(ReviewLog))).scalars().all()
     assert all_logs == []
+
+
+def test_card_review_request_duration_ms_schema_validation() -> None:
+    assert CardReviewRequest(rating=3).duration_ms is None
+    assert CardReviewRequest(rating=3, duration_ms=None).duration_ms is None
+    assert CardReviewRequest(rating=3, duration_ms=0).duration_ms == 0
+    assert CardReviewRequest(rating=3, duration_ms=1_500).duration_ms == 1_500
+    assert CardReviewRequest(rating=3, duration_ms=3_600_000).duration_ms == 3_600_000
+
+    for bad_duration in (-1, 3_600_001, True, False, 12.5, 10.0, "1000"):
+        with pytest.raises(ValidationError):
+            CardReviewRequest.model_validate({"rating": 3, "duration_ms": bad_duration})
+
+    with pytest.raises(ValidationError):
+        CardReviewRequest.model_validate({"rating": 3, "duration_ms": 500, "extra": 1})
+
+
+async def test_card_review_persists_duration_ms_boundaries_validation_auth_and_isolation(
+    cards_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    _, deck_a = await _seed_user_with_deck(db_session, USER_A_ID)
+    _, deck_b = await _seed_user_with_deck(db_session, USER_B_ID)
+
+    w_a, _ = await _add_word_card(
+        db_session,
+        user_id=USER_A_ID,
+        deck_id=deck_a.id,
+        word_de="die Dauer",
+        translation_ua="тривалість",
+        part_of_speech="noun",
+        state=0,
+        reps=0,
+        due_at=FIXED_NOW,
+    )
+    w_b, _ = await _add_word_card(
+        db_session,
+        user_id=USER_B_ID,
+        deck_id=deck_b.id,
+        word_de="die Minute",
+        translation_ua="хвилина",
+        part_of_speech="noun",
+        state=0,
+        reps=0,
+        due_at=FIXED_NOW,
+    )
+    await db_session.commit()
+
+    headers_a_tma = build_tma_headers(USER_A_ID)
+    headers_a_bot = build_bot_headers(USER_A_ID)
+
+    # 1. Invalid duration_ms payloads return HTTP 422 and create zero ReviewLog rows
+    invalid_payloads: list[dict[str, Any]] = [
+        {"rating": 3, "duration_ms": -1},
+        {"rating": 3, "duration_ms": 3_600_001},
+        {"rating": 3, "duration_ms": True},
+        {"rating": 3, "duration_ms": False},
+        {"rating": 3, "duration_ms": 12.5},
+        {"rating": 3, "duration_ms": 10.0},
+        {"rating": 3, "duration_ms": "1000"},
+        {"rating": 3, "duration_ms": 500, "unexpected": "x"},
+    ]
+    for payload in invalid_payloads:
+        resp_422 = await cards_client.post(
+            f"/api/cards/{w_a.id}/review",
+            json=payload,
+            headers=headers_a_tma,
+        )
+        assert resp_422.status_code == 422, (
+            f"Expected 422 for {payload!r}, got {resp_422.status_code}"
+        )
+
+    # 2. Missing auth -> 401; foreign word_id with valid duration_ms -> 404; zero ReviewLog rows
+    resp_401 = await cards_client.post(
+        f"/api/cards/{w_a.id}/review",
+        json={"rating": 3, "duration_ms": 1200},
+    )
+    assert resp_401.status_code == 401
+
+    resp_404_foreign = await cards_client.post(
+        f"/api/cards/{w_b.id}/review",
+        json={"rating": 3, "duration_ms": 1200},
+        headers=headers_a_tma,
+    )
+    assert resp_404_foreign.status_code == 404
+
+    assert (await db_session.execute(select(ReviewLog))).scalars().all() == []
+
+    # 3. Valid requests across omitted, null, 0, mid, and 3_600_000 (both TMA & Bot auth)
+    valid_cases: list[tuple[dict[str, Any], dict[str, str], int | None]] = [
+        ({"rating": 3}, headers_a_tma, None),
+        ({"rating": 3, "duration_ms": None}, headers_a_bot, None),
+        ({"rating": 4, "duration_ms": 0}, headers_a_tma, 0),
+        ({"rating": 2, "duration_ms": 2_450}, headers_a_bot, 2_450),
+        ({"rating": 3, "duration_ms": 3_600_000}, headers_a_tma, 3_600_000),
+    ]
+    for payload, headers, _ in valid_cases:
+        resp_ok = await cards_client.post(
+            f"/api/cards/{w_a.id}/review",
+            json=payload,
+            headers=headers,
+        )
+        assert resp_ok.status_code == 200
+        assert set(resp_ok.json().keys()) == EXPECTED_REVIEW_RESPONSE_KEYS
+
+    logs = (
+        (
+            await db_session.execute(
+                select(ReviewLog)
+                .where(ReviewLog.user_id == USER_A_ID)
+                .order_by(ReviewLog.id.asc()),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert [(log.source, log.attempt_id, log.duration_ms) for log in logs] == [
+        ("cards", None, expected_dur) for _, _, expected_dur in valid_cases
+    ]
+    # User B remains completely untouched
+    logs_b = (
+        (await db_session.execute(select(ReviewLog).where(ReviewLog.user_id == USER_B_ID)))
+        .scalars()
+        .all()
+    )
+    assert logs_b == []

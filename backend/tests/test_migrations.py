@@ -27,6 +27,7 @@ EXPECTED_CUSTOM_INDEXES = frozenset(
         "ix_user_word_fsrs_user_id_due_at",
         "ix_review_log_user_id_reviewed_at_desc",
         "ix_review_log_user_id_word_id_reviewed_at",
+        "ix_review_log_attempt_id",
         "ix_attempts_user_id_created_at_desc",
         "uq_words_deck_id_word_de_normalized",
         "uq_weekly_snapshots_user_id_week_start",
@@ -180,6 +181,12 @@ async def test_required_indexes_exist_in_pg_indexes(db_session: AsyncSession) ->
     rl_word_table, rl_word_def = indexes["ix_review_log_user_id_word_id_reviewed_at"]
     assert rl_word_table == "review_log"
     assert "(user_id, word_id, reviewed_at)" in rl_word_def
+
+    # 6b. review_log(attempt_id)
+    assert "ix_review_log_attempt_id" in indexes
+    rl_attempt_table, rl_attempt_def = indexes["ix_review_log_attempt_id"]
+    assert rl_attempt_table == "review_log"
+    assert "(attempt_id)" in rl_attempt_def
 
     # 7. Partial unique index on sessions(user_id) WHERE status IN ('active', 'generating')
     assert "uq_sessions_one_active_or_generating_per_user" in indexes
@@ -1265,5 +1272,511 @@ async def test_attempt_evaluation_payload_migration_cycle_preserves_existing_att
             await conn.execute(
                 text("DELETE FROM users WHERE telegram_id = :uid"),
                 {"uid": migration_user_id},
+            )
+        await engine.dispose()
+
+
+async def _fetch_review_log_schema(
+    database_url: str,
+) -> tuple[dict[str, tuple[str, str]], set[str], dict[str, str]]:
+    engine = create_async_db_engine(database_url, poolclass=NullPool)
+    try:
+        async with engine.connect() as conn:
+            col_rows = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT column_name, data_type, is_nullable
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public' AND table_name = 'review_log'
+                        """,
+                    ),
+                )
+            ).all()
+            cols = {row.column_name: (row.data_type, row.is_nullable) for row in col_rows}
+
+            check_rows = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT con.conname
+                        FROM pg_constraint con
+                        JOIN pg_class rel ON rel.oid = con.conrelid
+                        JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                        WHERE nsp.nspname = 'public'
+                          AND rel.relname = 'review_log'
+                          AND con.contype = 'c'
+                        """,
+                    ),
+                )
+            ).all()
+            checks = {row.conname for row in check_rows}
+
+            fk_rows = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT con.conname, con.confdeltype::text AS confdeltype
+                        FROM pg_constraint con
+                        JOIN pg_class rel ON rel.oid = con.conrelid
+                        JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                        WHERE nsp.nspname = 'public'
+                          AND rel.relname = 'review_log'
+                          AND con.contype = 'f'
+                        """,
+                    ),
+                )
+            ).all()
+            fks = {row.conname: row.confdeltype for row in fk_rows}
+            return cols, checks, fks
+    finally:
+        await engine.dispose()
+
+
+async def test_review_log_attempt_id_duration_ms_migration_and_backfill_cycle(
+    test_database_url: str,
+    alembic_runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    user_a_id = 9_880_000_009
+    user_b_id = 9_880_000_010
+    engine = create_async_db_engine(test_database_url, poolclass=NullPool)
+    try:
+        # 1. Downgrade to parent revision a6f012c57d8f (before attempt_id & duration_ms)
+        down_prev = alembic_runner(test_database_url, "downgrade", "a6f012c57d8f")
+        assert down_prev.returncode == 0, (
+            f"STDERR:\n{down_prev.stderr}\nSTDOUT:\n{down_prev.stdout}"
+        )
+
+        cols_before, checks_before, fks_before = await _fetch_review_log_schema(test_database_url)
+        _, indexes_before = await _fetch_public_tables_and_indexes(test_database_url)
+        assert "attempt_id" not in cols_before
+        assert "duration_ms" not in cols_before
+        assert "ck_review_log_duration_ms_range" not in checks_before
+        assert "fk_review_log_attempt_id_attempts" not in fks_before
+        assert "ix_review_log_attempt_id" not in indexes_before
+
+        # 2. Seed rich historical data covering both JSONB formats, dedup, malformed rows,
+        #    deleted words, unfinished/future attempts, post-c26b8393eab5 rows, and 2 users.
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id IN (:ua, :ub)"),
+                {"ua": user_a_id, "ub": user_b_id},
+            )
+            await conn.execute(
+                text("INSERT INTO users (telegram_id) VALUES (:ua), (:ub)"),
+                {"ua": user_a_id, "ub": user_b_id},
+            )
+            deck_a_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO decks (owner_id, title, level) "
+                        "VALUES (:uid, 'Backfill Deck A', 'B1') RETURNING id",
+                    ),
+                    {"uid": user_a_id},
+                )
+            ).scalar_one()
+            deck_b_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO decks (owner_id, title, level) "
+                        "VALUES (:uid, 'Backfill Deck B', 'A2') RETURNING id",
+                    ),
+                    {"uid": user_b_id},
+                )
+            ).scalar_one()
+
+            word_ids_a: list[int] = []
+            for idx in range(1, 7):
+                wid = (
+                    await conn.execute(
+                        text(
+                            "INSERT INTO words (deck_id, word_de, translation_ua) "
+                            "VALUES (:did, :de, :ua) RETURNING id",
+                        ),
+                        {"did": deck_a_id, "de": f"das Wort{idx}", "ua": f"слово{idx}"},
+                    )
+                ).scalar_one()
+                word_ids_a.append(wid)
+            w1, w2, w3, w4, w5, w_deleted = word_ids_a
+
+            w_b1 = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO words (deck_id, word_de, translation_ua) "
+                        "VALUES (:did, 'die Reise', 'подорож') RETURNING id",
+                    ),
+                    {"did": deck_b_id},
+                )
+            ).scalar_one()
+
+            # Delete w_deleted so backfill sees a dangling word_id reference in fsrs_ratings
+            await conn.execute(text("DELETE FROM words WHERE id = :wid"), {"wid": w_deleted})
+
+            sess_a_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO sessions (user_id, mode, total_exercises, status) "
+                        "VALUES (:uid, 'mix', 5, 'completed') RETURNING id",
+                    ),
+                    {"uid": user_a_id},
+                )
+            ).scalar_one()
+            sess_b_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO sessions (user_id, mode, total_exercises, status) "
+                        "VALUES (:uid, 'mix', 1, 'completed') RETURNING id",
+                    ),
+                    {"uid": user_b_id},
+                )
+            ).scalar_one()
+
+            # Attempt 1: array-of-objects with fsrs_rating, rating key, null fallback, duplicate
+            # word_id in same attempt, deleted word_id, and malformed items.
+            att_array_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO attempts ("
+                        "session_id, user_id, word_ids, exercise_type, level, grammar_topic, "
+                        "question_payload, user_answer, fsrs_ratings, created_at"
+                        ") VALUES ("
+                        ":sid, :uid, CAST(:wids AS jsonb), 'translation', 'B1', 'Präsens', "
+                        "'{\"task_text\": \"t1\"}'::jsonb, 'Antwort 1', CAST(:ratings AS jsonb), "
+                        "TIMESTAMPTZ '2026-04-01 10:00:00+00'"
+                        ") RETURNING id",
+                    ),
+                    {
+                        "sid": sess_a_id,
+                        "uid": user_a_id,
+                        "wids": f"[{w1}, {w2}, {w3}]",
+                        "ratings": (
+                            "["
+                            f'{{"word_id": {w1}, "fsrs_rating": 3}},'
+                            f'{{"word_id": {w1}, "fsrs_rating": 4}},'
+                            f'{{"word_id": {w2}, "rating": 2}},'
+                            f'{{"word_id": {w3}, "fsrs_rating": null, "rating": 4}},'
+                            f'{{"word_id": {w_deleted}, "fsrs_rating": 3}},'
+                            f'{{"word_id": {w4}, "fsrs_rating": true}},'
+                            f'{{"word_id": {w4}, "fsrs_rating": false}},'
+                            f'{{"word_id": {w4}, "fsrs_rating": 3.5}},'
+                            f'{{"word_id": {w4}, "fsrs_rating": 2.0}},'
+                            f'{{"word_id": {w4}, "fsrs_rating": "3"}},'
+                            f'{{"word_id": {w4}, "fsrs_rating": 0}},'
+                            f'{{"word_id": {w4}, "fsrs_rating": 5}},'
+                            '{"word_id": "abc", "fsrs_rating": 3},'
+                            '{"word_id": true, "fsrs_rating": 3},'
+                            '{"word_id": 12.5, "fsrs_rating": 3},'
+                            '{"word_id": 0, "fsrs_rating": 3},'
+                            '{"word_id": 2147483648, "fsrs_rating": 3},'
+                            '{"word_id": 99999999999999999999999, "fsrs_rating": 3},'
+                            '123, "bad", null, true'
+                            "]"
+                        ),
+                    },
+                )
+            ).scalar_one()
+
+            # Attempt 2: legacy dict format (plain int + nested object with fsrs_rating/rating
+            # + malformed keys/values + deleted word_id).
+            att_dict_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO attempts ("
+                        "session_id, user_id, word_ids, exercise_type, level, grammar_topic, "
+                        "question_payload, user_answer, fsrs_ratings, created_at"
+                        ") VALUES ("
+                        ":sid, :uid, CAST(:wids AS jsonb), 'fill_blank', 'A2', 'Perfekt', "
+                        "'{\"task_text\": \"t2\"}'::jsonb, 'Antwort 2', CAST(:ratings AS jsonb), "
+                        "TIMESTAMPTZ '2026-04-02 10:00:00+00'"
+                        ") RETURNING id",
+                    ),
+                    {
+                        "sid": sess_a_id,
+                        "uid": user_a_id,
+                        "wids": f"[{w4}, {w5}]",
+                        "ratings": (
+                            "{"
+                            f'"{w4}": 1,'
+                            f'"{w5}": {{"fsrs_rating": 4}},'
+                            f'"{w2}": {{"rating": 3}},'
+                            f'"{w_deleted}": 3,'
+                            '"abc": 3,'
+                            '"0": 3,'
+                            '"2147483648": 3,'
+                            '"9999999999999999999999": 3,'
+                            f'"{w1}": true,'
+                            f'"{w3}": 3.5'
+                            "}"
+                        ),
+                    },
+                )
+            ).scalar_one()
+
+            # Attempt 3: malformed top-level JSONB payloads ([], {}, scalar int/str/bool/null)
+            for idx, bad_json in enumerate(("[]", "{}", "42", '"oops"', "true", "null")):
+                await conn.execute(
+                    text(
+                        "INSERT INTO attempts ("
+                        "session_id, user_id, word_ids, exercise_type, level, grammar_topic, "
+                        "question_payload, user_answer, fsrs_ratings, created_at"
+                        ") VALUES ("
+                        ":sid, :uid, '[]'::jsonb, 'translation', 'A1', 'Präsens', "
+                        '\'{"task_text": "bad"}\'::jsonb, :ans, CAST(:ratings AS jsonb), '
+                        "TIMESTAMPTZ '2026-04-03 10:00:00+00'"
+                        ")",
+                    ),
+                    {
+                        "sid": sess_a_id,
+                        "uid": user_a_id,
+                        "ans": f"Bad {idx}",
+                        "ratings": bad_json,
+                    },
+                )
+
+            # Attempt 4: unfinished (user_answer IS NULL) -> MUST be skipped
+            await conn.execute(
+                text(
+                    "INSERT INTO attempts ("
+                    "session_id, user_id, word_ids, exercise_type, level, grammar_topic, "
+                    "question_payload, user_answer, fsrs_ratings, created_at"
+                    ") VALUES ("
+                    ":sid, :uid, CAST(:wids AS jsonb), 'translation', 'A1', 'Präsens', "
+                    '\'{"task_text": "unfinished"}\'::jsonb, NULL, CAST(:ratings AS jsonb), '
+                    "TIMESTAMPTZ '2026-04-04 10:00:00+00'"
+                    ")",
+                ),
+                {
+                    "sid": sess_a_id,
+                    "uid": user_a_id,
+                    "wids": f"[{w1}]",
+                    "ratings": f'[{{"word_id": {w1}, "fsrs_rating": 3}}]',
+                },
+            )
+
+            # Attempt 5: future created_at (> NOW()) -> MUST be skipped
+            await conn.execute(
+                text(
+                    "INSERT INTO attempts ("
+                    "session_id, user_id, word_ids, exercise_type, level, grammar_topic, "
+                    "question_payload, user_answer, fsrs_ratings, created_at"
+                    ") VALUES ("
+                    ":sid, :uid, CAST(:wids AS jsonb), 'translation', 'A1', 'Präsens', "
+                    "'{\"task_text\": \"future\"}'::jsonb, 'Future answer', "
+                    "CAST(:ratings AS jsonb), "
+                    "NOW() + INTERVAL '2 days'"
+                    ")",
+                ),
+                {
+                    "sid": sess_a_id,
+                    "uid": user_a_id,
+                    "wids": f"[{w1}]",
+                    "ratings": f'[{{"word_id": {w1}, "fsrs_rating": 4}}]',
+                },
+            )
+
+            # Attempt 6: already has a post-c26b8393eab5 session row in review_log for w1,
+            # plus a 'cards' row at the same timestamp for w2 (w1 skipped, w2 still backfilled!).
+            att_existing_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO attempts ("
+                        "session_id, user_id, word_ids, exercise_type, level, grammar_topic, "
+                        "question_payload, user_answer, fsrs_ratings, created_at"
+                        ") VALUES ("
+                        ":sid, :uid, CAST(:wids AS jsonb), 'translation', 'A2', 'Dativ', "
+                        "'{\"task_text\": \"existing\"}'::jsonb, 'Existing', "
+                        "CAST(:ratings AS jsonb), "
+                        "TIMESTAMPTZ '2026-04-05 10:00:00+00'"
+                        ") RETURNING id",
+                    ),
+                    {
+                        "sid": sess_a_id,
+                        "uid": user_a_id,
+                        "wids": f"[{w1}, {w2}]",
+                        "ratings": (
+                            f'[{{"word_id": {w1}, "fsrs_rating": 3}}, '
+                            f'{{"word_id": {w2}, "fsrs_rating": 4}}]'
+                        ),
+                    },
+                )
+            ).scalar_one()
+
+            existing_session_log_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO review_log "
+                        "(user_id, word_id, rating, source, state_before, state_after, "
+                        "reviewed_at) VALUES "
+                        "(:uid, :wid, 3, 'session', 1, 2, TIMESTAMPTZ '2026-04-05 10:00:00+00') "
+                        "RETURNING id",
+                    ),
+                    {"uid": user_a_id, "wid": w1},
+                )
+            ).scalar_one()
+            existing_cards_log_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO review_log "
+                        "(user_id, word_id, rating, source, state_before, state_after, "
+                        "reviewed_at) VALUES "
+                        "(:uid, :wid, 2, 'cards', 0, 1, TIMESTAMPTZ '2026-04-05 10:00:00+00') "
+                        "RETURNING id",
+                    ),
+                    {"uid": user_a_id, "wid": w2},
+                )
+            ).scalar_one()
+
+            # User B historical attempt
+            att_b_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO attempts ("
+                        "session_id, user_id, word_ids, exercise_type, level, grammar_topic, "
+                        "question_payload, user_answer, fsrs_ratings, created_at"
+                        ") VALUES ("
+                        ":sid, :uid, CAST(:wids AS jsonb), 'translation', 'A2', 'Perfekt', "
+                        "'{\"task_text\": \"b1\"}'::jsonb, 'Reise', CAST(:ratings AS jsonb), "
+                        "TIMESTAMPTZ '2026-04-06 10:00:00+00'"
+                        ") RETURNING id",
+                    ),
+                    {
+                        "sid": sess_b_id,
+                        "uid": user_b_id,
+                        "wids": f"[{w_b1}]",
+                        "ratings": f'{{"{w_b1}": 3}}',
+                    },
+                )
+            ).scalar_one()
+
+        # 3. Upgrade to 0e7da443e470 -> schema objects + one-time idempotent backfill applied
+        up_rev = alembic_runner(test_database_url, "upgrade", "0e7da443e470")
+        assert up_rev.returncode == 0, f"STDERR:\n{up_rev.stderr}\nSTDOUT:\n{up_rev.stdout}"
+
+        cols_after, checks_after, fks_after = await _fetch_review_log_schema(test_database_url)
+        _, indexes_after = await _fetch_public_tables_and_indexes(test_database_url)
+        assert cols_after["attempt_id"] == ("integer", "YES")
+        assert cols_after["duration_ms"] == ("integer", "YES")
+        assert "ck_review_log_duration_ms_range" in checks_after
+        assert fks_after["fk_review_log_attempt_id_attempts"] == "n"
+        assert "ix_review_log_attempt_id" in indexes_after
+
+        async with engine.connect() as conn:
+            rows_a = (
+                await conn.execute(
+                    text(
+                        "SELECT id, user_id, word_id, attempt_id, duration_ms, rating, "
+                        "source, state_before, state_after, reviewed_at "
+                        "FROM review_log WHERE user_id = :uid "
+                        "ORDER BY reviewed_at ASC, source ASC, word_id ASC",
+                    ),
+                    {"uid": user_a_id},
+                )
+            ).all()
+
+            rows_b = (
+                await conn.execute(
+                    text(
+                        "SELECT user_id, word_id, attempt_id, duration_ms, rating, "
+                        "source, state_before, state_after "
+                        "FROM review_log WHERE user_id = :uid",
+                    ),
+                    {"uid": user_b_id},
+                )
+            ).all()
+
+        # User A expected rows:
+        # - att_array: w1 (3, deduped), w2 (2), w3 (4)
+        # - att_dict: w2 (3), w4 (1), w5 (4)
+        # - att_existing: existing_cards_log (w2, cards), existing_session_log (w1, session,
+        #   state 1->2, attempt_id NULL), backfilled w2 (4, session, attempt_id=att_existing_id)
+        assert len(rows_a) == 9
+        actual_a = [
+            (
+                r.word_id,
+                r.attempt_id,
+                r.duration_ms,
+                r.rating,
+                r.source,
+                r.state_before,
+                r.state_after,
+            )
+            for r in rows_a
+        ]
+        assert actual_a == [
+            (w1, att_array_id, None, 3, "session", 0, 1),
+            (w2, att_array_id, None, 2, "session", 0, 1),
+            (w3, att_array_id, None, 4, "session", 0, 1),
+            (w2, att_dict_id, None, 3, "session", 0, 1),
+            (w4, att_dict_id, None, 1, "session", 0, 1),
+            (w5, att_dict_id, None, 4, "session", 0, 1),
+            (w2, None, None, 2, "cards", 0, 1),
+            (w1, None, None, 3, "session", 1, 2),
+            (w2, att_existing_id, None, 4, "session", 0, 1),
+        ]
+        # Verify pre-existing rows kept their exact IDs
+        ids_by_pair = {(r.word_id, r.source, r.attempt_id): r.id for r in rows_a}
+        assert ids_by_pair[(w1, "session", None)] == existing_session_log_id
+        assert ids_by_pair[(w2, "cards", None)] == existing_cards_log_id
+
+        # User B expected row
+        assert len(rows_b) == 1
+        assert (
+            rows_b[0].user_id,
+            rows_b[0].word_id,
+            rows_b[0].attempt_id,
+            rows_b[0].duration_ms,
+            rows_b[0].rating,
+            rows_b[0].source,
+            rows_b[0].state_before,
+            rows_b[0].state_after,
+        ) == (user_b_id, w_b1, att_b_id, None, 3, "session", 0, 1)
+
+        # 4. Downgrade -1 -> drops index, FK, CHECK, duration_ms, attempt_id; keeps rows intact
+        down_one = alembic_runner(test_database_url, "downgrade", "-1")
+        assert down_one.returncode == 0, f"STDERR:\n{down_one.stderr}\nSTDOUT:\n{down_one.stdout}"
+
+        cols_down, checks_down, fks_down = await _fetch_review_log_schema(test_database_url)
+        _, indexes_down = await _fetch_public_tables_and_indexes(test_database_url)
+        assert "attempt_id" not in cols_down
+        assert "duration_ms" not in cols_down
+        assert "ck_review_log_duration_ms_range" not in checks_down
+        assert "fk_review_log_attempt_id_attempts" not in fks_down
+        assert "ix_review_log_attempt_id" not in indexes_down
+
+        async with engine.connect() as conn:
+            count_after_down = (
+                await conn.execute(
+                    text("SELECT COUNT(*) FROM review_log WHERE user_id IN (:ua, :ub)"),
+                    {"ua": user_a_id, "ub": user_b_id},
+                )
+            ).scalar_one()
+        assert count_after_down == 10
+
+        # 5. Re-upgrade to head -> schema restored AND idempotent backfill inserts ZERO duplicates
+        reup_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert reup_head.returncode == 0, (
+            f"STDERR:\n{reup_head.stderr}\nSTDOUT:\n{reup_head.stdout}"
+        )
+
+        async with engine.connect() as conn:
+            count_after_reup = (
+                await conn.execute(
+                    text("SELECT COUNT(*) FROM review_log WHERE user_id IN (:ua, :ub)"),
+                    {"ua": user_a_id, "ub": user_b_id},
+                )
+            ).scalar_one()
+        assert count_after_reup == 10
+
+        # 6. `alembic check` passes with exit code 0
+        check_res = alembic_runner(test_database_url, "check")
+        assert check_res.returncode == 0, (
+            f"STDERR:\n{check_res.stderr}\nSTDOUT:\n{check_res.stdout}"
+        )
+    finally:
+        alembic_runner(test_database_url, "upgrade", "head")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id IN (:ua, :ub)"),
+                {"ua": user_a_id, "ub": user_b_id},
             )
         await engine.dispose()

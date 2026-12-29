@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.util
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.fsrs_engine import apply_word_ratings
 from app.core.scoring import (
     GrammarAttemptInput,
     WeakTopicAttemptInput,
@@ -1027,3 +1030,200 @@ async def test_compute_user_radar_review_log_boundaries_future_cutoff_and_user_i
         "writing": 0,
         "listening": 0,
     }
+
+
+def _load_backfill_sql() -> object:
+    migration_path = (
+        Path(__file__).resolve().parent.parent
+        / "alembic"
+        / "versions"
+        / "0e7da443e470_add_review_log_attempt_id_duration_ms_.py"
+    )
+    spec = importlib.util.spec_from_file_location("migration_0e7da443e470", migration_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module._BACKFILL_REVIEW_LOG_SQL
+
+
+async def test_compute_user_radar_no_30d_vocab_drop_after_backfill_and_first_card_review(
+    db_session: AsyncSession,
+) -> None:
+    """After backfilling both fsrs_ratings formats and adding 1 new card review, 30d recall
+    combines historical backfilled sessions and the new card review with strict user isolation."""
+    user_a_id = USER_SCORING_ID
+    user_b_id = USER_SCORING_ID + 55
+
+    user_a = User(telegram_id=user_a_id, level="B1", timezone="UTC")
+    user_b = User(telegram_id=user_b_id, level="B1", timezone="UTC")
+    deck_a = Deck(owner_id=user_a_id, title="Radar Backfill Deck A", level="B1")
+    deck_b = Deck(owner_id=user_b_id, title="Radar Backfill Deck B", level="B1")
+    db_session.add_all([user_a, user_b, deck_a, deck_b])
+    await db_session.flush()
+
+    words_a = [
+        Word(deck_id=deck_a.id, word_de=f"das Ziel{i}", translation_ua=f"ціль{i}", source="text")
+        for i in range(1, 5)
+    ]
+    word_b = Word(deck_id=deck_b.id, word_de="die Fremde", translation_ua="чужина", source="text")
+    db_session.add_all([*words_a, word_b])
+    await db_session.flush()
+
+    for w in words_a:
+        db_session.add(
+            UserWordFSRS(
+                user_id=user_a_id,
+                word_id=w.id,
+                state=2,
+                stability=21.0,
+                difficulty=4.0,
+                due_at=FIXED_NOW + timedelta(days=5),
+                reps=3,
+                lapses=0,
+                last_review=FIXED_NOW - timedelta(days=2),
+            ),
+        )
+    db_session.add(
+        UserWordFSRS(
+            user_id=user_b_id,
+            word_id=word_b.id,
+            state=2,
+            stability=21.0,
+            difficulty=4.0,
+            due_at=FIXED_NOW + timedelta(days=5),
+            reps=3,
+            lapses=0,
+            last_review=FIXED_NOW - timedelta(days=2),
+        ),
+    )
+
+    sess_a = TrainingSession(
+        user_id=user_a_id,
+        mode="mix",
+        total_exercises=2,
+        status="completed",
+        created_at=FIXED_NOW - timedelta(days=10),
+    )
+    sess_b = TrainingSession(
+        user_id=user_b_id,
+        mode="mix",
+        total_exercises=1,
+        status="completed",
+        created_at=FIXED_NOW - timedelta(days=5),
+    )
+    db_session.add_all([sess_a, sess_b])
+    await db_session.flush()
+
+    # Historical attempts for User A inside 30d window:
+    # 1) Array-of-objects format (2 Good/Easy ratings: 3 and 4)
+    # 2) Legacy dict format (2 Good/Easy ratings: plain 3 and nested {"fsrs_rating": 4})
+    # Plus User B's historical attempt with poor rating=1 (must stay isolated from User A!)
+    db_session.add_all(
+        [
+            Attempt(
+                session_id=sess_a.id,
+                user_id=user_a_id,
+                word_ids=[words_a[0].id, words_a[1].id],
+                exercise_type="translation",
+                level="B1",
+                grammar_topic="Nebensätze mit weil",
+                question_payload={"task_text": "q1"},
+                user_answer="a1",
+                is_correct=True,
+                grammar_score=90,
+                fsrs_ratings=[
+                    {"word_id": words_a[0].id, "fsrs_rating": 3},
+                    {"word_id": words_a[1].id, "rating": 4},
+                ],
+                created_at=FIXED_NOW - timedelta(days=10),
+            ),
+            Attempt(
+                session_id=sess_a.id,
+                user_id=user_a_id,
+                word_ids=[words_a[2].id, words_a[3].id],
+                exercise_type="fill_blank",
+                level="B1",
+                grammar_topic="Perfekt",
+                question_payload={"task_text": "q2"},
+                user_answer="a2",
+                is_correct=True,
+                grammar_score=95,
+                fsrs_ratings={
+                    str(words_a[2].id): 3,
+                    str(words_a[3].id): {"fsrs_rating": 4},
+                },
+                created_at=FIXED_NOW - timedelta(days=7),
+            ),
+            Attempt(
+                session_id=sess_b.id,
+                user_id=user_b_id,
+                word_ids=[word_b.id],
+                exercise_type="translation",
+                level="B1",
+                grammar_topic="Präsens",
+                question_payload={"task_text": "qb"},
+                user_answer="ab",
+                is_correct=False,
+                grammar_score=20,
+                fsrs_ratings=[{"word_id": word_b.id, "fsrs_rating": 1}],
+                created_at=FIXED_NOW - timedelta(days=5),
+            ),
+        ],
+    )
+    await db_session.flush()
+
+    # Execute the exact migration backfill SQL
+    await db_session.execute(_load_backfill_sql())  # type: ignore[arg-type]
+    await db_session.flush()
+
+    # Add 1 new flashcard review (rating=1 Again, duration_ms=1500) for User A
+    # and 1 card review (rating=1) for User B
+    await apply_word_ratings(
+        db_session,
+        user_a_id,
+        [(words_a[0].id, 1)],
+        source="cards",
+        duration_ms=1500,
+        now=FIXED_NOW - timedelta(hours=1),
+    )
+    await apply_word_ratings(
+        db_session,
+        user_b_id,
+        [(word_b.id, 1)],
+        source="cards",
+        duration_ms=900,
+        now=FIXED_NOW - timedelta(hours=1),
+    )
+    await db_session.flush()
+
+    # Re-read actual post-review card stabilities for User A to verify exact formula
+    stabilities_a = [
+        (await db_session.get(UserWordFSRS, (user_a_id, w.id))).stability  # type: ignore[union-attr]
+        for w in words_a
+    ]
+
+    radar_a = await compute_user_radar(db_session, user_a_id, now=FIXED_NOW)
+    scores_a = radar_a.scores_by_axis()
+
+    # 30d recall for User A = 4 backfilled Good/Easy session ratings + 1 Again card review = 4 / 5
+    expected_vocab_a = calculate_vocab_score(
+        stabilities_a,
+        good_or_easy_count_30d=4,
+        total_reviews_30d=5,
+    )
+    dropped_without_backfill = calculate_vocab_score(
+        stabilities_a,
+        good_or_easy_count_30d=0,
+        total_reviews_30d=1,
+    )
+    assert scores_a["vocab"] == expected_vocab_a
+    assert scores_a["vocab"] > dropped_without_backfill
+
+    # Verify User B isolation: 2 reviews (1 backfilled rating=1 + 1 card rating=1) -> 0 / 2 recall
+    stability_b = (await db_session.get(UserWordFSRS, (user_b_id, word_b.id))).stability  # type: ignore[union-attr]
+    radar_b = await compute_user_radar(db_session, user_b_id, now=FIXED_NOW)
+    assert radar_b.scores_by_axis()["vocab"] == calculate_vocab_score(
+        [stability_b],
+        good_or_easy_count_30d=0,
+        total_reviews_30d=2,
+    )
