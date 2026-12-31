@@ -289,6 +289,7 @@ async def generate_exercise_for_session(
     level: UserLevel,
     grammar_topic: str,
     selected_words: Sequence[SelectedWord],
+    user_id: int | None = None,
 ) -> tuple[GeneratedExercise, list[int]]:
     """Build prompts, invoke ``LLMService``, and reconcile ``target_word_ids`` to owned words."""
     target_words = _selected_words_to_targets(selected_words)
@@ -302,6 +303,8 @@ async def generate_exercise_for_session(
         response_model=GeneratedExercise,
         system_prompt=system_prompt,
         user_prompt=user_prompt,
+        call_type="exercise_generate",
+        user_id=user_id,
     )
     return _reconcile_exercise_word_ids(generated, selected_words)
 
@@ -312,6 +315,7 @@ async def generate_exercises_batch_for_session(
     level: UserLevel,
     plans: Sequence[ExerciseSlotPlan],
     batch_size: int = EXERCISE_GENERATION_BATCH_SIZE,
+    user_id: int | None = None,
 ) -> list[tuple[GeneratedExercise, list[int]]]:
     """Generate all planned exercises in chunks of ``<= batch_size`` outside any DB transaction.
 
@@ -343,6 +347,8 @@ async def generate_exercises_batch_for_session(
             response_model=GeneratedExerciseBatch,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
+            call_type="exercise_generate_batch",
+            user_id=user_id,
         )
         if len(batch.exercises) != len(chunk_plans):
             raise LLMInvalidResponseError(
@@ -393,6 +399,7 @@ async def evaluate_attempt_answer(
     target_words: Sequence[TargetWord],
     attempt_word_ids: Sequence[int],
     used_hint: bool,
+    user_id: int | None = None,
 ) -> tuple[ExerciseEvaluation, list[WordRatingInput]]:
     """Evaluate a user's answer via ``LLMService``, filtering word IDs and applying hint cap.
 
@@ -411,6 +418,8 @@ async def evaluate_attempt_answer(
         response_model=ExerciseEvaluation,
         system_prompt=system_prompt,
         user_prompt=user_prompt,
+        call_type="answer_evaluate",
+        user_id=user_id,
     )
 
     allowed_word_ids = {

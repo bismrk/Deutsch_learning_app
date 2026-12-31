@@ -26,6 +26,7 @@ from app.core.sessions_service import (
     select_words_for_exercise,
 )
 from app.db.base import get_session_factory
+from app.db.llm_usage import build_db_usage_recorder
 from app.db.models import Attempt, TrainingSession, User
 from app.schemas.sessions import SessionMode
 from app.schemas.users import UserLevel
@@ -326,13 +327,17 @@ class SessionPrefetcher:
                 # Phase 2: external 1-exercise LLM call strictly outside any DB transaction.
                 try:
                     if _should_open_task_scoped_llm(llm_service):
-                        async with LLMService(settings=settings) as task_llm:
+                        async with LLMService(
+                            settings=settings,
+                            usage_recorder=build_db_usage_recorder(factory),
+                        ) as task_llm:
                             generated, word_ids = await generate_exercise_for_session(
                                 task_llm,
                                 exercise_type=exercise_type,
                                 level=user_level,
                                 grammar_topic=grammar_topic,
                                 selected_words=selected_words,
+                                user_id=user_id,
                             )
                     else:
                         assert llm_service is not None
@@ -342,6 +347,7 @@ class SessionPrefetcher:
                             level=user_level,
                             grammar_topic=grammar_topic,
                             selected_words=selected_words,
+                            user_id=user_id,
                         )
                 except asyncio.CancelledError:
                     logger.debug("Prefetch LLM call cancelled for session %s", session_id)

@@ -430,6 +430,7 @@ async def start_session(
             level=user_level,
             grammar_topic=first_grammar_topic,
             selected_words=first_words,
+            user_id=user_id,
         )
     except LLMError as exc:
         await _cleanup_generating_session(
@@ -843,6 +844,7 @@ async def submit_session_answer(
             target_words=target_words,
             attempt_word_ids=expected_attempt_word_ids,
             used_hint=initial_used_hint,
+            user_id=user_id,
         )
     except LLMError as exc:
         if not isinstance(exc, LLMInvalidResponseError):
@@ -943,6 +945,7 @@ async def submit_session_answer(
                     level=user_level,
                     grammar_topic=next_grammar_topic,
                     selected_words=next_words,
+                    user_id=user_id,
                 )
             except LLMError as exc:
                 if not isinstance(exc, LLMInvalidResponseError):

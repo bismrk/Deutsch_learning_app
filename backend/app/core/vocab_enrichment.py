@@ -26,6 +26,7 @@ from app.core.rate_limit import (
 )
 from app.core.sheets_sync import normalize_word_key
 from app.db.base import dispose_engine, get_session_factory
+from app.db.llm_usage import build_db_usage_recorder
 from app.db.models import Deck, Word
 
 logger = logging.getLogger(__name__)
@@ -653,6 +654,8 @@ async def enrich_user_vocabulary(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 temperature=0.0,
+                call_type="vocab_enrich",
+                user_id=user_id,
             )
         except LLMInvalidResponseError:
             raise
@@ -742,8 +745,12 @@ async def _run_cli(
 ) -> EnrichmentResult:
     settings = get_settings()
     session_factory = get_session_factory()
+    usage_recorder = build_db_usage_recorder(session_factory)
     try:
-        async with LLMService(settings=settings) as llm_service, session_factory() as db:
+        async with (
+            LLMService(settings=settings, usage_recorder=usage_recorder) as llm_service,
+            session_factory() as db,
+        ):
             return await enrich_user_vocabulary(
                 db,
                 llm_service,

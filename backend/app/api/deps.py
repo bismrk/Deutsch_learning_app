@@ -14,6 +14,7 @@ from app.core.auth import (
     verify_telegram_init_data,
 )
 from app.core.llm_service import LLMService
+from app.db.llm_usage import build_db_usage_recorder
 
 if TYPE_CHECKING:
     from app.core.session_prefetch import SessionPrefetcher
@@ -84,7 +85,10 @@ async def get_llm_service(
 ) -> AsyncIterator[LLMService]:
     """Provide a request-scoped ``LLMService`` dependency (overridable in tests)."""
     resolved_settings = _resolve_active_settings(request, settings)
-    async with LLMService(settings=resolved_settings) as service:
+    async with LLMService(
+        settings=resolved_settings,
+        usage_recorder=build_db_usage_recorder(),
+    ) as service:
         yield service
 
 

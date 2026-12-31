@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Self, TypeVar
+from typing import Any, Literal, Self, TypeVar
 
 import httpx
 from openai import (
@@ -44,7 +46,44 @@ DEFAULT_BACKOFF_MAX_SECONDS = 8.0
 TRANSIENT_HTTP_STATUS_CODES = frozenset({408, 429})
 AUTH_HTTP_STATUS_CODES = frozenset({401, 403})
 
+LLMCallType = Literal[
+    "exercise_generate",
+    "exercise_generate_batch",
+    "answer_evaluate",
+    "vocab_enrich",
+    "other",
+]
+ALLOWED_LLM_CALL_TYPES: frozenset[str] = frozenset(
+    {
+        "exercise_generate",
+        "exercise_generate_batch",
+        "answer_evaluate",
+        "vocab_enrich",
+        "other",
+    },
+)
+DEFAULT_LLM_CALL_TYPE: LLMCallType = "other"
+MAX_USAGE_MODEL_NAME_LENGTH = 128
+
 _UNSET: Any = object()
+
+
+@dataclass(frozen=True, slots=True)
+class LLMUsageRecord:
+    """Immutable telemetry record captured for one completed LLM provider response."""
+
+    user_id: int | None
+    call_type: LLMCallType
+    model: str
+    prompt_tokens: int | None
+    prompt_cache_hit_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+    duration_ms: int | None
+    parse_succeeded: bool
+
+
+LLMUsageRecorder = Callable[[LLMUsageRecord], Awaitable[None]]
 
 
 class LLMError(Exception):
@@ -209,6 +248,68 @@ def _extract_message_content(completion: Any) -> str:
     return content.strip()
 
 
+def _coerce_non_negative_int(value: Any) -> int | None:
+    """Return value as a non-negative int, rejecting booleans, floats, negatives, and strings."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return int(value)
+
+
+def _get_field(obj: Any, key: str) -> Any:
+    """Read a field from a mapping, object attribute, or Pydantic model_extra dictionary."""
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    value = getattr(obj, key, None)
+    if value is not None:
+        return value
+    model_extra = getattr(obj, "model_extra", None)
+    if isinstance(model_extra, Mapping):
+        return model_extra.get(key)
+    return None
+
+
+def _normalize_call_type(call_type: object) -> LLMCallType:
+    """Normalize an optional call_type to one of ALLOWED_LLM_CALL_TYPES with 'other' fallback."""
+    if isinstance(call_type, str) and call_type in ALLOWED_LLM_CALL_TYPES:
+        return call_type  # type: ignore[return-value]
+    return DEFAULT_LLM_CALL_TYPE
+
+
+def _extract_usage_tokens(
+    completion: Any,
+) -> tuple[int | None, int | None, int | None, int | None]:
+    """Defensively extract (prompt, cache_hit, completion, total) token counts from completion."""
+    usage = getattr(completion, "usage", None)
+    if usage is None:
+        return None, None, None, None
+
+    prompt_tokens = _coerce_non_negative_int(_get_field(usage, "prompt_tokens"))
+    completion_tokens = _coerce_non_negative_int(_get_field(usage, "completion_tokens"))
+
+    raw_total_tokens = _get_field(usage, "total_tokens")
+    if raw_total_tokens is None:
+        total_tokens = (
+            prompt_tokens + completion_tokens
+            if prompt_tokens is not None and completion_tokens is not None
+            else None
+        )
+    else:
+        total_tokens = _coerce_non_negative_int(raw_total_tokens)
+
+    prompt_cache_hit_tokens = _coerce_non_negative_int(
+        _get_field(usage, "prompt_cache_hit_tokens"),
+    )
+    if prompt_cache_hit_tokens is None:
+        prompt_tokens_details = _get_field(usage, "prompt_tokens_details")
+        prompt_cache_hit_tokens = _coerce_non_negative_int(
+            _get_field(prompt_tokens_details, "cached_tokens"),
+        )
+
+    return prompt_tokens, prompt_cache_hit_tokens, completion_tokens, total_tokens
+
+
 class LLMService:
     """Provider-agnostic async LLM service built on AsyncOpenAI, tenacity, and Pydantic v2.
 
@@ -233,6 +334,7 @@ class LLMService:
         backoff_min_seconds: float = DEFAULT_BACKOFF_MIN_SECONDS,
         backoff_max_seconds: float = DEFAULT_BACKOFF_MAX_SECONDS,
         sleep: Callable[[float], Awaitable[None]] | None = None,
+        usage_recorder: LLMUsageRecorder | None = None,
     ) -> None:
         resolved_settings = settings if settings is not None else get_settings()
 
@@ -275,6 +377,7 @@ class LLMService:
             raise ValueError("backoff_max_seconds must be >= backoff_min_seconds.")
 
         self._sleep = sleep
+        self._usage_recorder = usage_recorder
         self._owns_http_client = http_client is None
         self._client: AsyncOpenAI | None = None
 
@@ -349,7 +452,7 @@ class LLMService:
         messages: list[dict[str, str]],
         temperature: float | None,
         max_tokens: int | None,
-    ) -> Any:
+    ) -> tuple[Any, int]:
         retrying_kwargs: dict[str, Any] = {
             "retry": retry_if_exception(_is_transient_provider_error),
             "stop": stop_after_attempt(self._transport_max_attempts),
@@ -378,7 +481,10 @@ class LLMService:
             async for attempt in AsyncRetrying(**retrying_kwargs):
                 with attempt:
                     attempts_made += 1
-                    return await client.chat.completions.create(**request_kwargs)
+                    started_at = time.perf_counter()
+                    completion = await client.chat.completions.create(**request_kwargs)
+                    elapsed_ms = max(0, int(round((time.perf_counter() - started_at) * 1000)))
+                    return completion, elapsed_ms
         except (json.JSONDecodeError, APIResponseValidationError):
             raise
         except (
@@ -397,6 +503,82 @@ class LLMService:
             )
             raise _translate_provider_error(exc, attempts_made=attempts_made) from None
 
+        raise AssertionError("Unreachable completion retry state.")  # pragma: no cover
+
+    def _build_usage_record(
+        self,
+        completion: Any,
+        *,
+        call_type: LLMCallType,
+        user_id: int | None,
+        duration_ms: int,
+        parse_succeeded: bool,
+    ) -> LLMUsageRecord:
+        raw_model = getattr(completion, "model", None)
+        resolved_model = (
+            raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else self._model
+        )
+        resolved_model = resolved_model[:MAX_USAGE_MODEL_NAME_LENGTH]
+        (
+            prompt_tokens,
+            prompt_cache_hit_tokens,
+            completion_tokens,
+            total_tokens,
+        ) = _extract_usage_tokens(completion)
+
+        return LLMUsageRecord(
+            user_id=user_id,
+            call_type=call_type,
+            model=resolved_model,
+            prompt_tokens=prompt_tokens,
+            prompt_cache_hit_tokens=prompt_cache_hit_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            duration_ms=max(0, duration_ms),
+            parse_succeeded=parse_succeeded,
+        )
+
+    async def _record_usage(self, record: LLMUsageRecord) -> None:
+        logger.info(
+            "LLM usage recorded: call_type=%s user_id=%s model=%s "
+            "prompt_tokens=%s prompt_cache_hit_tokens=%s completion_tokens=%s "
+            "total_tokens=%s duration_ms=%s parse_succeeded=%s",
+            record.call_type,
+            record.user_id,
+            record.model,
+            record.prompt_tokens,
+            record.prompt_cache_hit_tokens,
+            record.completion_tokens,
+            record.total_tokens,
+            record.duration_ms,
+            record.parse_succeeded,
+            extra={
+                "llm_usage": {
+                    "user_id": record.user_id,
+                    "call_type": record.call_type,
+                    "model": record.model,
+                    "prompt_tokens": record.prompt_tokens,
+                    "prompt_cache_hit_tokens": record.prompt_cache_hit_tokens,
+                    "completion_tokens": record.completion_tokens,
+                    "total_tokens": record.total_tokens,
+                    "duration_ms": record.duration_ms,
+                    "parse_succeeded": record.parse_succeeded,
+                },
+            },
+        )
+        if self._usage_recorder is None:
+            return
+        try:
+            await self._usage_recorder(record)
+        except Exception as exc:
+            logger.warning(
+                "LLM usage recorder failed for call_type=%s user_id=%s model=%s: %s",
+                record.call_type,
+                record.user_id,
+                record.model,
+                type(exc).__name__,
+            )
+
     async def generate_structured(
         self,
         *,
@@ -406,6 +588,8 @@ class LLMService:
         user_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        call_type: LLMCallType | None = None,
+        user_id: int | None = None,
     ) -> ResponseModelT:
         """Send a JSON-mode chat completion request and validate output via Pydantic v2.
 
@@ -432,24 +616,40 @@ class LLMService:
             user_prompt=user_prompt,
         )
         client = self._require_configured_client()
+        normalized_call_type = _normalize_call_type(call_type)
+        normalized_user_id = (
+            user_id if isinstance(user_id, int) and not isinstance(user_id, bool) else None
+        )
 
         total_attempts = 1 + self._max_parse_retries
         for attempt_index in range(total_attempts):
+            completion: Any = None
+            duration_ms: int | None = None
             try:
-                completion = await self._request_completion(
+                completion, duration_ms = await self._request_completion(
                     client,
                     messages=normalized_messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
                 )
                 raw_content = _extract_message_content(completion)
-                return response_model.model_validate_json(raw_content)
+                parsed = response_model.model_validate_json(raw_content)
             except (
                 _EmptyLLMContentError,
                 ValidationError,
                 json.JSONDecodeError,
                 APIResponseValidationError,
             ) as exc:
+                if completion is not None and duration_ms is not None:
+                    failed_record = self._build_usage_record(
+                        completion,
+                        call_type=normalized_call_type,
+                        user_id=normalized_user_id,
+                        duration_ms=duration_ms,
+                        parse_succeeded=False,
+                    )
+                    await self._record_usage(failed_record)
+
                 failure_kind = type(exc).__name__
                 if attempt_index + 1 < total_attempts:
                     logger.warning(
@@ -464,23 +664,39 @@ class LLMService:
                     f"{total_attempts} attempt(s) ({failure_kind}).",
                 ) from None
 
+            succeeded_record = self._build_usage_record(
+                completion,
+                call_type=normalized_call_type,
+                user_id=normalized_user_id,
+                duration_ms=duration_ms,
+                parse_succeeded=True,
+            )
+            await self._record_usage(succeeded_record)
+            return parsed
+
         raise AssertionError("Unreachable structured generation state.")  # pragma: no cover
 
 
 __all__ = [
+    "ALLOWED_LLM_CALL_TYPES",
     "AUTH_HTTP_STATUS_CODES",
     "DEFAULT_BACKOFF_MAX_SECONDS",
     "DEFAULT_BACKOFF_MIN_SECONDS",
     "DEFAULT_BACKOFF_MULTIPLIER",
+    "DEFAULT_LLM_CALL_TYPE",
     "DEFAULT_LLM_TIMEOUT_SECONDS",
     "DEFAULT_MAX_PARSE_RETRIES",
     "DEFAULT_TRANSPORT_MAX_ATTEMPTS",
     "LLMAuthenticationError",
+    "LLMCallType",
     "LLMConfigurationError",
     "LLMError",
     "LLMInvalidResponseError",
     "LLMRequestError",
     "LLMService",
     "LLMUnavailableError",
+    "LLMUsageRecord",
+    "LLMUsageRecorder",
+    "MAX_USAGE_MODEL_NAME_LENGTH",
     "TRANSIENT_HTTP_STATUS_CODES",
 ]

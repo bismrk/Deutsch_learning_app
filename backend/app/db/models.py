@@ -122,6 +122,10 @@ class User(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    llm_usage_logs: Mapped[list["LLMUsageLog"]] = relationship(
+        back_populates="user",
+        passive_deletes=True,
+    )
 
 
 class Deck(Base):
@@ -514,3 +518,71 @@ class WeeklySnapshot(Base):
     )
 
     user: Mapped["User"] = relationship(back_populates="weekly_snapshots")
+
+
+class LLMUsageLog(Base):
+    """Per-attempt telemetry log of completed LLM provider responses and token usage."""
+
+    __tablename__ = "llm_usage_log"
+    __table_args__ = (
+        CheckConstraint(
+            "call_type IN ("
+            "'exercise_generate', "
+            "'exercise_generate_batch', "
+            "'answer_evaluate', "
+            "'vocab_enrich', "
+            "'other'"
+            ")",
+            name="call_type_valid",
+        ),
+        CheckConstraint(
+            "prompt_tokens IS NULL OR prompt_tokens >= 0",
+            name="prompt_tokens_non_negative",
+        ),
+        CheckConstraint(
+            "prompt_cache_hit_tokens IS NULL OR prompt_cache_hit_tokens >= 0",
+            name="prompt_cache_hit_tokens_non_negative",
+        ),
+        CheckConstraint(
+            "completion_tokens IS NULL OR completion_tokens >= 0",
+            name="completion_tokens_non_negative",
+        ),
+        CheckConstraint(
+            "total_tokens IS NULL OR total_tokens >= 0",
+            name="total_tokens_non_negative",
+        ),
+        CheckConstraint(
+            "duration_ms IS NULL OR duration_ms >= 0",
+            name="duration_ms_non_negative",
+        ),
+        Index("ix_llm_usage_log_user_id_created_at_desc", "user_id", desc("created_at")),
+        Index("ix_llm_usage_log_call_type_created_at_desc", "call_type", desc("created_at")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("users.telegram_id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    call_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    prompt_cache_hit_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    parse_succeeded: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        server_default=func.now(),
+    )
+
+    user: Mapped["User | None"] = relationship(back_populates="llm_usage_logs")
