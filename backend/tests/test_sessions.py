@@ -14,7 +14,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode
 
+import httpx
 import pytest
+import respx
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import delete, select
@@ -23,7 +25,7 @@ from sqlalchemy.pool import NullPool
 
 from app.api.deps import get_session_prefetcher, get_utc_now
 from app.api.sessions import get_llm_service
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.core.auth import TELEGRAM_WEBAPP_HMAC_KEY
 from app.core.fsrs_engine import review_card
 from app.core.llm_service import (
@@ -31,6 +33,7 @@ from app.core.llm_service import (
     LLMInvalidResponseError,
     LLMService,
     LLMUnavailableError,
+    LLMUsageRecord,
 )
 from app.core.prompts import GRAMMAR_TOPICS
 from app.core.rate_limit import DailyLLMLimitExceededError, check_and_increment_llm_quota
@@ -44,8 +47,18 @@ from app.core.sessions_service import (
     generate_exercises_batch_for_session,
     plan_session_exercises,
 )
-from app.db.base import create_async_db_engine, create_session_factory, get_db
-from app.db.models import Attempt, Deck, ReviewLog, TrainingSession, User, UserWordFSRS, Word
+from app.db.base import create_async_db_engine, create_session_factory, dispose_engine, get_db
+from app.db.llm_usage import record_llm_usage
+from app.db.models import (
+    Attempt,
+    Deck,
+    LLMUsageLog,
+    ReviewLog,
+    TrainingSession,
+    User,
+    UserWordFSRS,
+    Word,
+)
 from app.db.users import DEFAULT_DECK_LEVEL, DEFAULT_DECK_TITLE
 from app.main import create_app
 from app.schemas.exercises import (
@@ -128,6 +141,8 @@ class RecordedLLMCall:
     response_model: type[BaseModel]
     system_prompt: str | None
     user_prompt: str | None
+    call_type: str | None = None
+    user_id: int | None = None
 
 
 @dataclass
@@ -157,6 +172,8 @@ class FakeLLMService:
         user_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        call_type: str | None = None,
+        user_id: int | None = None,
     ) -> BaseModel:
         del messages, temperature, max_tokens
         self.calls.append(
@@ -164,6 +181,8 @@ class FakeLLMService:
                 response_model=response_model,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
+                call_type=call_type,
+                user_id=user_id,
             ),
         )
 
@@ -1752,6 +1771,8 @@ class HookedFakeLLMService(FakeLLMService):
         user_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        call_type: str | None = None,
+        user_id: int | None = None,
     ) -> BaseModel:
         call_index = len(self.calls)
         if self.on_call is not None:
@@ -1763,6 +1784,8 @@ class HookedFakeLLMService(FakeLLMService):
             user_prompt=user_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
+            call_type=call_type,
+            user_id=user_id,
         )
 
 
@@ -4498,8 +4521,9 @@ async def test_lifespan_shutdown_drains_prefetcher_before_dispose_engine_and_tas
         created_instances: list[str] = []
 
         class _FakeTaskScopedLLM:
-            def __init__(self, *, settings: Settings) -> None:
+            def __init__(self, *, settings: Settings, usage_recorder: Any = None) -> None:
                 del settings
+                assert callable(usage_recorder)
                 created_instances.append("init")
 
             async def __aenter__(self) -> _FakeTaskScopedLLM:
@@ -6614,3 +6638,415 @@ async def test_session_answer_records_attempt_id_enforces_hint_cap_and_avoids_re
     assert all(log.duration_ms is None for log in logs_2)
 
     assert len(all_logs) == len(logs_1) + len(logs_2)
+
+
+async def test_session_call_sites_pass_exact_call_type_and_user_id(
+    migrated_test_db_url: str,
+) -> None:
+    """Verify /start, prefetch, /answer (eval + fallback), and batch pass call_type & user_id."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    fake_llm = FakeLLMService()
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    app = _create_multiconn_sessions_app(session_factory, fake_llm)
+    app.state.session_prefetcher = prefetcher
+    app.dependency_overrides[get_session_prefetcher] = lambda: prefetcher
+
+    uid = 7_300_000_701
+    try:
+        sample_words = [
+            ("der Zug", "потяг"),
+            ("der Bahnhof", "вокзал"),
+            ("die Verspätung", "затримка"),
+            ("das Treffen", "зустріч"),
+        ]
+        async with session_factory() as db:
+            await db.execute(delete(User).where(User.telegram_id == uid))
+            await seed_user_with_words(
+                db,
+                telegram_id=uid,
+                words_data=sample_words,
+                level="A2",
+            )
+            await db.commit()
+
+            # 1. Batch helper explicitly passes exercise_generate_batch + user_id
+            plans = await plan_session_exercises(
+                db,
+                uid,
+                total_exercises=2,
+                level="A2",
+                mode="mix",
+                target_topic=None,
+                now=FIXED_NOW,
+            )
+            await generate_exercises_batch_for_session(
+                fake_llm,  # type: ignore[arg-type]
+                level="A2",
+                plans=plans,
+                user_id=uid,
+            )
+
+        assert fake_llm.calls[-1].call_type == "exercise_generate_batch"
+        assert fake_llm.calls[-1].user_id == uid
+        fake_llm.calls.clear()
+
+        headers = build_bot_headers(uid)
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 2. /start (exercise_generate) + background prefetch (exercise_generate)
+            start_resp = await client.post(
+                "/api/sessions/start",
+                json={"mode": "mix", "total_exercises": 3},
+                headers=headers,
+            )
+            assert start_resp.status_code == 201
+            sid = start_resp.json()["session_id"]
+            await prefetcher.wait_for(sid, timeout=5.0)
+
+            assert [(c.call_type, c.user_id) for c in fake_llm.calls] == [
+                ("exercise_generate", uid),
+                ("exercise_generate", uid),
+            ]
+            fake_llm.calls.clear()
+
+            # Remove prefetched attempt #2 to force synchronous fallback generation on /answer
+            async with session_factory() as db:
+                attempts = (
+                    (
+                        await db.execute(
+                            select(Attempt)
+                            .where(Attempt.session_id == sid)
+                            .order_by(Attempt.id.asc()),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert len(attempts) == 2
+                await db.delete(attempts[1])
+                await db.commit()
+
+            # 3. /answer runs answer_evaluate + fallback exercise_generate, then schedules prefetch
+            ans_resp = await client.post(
+                f"/api/sessions/{sid}/answer",
+                json={"user_answer": "Ich bin am Bahnhof."},
+                headers=headers,
+            )
+            assert ans_resp.status_code == 200
+            await prefetcher.wait_for(sid, timeout=5.0)
+
+            assert [(c.call_type, c.user_id) for c in fake_llm.calls] == [
+                ("answer_evaluate", uid),
+                ("exercise_generate", uid),
+                ("exercise_generate", uid),
+            ]
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as db:
+            await db.execute(delete(User).where(User.telegram_id == uid))
+            await db.commit()
+        await engine.dispose()
+
+
+async def test_record_llm_usage_uses_independent_session_and_handles_missing_user(
+    migrated_test_db_url: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """DB recorder commits in its own short session and safely logs FK errors on unknown user."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    uid = 7_300_000_702
+    missing_uid = 7_300_000_799
+
+    try:
+        async with session_factory() as db:
+            await db.execute(delete(LLMUsageLog).where(LLMUsageLog.user_id == uid))
+            await db.execute(delete(User).where(User.telegram_id.in_((uid, missing_uid))))
+            db.add(User(telegram_id=uid))
+            await db.commit()
+
+        # Simulate a caller opening a transaction and rolling it back;
+        # record_llm_usage must commit independently and survive caller rollback!
+        async with session_factory() as caller_db:
+            caller_db.add(Deck(owner_id=uid, title="Rolled Back Deck", level="A1"))
+            await caller_db.flush()
+            await record_llm_usage(
+                LLMUsageRecord(
+                    user_id=uid,
+                    call_type="exercise_generate",
+                    model="independent-model",
+                    prompt_tokens=111,
+                    prompt_cache_hit_tokens=64,
+                    completion_tokens=22,
+                    total_tokens=133,
+                    duration_ms=190,
+                    parse_succeeded=True,
+                ),
+                session_factory=session_factory,
+            )
+            await caller_db.rollback()
+
+        async with session_factory() as verify_db:
+            decks = (
+                (await verify_db.execute(select(Deck).where(Deck.owner_id == uid))).scalars().all()
+            )
+            assert decks == []
+
+            logs = (
+                (await verify_db.execute(select(LLMUsageLog).where(LLMUsageLog.user_id == uid)))
+                .scalars()
+                .all()
+            )
+            assert len(logs) == 1
+            assert logs[0].call_type == "exercise_generate"
+            assert logs[0].model == "independent-model"
+            assert logs[0].prompt_tokens == 111
+            assert logs[0].prompt_cache_hit_tokens == 64
+            assert logs[0].completion_tokens == 22
+            assert logs[0].total_tokens == 133
+            assert logs[0].duration_ms == 190
+            assert logs[0].parse_succeeded is True
+
+        # Missing user_id violates FK -> logged as warning, must NOT raise
+        with caplog.at_level("WARNING", logger="app.db.llm_usage"):
+            await record_llm_usage(
+                LLMUsageRecord(
+                    user_id=missing_uid,
+                    call_type="other",
+                    model="independent-model",
+                    prompt_tokens=10,
+                    prompt_cache_hit_tokens=None,
+                    completion_tokens=5,
+                    total_tokens=15,
+                    duration_ms=50,
+                    parse_succeeded=True,
+                ),
+                session_factory=session_factory,
+            )
+        assert "Failed to persist llm_usage_log row" in caplog.text
+    finally:
+        async with session_factory() as db:
+            await db.execute(delete(LLMUsageLog).where(LLMUsageLog.user_id == uid))
+            await db.execute(delete(User).where(User.telegram_id.in_((uid, missing_uid))))
+            await db.commit()
+        await engine.dispose()
+
+
+async def test_sessions_and_prefetch_persist_llm_usage_log_with_user_isolation(
+    migrated_test_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real get_llm_service + task-scoped SessionPrefetcher persist isolated rows per user_id."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    prefetcher = SessionPrefetcher(session_factory=session_factory)
+    uid_a = 7_300_000_801
+    uid_b = 7_300_000_802
+    mock_base_url = "https://mock-sessions-usage.test/v1"
+    mock_endpoint = f"{mock_base_url}/chat/completions"
+    mock_model = "sessions-usage-model"
+
+    monkeypatch.setenv("DATABASE_URL", migrated_test_db_url)
+    get_settings.cache_clear()
+    await dispose_engine()
+
+    test_settings = Settings(
+        _env_file=None,
+        app_env="test",
+        database_url=migrated_test_db_url,
+        bot_token=TEST_BOT_TOKEN,
+        internal_api_key=TEST_INTERNAL_API_KEY,
+        llm_base_url=mock_base_url,
+        llm_api_key="sk-sessions-usage-test-key",
+        llm_model=mock_model,
+        daily_llm_limit=50,
+    )
+    app = create_app(settings=test_settings)
+    app.state.session_prefetcher = prefetcher
+
+    async def _override_get_db() -> AsyncIterator[AsyncSession]:
+        async with session_factory() as session:
+            try:
+                yield session
+            except Exception:
+                await session.rollback()
+                raise
+
+    # Deliberately do NOT override get_llm_service so production DB recorder runs end-to-end!
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_session_prefetcher] = lambda: prefetcher
+    app.dependency_overrides[get_utc_now] = lambda: FIXED_NOW
+
+    fake_builder = FakeLLMService()
+
+    def _mock_provider(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        user_prompt = next(
+            (m["content"] for m in body["messages"] if m["role"] == "user"),
+            "",
+        )
+        if "- expected target_word_ids:" in user_prompt:
+            fake_builder.generation_counter += 1
+            payload = fake_builder._build_generated_exercise(
+                user_prompt,
+                fake_builder.generation_counter,
+            ).model_dump_json()
+            usage = {
+                "prompt_tokens": 220,
+                "prompt_cache_hit_tokens": 128,
+                "completion_tokens": 75,
+                "total_tokens": 295,
+            }
+        else:
+            fake_builder.evaluation_counter += 1
+            payload = fake_builder._build_evaluation(
+                user_prompt,
+                fake_builder.evaluation_counter,
+            ).model_dump_json()
+            usage = {
+                "prompt_tokens": 310,
+                "prompt_tokens_details": {"cached_tokens": 192},
+                "completion_tokens": 90,
+                "total_tokens": 400,
+            }
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-sessions-usage",
+                "object": "chat.completion",
+                "created": 1_777_000_000,
+                "model": mock_model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": payload},
+                        "finish_reason": "stop",
+                    },
+                ],
+                "usage": usage,
+            },
+        )
+
+    try:
+        sample_words = [
+            ("der Zug", "потяг"),
+            ("der Bahnhof", "вокзал"),
+            ("die Verspätung", "затримка"),
+            ("das Treffen", "зустріч"),
+        ]
+        async with session_factory() as db:
+            await db.execute(delete(LLMUsageLog).where(LLMUsageLog.user_id.in_((uid_a, uid_b))))
+            await db.execute(delete(User).where(User.telegram_id.in_((uid_a, uid_b))))
+            await seed_user_with_words(
+                db,
+                telegram_id=uid_a,
+                words_data=sample_words,
+                level="A2",
+            )
+            await seed_user_with_words(
+                db,
+                telegram_id=uid_b,
+                words_data=sample_words,
+                level="B1",
+            )
+            await db.commit()
+
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post(mock_endpoint).mock(side_effect=_mock_provider)
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+                # Start sessions for User A & B concurrently (each triggers /start + prefetch)
+                start_a, start_b = await asyncio.gather(
+                    client.post(
+                        "/api/sessions/start",
+                        json={"mode": "mix", "total_exercises": 2},
+                        headers=build_bot_headers(uid_a),
+                    ),
+                    client.post(
+                        "/api/sessions/start",
+                        json={"mode": "mix", "total_exercises": 2},
+                        headers=build_bot_headers(uid_b),
+                    ),
+                )
+                assert start_a.status_code == 201
+                assert start_b.status_code == 201
+                sid_a = start_a.json()["session_id"]
+                sid_b = start_b.json()["session_id"]
+
+                await asyncio.gather(
+                    prefetcher.wait_for(sid_a, timeout=5.0),
+                    prefetcher.wait_for(sid_b, timeout=5.0),
+                )
+
+                # Submit answer #1 for both users concurrently
+                ans_a, ans_b = await asyncio.gather(
+                    client.post(
+                        f"/api/sessions/{sid_a}/answer",
+                        json={"user_answer": "Der Zug kommt pünktlich."},
+                        headers=build_bot_headers(uid_a),
+                    ),
+                    client.post(
+                        f"/api/sessions/{sid_b}/answer",
+                        json={"user_answer": "Der Zug hat Verspätung."},
+                        headers=build_bot_headers(uid_b),
+                    ),
+                )
+                assert ans_a.status_code == 200
+                assert ans_b.status_code == 200
+
+        async with session_factory() as db:
+            logs_a = (
+                (
+                    await db.execute(
+                        select(LLMUsageLog)
+                        .where(LLMUsageLog.user_id == uid_a)
+                        .order_by(LLMUsageLog.id.asc()),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            logs_b = (
+                (
+                    await db.execute(
+                        select(LLMUsageLog)
+                        .where(LLMUsageLog.user_id == uid_b)
+                        .order_by(LLMUsageLog.id.asc()),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        # Each user ran: /start (exercise_generate) + task-scoped prefetch (exercise_generate)
+        # + /answer (answer_evaluate) -> strictly 3 isolated rows per user!
+        for uid, user_logs in ((uid_a, logs_a), (uid_b, logs_b)):
+            assert len(user_logs) == 3
+            assert all(row.user_id == uid for row in user_logs)
+            assert all(row.model == mock_model for row in user_logs)
+            assert all(row.parse_succeeded is True for row in user_logs)
+            assert all(row.duration_ms is not None and row.duration_ms >= 0 for row in user_logs)
+
+            gen_rows = [r for r in user_logs if r.call_type == "exercise_generate"]
+            eval_rows = [r for r in user_logs if r.call_type == "answer_evaluate"]
+            assert len(gen_rows) == 2
+            assert len(eval_rows) == 1
+            for row in gen_rows:
+                assert row.prompt_tokens == 220
+                assert row.prompt_cache_hit_tokens == 128
+                assert row.completion_tokens == 75
+                assert row.total_tokens == 295
+            assert eval_rows[0].prompt_tokens == 310
+            assert eval_rows[0].prompt_cache_hit_tokens == 192
+            assert eval_rows[0].completion_tokens == 90
+            assert eval_rows[0].total_tokens == 400
+    finally:
+        await prefetcher.shutdown()
+        async with session_factory() as db:
+            await db.execute(delete(LLMUsageLog).where(LLMUsageLog.user_id.in_((uid_a, uid_b))))
+            await db.execute(delete(User).where(User.telegram_id.in_((uid_a, uid_b))))
+            await db.commit()
+        await dispose_engine()
+        await engine.dispose()
+        get_settings.cache_clear()

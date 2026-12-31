@@ -110,6 +110,7 @@ class DeterministicSmokeLLM:
     batch_generation_calls: int = 0
     evaluation_calls: int = 0
     evaluation_scores: list[int] = field(default_factory=lambda: [85, 90])
+    recorded_telemetry: list[tuple[str | None, int | None]] = field(default_factory=list)
 
     async def generate_structured(
         self,
@@ -120,8 +121,11 @@ class DeterministicSmokeLLM:
         user_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        call_type: str | None = None,
+        user_id: int | None = None,
     ) -> BaseModel:
         del messages, system_prompt, temperature, max_tokens
+        self.recorded_telemetry.append((call_type, user_id))
         prompt_text = user_prompt or ""
 
         if response_model is GeneratedExercise:
@@ -510,10 +514,17 @@ async def test_mvp_full_e2e_smoke_flow(
                 item["fsrs_rating"] == 4 for item in answer_2_data["evaluation"]["word_ratings"]
             )
 
-            # Confirm mocked LLM was called (2 single-exercise generations + 2 evaluations, 0 batch)
+            # Confirm mocked LLM was called (1 auto-enrich + 2 generations + 2 evaluations, 0 batch)
             assert fake_llm.generation_calls == 2
             assert fake_llm.batch_generation_calls == 0
             assert fake_llm.evaluation_calls == 2
+            assert fake_llm.recorded_telemetry == [
+                ("vocab_enrich", USER_A_ID),
+                ("exercise_generate", USER_A_ID),
+                ("exercise_generate", USER_A_ID),
+                ("answer_evaluate", USER_A_ID),
+                ("answer_evaluate", USER_A_ID),
+            ]
 
             # 7. Updated GET /api/stats/radar reflects completed attempts & FSRS progress
             updated_radar_resp = await client.get("/api/stats/radar", headers=user_a_tma)

@@ -23,7 +23,7 @@ from sqlalchemy.pool import NullPool
 
 from app.api.deps import get_llm_service, get_utc_now
 from app.api.sessions import get_llm_service as sessions_get_llm_service
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.core.auth import TELEGRAM_WEBAPP_HMAC_KEY
 from app.core.llm_service import (
     LLMAuthenticationError,
@@ -46,6 +46,7 @@ from app.core.vocab_enrichment import (
     EnrichmentResult,
     WordEnrichmentBatchResponse,
     WordEnrichmentLLMItem,
+    _run_cli,
     build_enrichment_prompts,
     count_words_needing_enrichment,
     enrich_user_vocabulary,
@@ -61,8 +62,8 @@ from app.core.vocab_enrichment import (
     select_word_ids_for_enrichment,
 )
 from app.core.vocab_enrichment import main as cli_main
-from app.db.base import create_async_db_engine, create_session_factory, get_db
-from app.db.models import Deck, User, UserWordFSRS, Word
+from app.db.base import create_async_db_engine, create_session_factory, dispose_engine, get_db
+from app.db.models import Deck, LLMUsageLog, User, UserWordFSRS, Word
 from app.db.users import DEFAULT_DECK_LEVEL, DEFAULT_DECK_TITLE
 from app.main import create_app
 
@@ -131,6 +132,7 @@ class FakeEnrichmentLLM:
 
     handler: Callable[[list[dict[str, Any]], int], WordEnrichmentBatchResponse]
     calls: list[list[dict[str, Any]]] = field(default_factory=list)
+    telemetry: list[tuple[str | None, int | None]] = field(default_factory=list)
 
     async def generate_structured(
         self,
@@ -141,12 +143,15 @@ class FakeEnrichmentLLM:
         user_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        call_type: str | None = None,
+        user_id: int | None = None,
     ) -> BaseModel:
         del messages, system_prompt, temperature, max_tokens
         assert response_model is WordEnrichmentBatchResponse
         words_batch = _extract_prompt_words(user_prompt)
         call_index = len(self.calls)
         self.calls.append(words_batch)
+        self.telemetry.append((call_type, user_id))
         return self.handler(words_batch, call_index)
 
 
@@ -3473,6 +3478,7 @@ class AsyncEnrichmentLLM:
 
     handler: Callable[[list[dict[str, Any]], int], Awaitable[WordEnrichmentBatchResponse]]
     calls: list[list[dict[str, Any]]] = field(default_factory=list)
+    telemetry: list[tuple[str | None, int | None]] = field(default_factory=list)
 
     async def generate_structured(
         self,
@@ -3483,12 +3489,15 @@ class AsyncEnrichmentLLM:
         user_prompt: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        call_type: str | None = None,
+        user_id: int | None = None,
     ) -> BaseModel:
         del messages, system_prompt, temperature, max_tokens
         assert response_model is WordEnrichmentBatchResponse
         words_batch = _extract_prompt_words(user_prompt)
         call_index = len(self.calls)
         self.calls.append(words_batch)
+        self.telemetry.append((call_type, user_id))
         return await self.handler(words_batch, call_index)
 
 
@@ -4081,3 +4090,204 @@ async def test_enrich_user_vocabulary_phase_1_quota_refund_policy_invalid_vs_inf
             await cleanup_db.execute(delete(User).where(User.telegram_id == test_uid))
             await cleanup_db.commit()
         await engine.dispose()
+
+
+async def test_vocab_enrichment_call_sites_pass_vocab_enrich_call_type_and_user_id(
+    db_session: AsyncSession,
+) -> None:
+    """Verify /enrich-partizip, /import, and /sync-sheets pass call_type='vocab_enrich'+user_id."""
+    uid = 7_500_000_901
+
+    def _enrich_handler(
+        words_batch: list[dict[str, Any]],
+        _batch_idx: int,
+    ) -> WordEnrichmentBatchResponse:
+        return WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=w["word_id"],
+                    part_of_speech="verb",
+                    article=None,
+                    partizip_ii="hat gelernt",
+                    cefr_level="A1",
+                    example_de="Ich **lerne** Deutsch.",
+                    grammar_note=None,
+                    translation_en="To learn",
+                )
+                for w in words_batch
+            ],
+        )
+
+    fake_llm = FakeEnrichmentLLM(handler=_enrich_handler)
+    test_settings = Settings(
+        _env_file=None,
+        app_env="test",
+        bot_token=TEST_BOT_TOKEN,
+        internal_api_key=TEST_INTERNAL_API_KEY,
+        llm_api_key="sk-vocab-telemetry-test",
+        daily_llm_limit=50,
+    )
+    app = create_app(settings=test_settings)
+
+    async def _override_get_db() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    async def _override_get_llm() -> AsyncIterator[FakeEnrichmentLLM]:
+        yield fake_llm
+
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_llm_service] = _override_get_llm
+    app.dependency_overrides[get_utc_now] = lambda: FIXED_NOW
+
+    headers = build_bot_headers(uid)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        # 1. /import triggers best-effort auto-enrich -> ("vocab_enrich", uid)
+        import_resp = await client.post(
+            "/api/words/import",
+            headers=headers,
+            json={"text": "lernen - вчити\n"},
+        )
+        assert import_resp.status_code == 200
+        assert fake_llm.telemetry == [("vocab_enrich", uid)]
+        fake_llm.telemetry.clear()
+
+        # 2. /sync-sheets triggers best-effort auto-enrich -> ("vocab_enrich", uid)
+        sheets_url = "https://docs.google.com/spreadsheets/d/telemetrySheet123/edit?gid=0"
+        csv_export_url = (
+            "https://docs.google.com/spreadsheets/d/telemetrySheet123/export?format=csv&gid=0"
+        )
+        with respx.mock(assert_all_called=True) as mock:
+            mock.get(csv_export_url).mock(
+                return_value=httpx.Response(
+                    200,
+                    text="word_de,translation_ua\nmachen,робити\n",
+                    headers={"content-type": "text/csv; charset=utf-8"},
+                ),
+            )
+            sync_resp = await client.post(
+                "/api/words/sync-sheets",
+                headers=headers,
+                json={"sheets_url": sheets_url},
+            )
+        assert sync_resp.status_code == 200
+        assert fake_llm.telemetry == [("vocab_enrich", uid)]
+        fake_llm.telemetry.clear()
+
+        # Seed one unenriched word directly and call /enrich-partizip
+        deck = (await db_session.execute(select(Deck).where(Deck.owner_id == uid))).scalar_one()
+        db_session.add(
+            Word(deck_id=deck.id, word_de="sprechen", translation_ua="говорити", source="text"),
+        )
+        await db_session.commit()
+
+        # 3. /enrich-partizip -> ("vocab_enrich", uid)
+        enrich_resp = await client.post("/api/words/enrich-partizip", headers=headers)
+        assert enrich_resp.status_code == 200
+        assert enrich_resp.json()["processed"] == 1
+        assert fake_llm.telemetry == [("vocab_enrich", uid)]
+
+
+async def test_vocab_enrichment_cli_persists_llm_usage_log_row(
+    migrated_test_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_run_cli wires build_db_usage_recorder(session_factory) and writes to llm_usage_log."""
+    engine = create_async_db_engine(migrated_test_db_url, poolclass=NullPool)
+    session_factory = create_session_factory(engine)
+    cli_uid = 7_500_000_902
+    mock_base_url = "https://mock-cli-enrich.test/v1"
+    mock_endpoint = f"{mock_base_url}/chat/completions"
+    mock_model = "cli-enrich-model"
+
+    monkeypatch.setenv("DATABASE_URL", migrated_test_db_url)
+    monkeypatch.setenv("LLM_BASE_URL", mock_base_url)
+    monkeypatch.setenv("LLM_API_KEY", "sk-cli-enrich-test-key")
+    monkeypatch.setenv("LLM_MODEL", mock_model)
+    get_settings.cache_clear()
+    await dispose_engine()
+
+    try:
+        async with session_factory() as db:
+            await db.execute(delete(LLMUsageLog).where(LLMUsageLog.user_id == cli_uid))
+            await db.execute(delete(User).where(User.telegram_id == cli_uid))
+            _, deck = await _seed_user_and_deck(db, cli_uid)
+            word = Word(
+                deck_id=deck.id,
+                word_de="lesen",
+                translation_ua="читати",
+                source="text",
+            )
+            db.add(word)
+            await db.commit()
+            word_id = word.id
+
+        response_payload = WordEnrichmentBatchResponse(
+            items=[
+                WordEnrichmentLLMItem(
+                    word_id=word_id,
+                    part_of_speech="verb",
+                    article=None,
+                    partizip_ii="hat gelesen",
+                    cefr_level="A1",
+                    example_de="Ich **lese** ein Buch.",
+                    grammar_note=None,
+                    translation_en="To read",
+                ),
+            ],
+        ).model_dump_json()
+
+        with respx.mock(assert_all_called=True) as mock:
+            mock.post(mock_endpoint).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "id": "chatcmpl-cli-enrich",
+                        "object": "chat.completion",
+                        "created": 1_777_000_000,
+                        "model": mock_model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": response_payload},
+                                "finish_reason": "stop",
+                            },
+                        ],
+                        "usage": {
+                            "prompt_tokens": 510,
+                            "prompt_cache_hit_tokens": 384,
+                            "completion_tokens": 95,
+                            "total_tokens": 605,
+                        },
+                    },
+                ),
+            )
+            result = await _run_cli(user_id=cli_uid, limit=None, batch_size=30)
+
+        assert result == EnrichmentResult(processed=1, verbs_updated=1, remaining=0)
+
+        async with session_factory() as db:
+            logs = (
+                (await db.execute(select(LLMUsageLog).where(LLMUsageLog.user_id == cli_uid)))
+                .scalars()
+                .all()
+            )
+            assert len(logs) == 1
+            row = logs[0]
+            assert row.user_id == cli_uid
+            assert row.call_type == "vocab_enrich"
+            assert row.model == mock_model
+            assert row.prompt_tokens == 510
+            assert row.prompt_cache_hit_tokens == 384
+            assert row.completion_tokens == 95
+            assert row.total_tokens == 605
+            assert row.duration_ms is not None and row.duration_ms >= 0
+            assert row.parse_succeeded is True
+    finally:
+        await dispose_engine()
+        async with session_factory() as db:
+            await db.execute(delete(LLMUsageLog).where(LLMUsageLog.user_id == cli_uid))
+            await db.execute(delete(User).where(User.telegram_id == cli_uid))
+            await db.commit()
+        await engine.dispose()
+        get_settings.cache_clear()

@@ -11,6 +11,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
+from app.db import LLMUsageLog as ExportedLLMUsageLog
 from app.db import ReviewLog as ExportedReviewLog
 from app.db import __all__ as DB_EXPORTS
 from app.db.base import (
@@ -27,6 +28,7 @@ from app.db.base import (
 from app.db.models import (
     Attempt,
     Deck,
+    LLMUsageLog,
     ReviewLog,
     TrainingSession,
     User,
@@ -135,8 +137,9 @@ def test_importing_db_modules_does_not_open_network_connection() -> None:
         "asyncpg.connect = _forbid\n"
         "import app.db\n"
         "import app.db.base\n"
+        "import app.db.llm_usage\n"
         "import app.db.models\n"
-        "assert len(app.db.Base.metadata.tables) == 8\n"
+        "assert len(app.db.Base.metadata.tables) == 9\n"
     )
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -148,10 +151,13 @@ def test_importing_db_modules_does_not_open_network_connection() -> None:
     assert result.returncode == 0, f"STDERR:\n{result.stderr}\nSTDOUT:\n{result.stdout}"
 
 
-def test_base_metadata_registers_all_eight_tables_and_naming_convention() -> None:
+def test_base_metadata_registers_all_nine_tables_and_naming_convention() -> None:
     assert "ReviewLog" in DB_EXPORTS
     assert ExportedReviewLog is ReviewLog
+    assert "LLMUsageLog" in DB_EXPORTS
+    assert ExportedLLMUsageLog is LLMUsageLog
 
+    assert len(Base.metadata.tables) == 9
     assert set(Base.metadata.tables.keys()) == {
         "users",
         "decks",
@@ -161,6 +167,7 @@ def test_base_metadata_registers_all_eight_tables_and_naming_convention() -> Non
         "sessions",
         "attempts",
         "weekly_snapshots",
+        "llm_usage_log",
     }
     assert Base.metadata.naming_convention == NAMING_CONVENTION
     assert set(NAMING_CONVENTION.keys()) == {"ix", "uq", "ck", "fk", "pk"}
@@ -180,6 +187,7 @@ def test_base_metadata_registers_all_eight_tables_and_naming_convention() -> Non
         ("review_log", "reviewed_at"),
         ("sessions", "created_at"),
         ("attempts", "created_at"),
+        ("llm_usage_log", "created_at"),
     ):
         col = Base.metadata.tables[table_name].c[col_name]
         assert getattr(col.type, "timezone", False) is True
@@ -272,7 +280,7 @@ async def test_postgres_column_types_match_specification(db_session: AsyncSessio
         (row.table_name, row.column_name): (row.data_type, row.is_nullable) for row in result
     }
 
-    # All 6 timestamp columns must be TIMESTAMPTZ
+    # All 7 timestamp columns must be TIMESTAMPTZ
     for table_name, col_name in (
         ("users", "created_at"),
         ("user_word_fsrs", "due_at"),
@@ -280,10 +288,11 @@ async def test_postgres_column_types_match_specification(db_session: AsyncSessio
         ("review_log", "reviewed_at"),
         ("sessions", "created_at"),
         ("attempts", "created_at"),
+        ("llm_usage_log", "created_at"),
     ):
         assert columns[(table_name, col_name)][0] == "timestamp with time zone"
 
-    # 64-bit BIGINT for Telegram user IDs, their FKs, and review_log.id
+    # 64-bit BIGINT for Telegram user IDs, their FKs, review_log.id, and llm_usage_log.id/user_id
     for table_name, col_name in (
         ("users", "telegram_id"),
         ("decks", "owner_id"),
@@ -293,8 +302,23 @@ async def test_postgres_column_types_match_specification(db_session: AsyncSessio
         ("sessions", "user_id"),
         ("attempts", "user_id"),
         ("weekly_snapshots", "user_id"),
+        ("llm_usage_log", "id"),
+        ("llm_usage_log", "user_id"),
     ):
         assert columns[(table_name, col_name)][0] == "bigint"
+
+    # llm_usage_log column types and nullability
+    assert columns[("llm_usage_log", "id")] == ("bigint", "NO")
+    assert columns[("llm_usage_log", "user_id")] == ("bigint", "YES")
+    assert columns[("llm_usage_log", "call_type")] == ("character varying", "NO")
+    assert columns[("llm_usage_log", "model")] == ("character varying", "NO")
+    assert columns[("llm_usage_log", "prompt_tokens")] == ("integer", "YES")
+    assert columns[("llm_usage_log", "prompt_cache_hit_tokens")] == ("integer", "YES")
+    assert columns[("llm_usage_log", "completion_tokens")] == ("integer", "YES")
+    assert columns[("llm_usage_log", "total_tokens")] == ("integer", "YES")
+    assert columns[("llm_usage_log", "duration_ms")] == ("integer", "YES")
+    assert columns[("llm_usage_log", "parse_succeeded")] == ("boolean", "NO")
+    assert columns[("llm_usage_log", "created_at")] == ("timestamp with time zone", "NO")
 
     # review_log non-nullable and nullable column types
     assert columns[("review_log", "word_id")] == ("integer", "NO")
@@ -1670,3 +1694,217 @@ async def test_review_log_duration_ms_check_constraint_boundaries(
         with pytest.raises(IntegrityError):
             await db_session.flush()
         await db_session.rollback()
+
+
+async def test_llm_usage_log_crud_64bit_user_id_and_defaults(
+    db_session: AsyncSession,
+) -> None:
+    """LLMUsageLog supports 64-bit user_id, nullable fields, and server defaults."""
+    user = User(telegram_id=LARGE_TELEGRAM_ID_A)
+    db_session.add(user)
+    await db_session.flush()
+
+    full_row = LLMUsageLog(
+        user_id=LARGE_TELEGRAM_ID_A,
+        call_type="exercise_generate",
+        model="mock-chat-model",
+        prompt_tokens=320,
+        prompt_cache_hit_tokens=256,
+        completion_tokens=80,
+        total_tokens=400,
+        duration_ms=412,
+    )
+    minimal_row = LLMUsageLog(
+        user_id=None,
+        call_type="other",
+        model="mock-chat-model",
+        prompt_tokens=None,
+        prompt_cache_hit_tokens=None,
+        completion_tokens=None,
+        total_tokens=None,
+        duration_ms=None,
+        parse_succeeded=False,
+    )
+    db_session.add_all([full_row, minimal_row])
+    await db_session.commit()
+
+    fetched_full = await db_session.get(LLMUsageLog, full_row.id)
+    assert fetched_full is not None
+    assert fetched_full.user_id == LARGE_TELEGRAM_ID_A
+    assert fetched_full.call_type == "exercise_generate"
+    assert fetched_full.model == "mock-chat-model"
+    assert fetched_full.prompt_tokens == 320
+    assert fetched_full.prompt_cache_hit_tokens == 256
+    assert fetched_full.completion_tokens == 80
+    assert fetched_full.total_tokens == 400
+    assert fetched_full.duration_ms == 412
+    assert fetched_full.parse_succeeded is True
+    assert fetched_full.created_at is not None
+    assert fetched_full.created_at.tzinfo is not None
+
+    fetched_min = await db_session.get(LLMUsageLog, minimal_row.id)
+    assert fetched_min is not None
+    assert fetched_min.user_id is None
+    assert fetched_min.call_type == "other"
+    assert fetched_min.prompt_tokens is None
+    assert fetched_min.prompt_cache_hit_tokens is None
+    assert fetched_min.completion_tokens is None
+    assert fetched_min.total_tokens is None
+    assert fetched_min.duration_ms is None
+    assert fetched_min.parse_succeeded is False
+
+
+async def test_llm_usage_log_check_constraints_reject_invalid_call_type_and_negatives(
+    db_session: AsyncSession,
+) -> None:
+    """PostgreSQL CHECK constraints enforce valid call_type and non-negative numeric columns."""
+    user = User(telegram_id=LARGE_TELEGRAM_ID_A)
+    db_session.add(user)
+    await db_session.commit()
+
+    # All 5 valid call_types and boundary 0 values must succeed
+    for valid_call_type in (
+        "exercise_generate",
+        "exercise_generate_batch",
+        "answer_evaluate",
+        "vocab_enrich",
+        "other",
+    ):
+        db_session.add(
+            LLMUsageLog(
+                user_id=LARGE_TELEGRAM_ID_A,
+                call_type=valid_call_type,
+                model="test-model",
+                prompt_tokens=0,
+                prompt_cache_hit_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                duration_ms=0,
+                parse_succeeded=True,
+                created_at=FIXED_UTC_1,
+            ),
+        )
+    await db_session.commit()
+
+    # Invalid call_types -> IntegrityError
+    for bad_call_type in ("invalid", "", "EXERCISE_GENERATE", "chat"):
+        db_session.add(
+            LLMUsageLog(
+                user_id=LARGE_TELEGRAM_ID_A,
+                call_type=bad_call_type,
+                model="test-model",
+            ),
+        )
+        with pytest.raises(IntegrityError):
+            await db_session.flush()
+        await db_session.rollback()
+
+    # Negative values in each numeric column -> IntegrityError
+    for numeric_col in (
+        "prompt_tokens",
+        "prompt_cache_hit_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "duration_ms",
+    ):
+        kwargs: dict[str, Any] = {
+            "user_id": LARGE_TELEGRAM_ID_A,
+            "call_type": "other",
+            "model": "test-model",
+            numeric_col: -1,
+        }
+        db_session.add(LLMUsageLog(**kwargs))
+        with pytest.raises(IntegrityError):
+            await db_session.flush()
+        await db_session.rollback()
+
+
+async def test_llm_usage_log_user_delete_sets_null_orm_and_sql(
+    db_session: AsyncSession,
+) -> None:
+    """Deleting a User via ORM or direct SQL sets llm_usage_log.user_id=NULL and preserves rows."""
+    user_unloaded = User(telegram_id=LARGE_TELEGRAM_ID_A)
+    user_loaded = User(telegram_id=LARGE_TELEGRAM_ID_B)
+    user_sql = User(telegram_id=LARGE_TELEGRAM_ID_B + 1)
+    db_session.add_all([user_unloaded, user_loaded, user_sql])
+    await db_session.flush()
+
+    log_unloaded = LLMUsageLog(
+        user_id=user_unloaded.telegram_id,
+        call_type="exercise_generate",
+        model="m1",
+        prompt_tokens=100,
+        completion_tokens=20,
+        total_tokens=120,
+        duration_ms=150,
+    )
+    log_loaded = LLMUsageLog(
+        user_id=user_loaded.telegram_id,
+        call_type="answer_evaluate",
+        model="m2",
+        prompt_tokens=200,
+        completion_tokens=40,
+        total_tokens=240,
+        duration_ms=250,
+    )
+    log_sql = LLMUsageLog(
+        user_id=user_sql.telegram_id,
+        call_type="vocab_enrich",
+        model="m3",
+        prompt_tokens=300,
+        completion_tokens=60,
+        total_tokens=360,
+        duration_ms=350,
+    )
+    db_session.add_all([log_unloaded, log_loaded, log_sql])
+    await db_session.commit()
+
+    log_unloaded_id = log_unloaded.id
+    log_loaded_id = log_loaded.id
+    log_sql_id = log_sql.id
+    user_sql_id = user_sql.telegram_id
+
+    # 1. ORM delete when llm_usage_logs is NOT loaded
+    db_session.expire_all()
+    fetched_unloaded = await db_session.get(User, LARGE_TELEGRAM_ID_A)
+    assert fetched_unloaded is not None
+    await db_session.delete(fetched_unloaded)
+    await db_session.commit()
+    db_session.expire_all()
+
+    preserved_unloaded = await db_session.get(LLMUsageLog, log_unloaded_id)
+    assert preserved_unloaded is not None
+    assert preserved_unloaded.user_id is None
+    assert preserved_unloaded.total_tokens == 120
+
+    # 2. ORM delete when llm_usage_logs IS loaded
+    fetched_loaded = await db_session.get(User, LARGE_TELEGRAM_ID_B)
+    assert fetched_loaded is not None
+    loaded_rows = (
+        (
+            await db_session.execute(
+                select(LLMUsageLog).where(LLMUsageLog.user_id == LARGE_TELEGRAM_ID_B),
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(loaded_rows) == 1
+    await db_session.delete(fetched_loaded)
+    await db_session.commit()
+    db_session.expire_all()
+
+    preserved_loaded = await db_session.get(LLMUsageLog, log_loaded_id)
+    assert preserved_loaded is not None
+    assert preserved_loaded.user_id is None
+    assert preserved_loaded.total_tokens == 240
+
+    # 3. Direct SQL DELETE FROM users -> PostgreSQL ON DELETE SET NULL preserves row
+    await db_session.execute(delete(User).where(User.telegram_id == user_sql_id))
+    await db_session.commit()
+    db_session.expire_all()
+
+    preserved_sql = await db_session.get(LLMUsageLog, log_sql_id)
+    assert preserved_sql is not None
+    assert preserved_sql.user_id is None
+    assert preserved_sql.total_tokens == 360

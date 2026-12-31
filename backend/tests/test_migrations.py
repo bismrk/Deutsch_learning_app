@@ -20,6 +20,7 @@ EXPECTED_APP_TABLES = frozenset(
         "sessions",
         "attempts",
         "weekly_snapshots",
+        "llm_usage_log",
     },
 )
 EXPECTED_CUSTOM_INDEXES = frozenset(
@@ -29,6 +30,8 @@ EXPECTED_CUSTOM_INDEXES = frozenset(
         "ix_review_log_user_id_word_id_reviewed_at",
         "ix_review_log_attempt_id",
         "ix_attempts_user_id_created_at_desc",
+        "ix_llm_usage_log_user_id_created_at_desc",
+        "ix_llm_usage_log_call_type_created_at_desc",
         "uq_words_deck_id_word_de_normalized",
         "uq_weekly_snapshots_user_id_week_start",
         "uq_sessions_one_active_or_generating_per_user",
@@ -198,6 +201,18 @@ async def test_required_indexes_exist_in_pg_indexes(db_session: AsyncSession) ->
     assert "where" in sess_idx_def_lower
     assert "active" in sess_idx_def_lower
     assert "generating" in sess_idx_def_lower
+
+    # 8. llm_usage_log(user_id, created_at DESC)
+    assert "ix_llm_usage_log_user_id_created_at_desc" in indexes
+    usage_user_table, usage_user_def = indexes["ix_llm_usage_log_user_id_created_at_desc"]
+    assert usage_user_table == "llm_usage_log"
+    assert "(user_id, created_at DESC)" in usage_user_def
+
+    # 9. llm_usage_log(call_type, created_at DESC)
+    assert "ix_llm_usage_log_call_type_created_at_desc" in indexes
+    usage_type_table, usage_type_def = indexes["ix_llm_usage_log_call_type_created_at_desc"]
+    assert usage_type_table == "llm_usage_log"
+    assert "(call_type, created_at DESC)" in usage_type_def
 
 
 async def _fetch_words_columns(database_url: str) -> dict[str, tuple[str, str]]:
@@ -1778,5 +1793,204 @@ async def test_review_log_attempt_id_duration_ms_migration_and_backfill_cycle(
             await conn.execute(
                 text("DELETE FROM users WHERE telegram_id IN (:ua, :ub)"),
                 {"ua": user_a_id, "ub": user_b_id},
+            )
+        await engine.dispose()
+
+
+async def _fetch_llm_usage_log_schema(
+    database_url: str,
+) -> tuple[dict[str, tuple[str, str]], set[str], dict[str, str]]:
+    engine = create_async_db_engine(database_url, poolclass=NullPool)
+    try:
+        async with engine.connect() as conn:
+            cols_result = await conn.execute(
+                text(
+                    """
+                    SELECT column_name, data_type, is_nullable
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'llm_usage_log'
+                    """,
+                ),
+            )
+            cols = {row.column_name: (row.data_type, row.is_nullable) for row in cols_result}
+
+            checks_result = await conn.execute(
+                text(
+                    """
+                    SELECT con.conname
+                    FROM pg_constraint con
+                    JOIN pg_class rel ON rel.oid = con.conrelid
+                    JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                    WHERE nsp.nspname = 'public'
+                      AND rel.relname = 'llm_usage_log'
+                      AND con.contype = 'c'
+                    """,
+                ),
+            )
+            checks = {row.conname for row in checks_result}
+
+            fks_result = await conn.execute(
+                text(
+                    """
+                    SELECT con.conname, con.confdeltype::text AS confdeltype
+                    FROM pg_constraint con
+                    JOIN pg_class rel ON rel.oid = con.conrelid
+                    JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                    WHERE nsp.nspname = 'public'
+                      AND rel.relname = 'llm_usage_log'
+                      AND con.contype = 'f'
+                    """,
+                ),
+            )
+            fks = {row.conname: row.confdeltype for row in fks_result}
+            return cols, checks, fks
+    finally:
+        await engine.dispose()
+
+
+async def test_llm_usage_log_migration_cycle_preserves_existing_data_and_alembic_check(
+    test_database_url: str,
+    alembic_runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    migration_user_id = 9_880_000_099
+    engine = create_async_db_engine(test_database_url, poolclass=NullPool)
+    try:
+        # 1. Downgrade to previous revision 0e7da443e470 (before llm_usage_log)
+        down_prev = alembic_runner(test_database_url, "downgrade", "0e7da443e470")
+        assert down_prev.returncode == 0, (
+            f"STDERR:\n{down_prev.stderr}\nSTDOUT:\n{down_prev.stdout}"
+        )
+
+        tables_before, indexes_before = await _fetch_public_tables_and_indexes(test_database_url)
+        assert "llm_usage_log" not in tables_before
+        assert "ix_llm_usage_log_user_id_created_at_desc" not in indexes_before
+        assert "ix_llm_usage_log_call_type_created_at_desc" not in indexes_before
+
+        # Seed existing user + deck + word to prove preservation across upgrade/downgrade
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
+            )
+            await conn.execute(
+                text("INSERT INTO users (telegram_id) VALUES (:uid)"),
+                {"uid": migration_user_id},
+            )
+            deck_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO decks (owner_id, title, level) "
+                        "VALUES (:uid, 'Usage Migration Deck', 'A2') RETURNING id",
+                    ),
+                    {"uid": migration_user_id},
+                )
+            ).scalar_one()
+            word_id = (
+                await conn.execute(
+                    text(
+                        "INSERT INTO words (deck_id, word_de, translation_ua) "
+                        "VALUES (:did, 'die Nutzung', 'використання') RETURNING id",
+                    ),
+                    {"did": deck_id},
+                )
+            ).scalar_one()
+
+        # 2. Upgrade to head -> llm_usage_log, constraints, FK, and indexes created
+        up_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert up_head.returncode == 0, f"STDERR:\n{up_head.stderr}\nSTDOUT:\n{up_head.stdout}"
+
+        tables_up, indexes_up = await _fetch_public_tables_and_indexes(test_database_url)
+        assert "llm_usage_log" in tables_up
+        assert "ix_llm_usage_log_user_id_created_at_desc" in indexes_up
+        assert "ix_llm_usage_log_call_type_created_at_desc" in indexes_up
+
+        cols_up, checks_up, fks_up = await _fetch_llm_usage_log_schema(test_database_url)
+        assert cols_up == {
+            "id": ("bigint", "NO"),
+            "user_id": ("bigint", "YES"),
+            "call_type": ("character varying", "NO"),
+            "model": ("character varying", "NO"),
+            "prompt_tokens": ("integer", "YES"),
+            "prompt_cache_hit_tokens": ("integer", "YES"),
+            "completion_tokens": ("integer", "YES"),
+            "total_tokens": ("integer", "YES"),
+            "duration_ms": ("integer", "YES"),
+            "parse_succeeded": ("boolean", "NO"),
+            "created_at": ("timestamp with time zone", "NO"),
+        }
+        assert {
+            "ck_llm_usage_log_call_type_valid",
+            "ck_llm_usage_log_prompt_tokens_non_negative",
+            "ck_llm_usage_log_prompt_cache_hit_tokens_non_negative",
+            "ck_llm_usage_log_completion_tokens_non_negative",
+            "ck_llm_usage_log_total_tokens_non_negative",
+            "ck_llm_usage_log_duration_ms_non_negative",
+        }.issubset(checks_up)
+        assert fks_up["fk_llm_usage_log_user_id_users"] == "n"  # ON DELETE SET NULL
+
+        # Insert a usage row and verify existing word data is intact
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO llm_usage_log "
+                    "(user_id, call_type, model, prompt_tokens, prompt_cache_hit_tokens, "
+                    "completion_tokens, total_tokens, duration_ms) "
+                    "VALUES (:uid, 'exercise_generate', 'mock-model', 100, 64, 40, 140, 210)",
+                ),
+                {"uid": migration_user_id},
+            )
+            preserved_word = (
+                await conn.execute(
+                    text("SELECT word_de, translation_ua FROM words WHERE id = :wid"),
+                    {"wid": word_id},
+                )
+            ).one()
+            assert preserved_word.word_de == "die Nutzung"
+            assert preserved_word.translation_ua == "використання"
+
+        # 3. Downgrade -1 -> drops llm_usage_log and indexes, preserves existing user/word
+        down_one = alembic_runner(test_database_url, "downgrade", "-1")
+        assert down_one.returncode == 0, f"STDERR:\n{down_one.stderr}\nSTDOUT:\n{down_one.stdout}"
+
+        tables_down, indexes_down = await _fetch_public_tables_and_indexes(test_database_url)
+        assert "llm_usage_log" not in tables_down
+        assert "ix_llm_usage_log_user_id_created_at_desc" not in indexes_down
+        assert "ix_llm_usage_log_call_type_created_at_desc" not in indexes_down
+
+        async with engine.connect() as conn:
+            preserved_after_down = (
+                await conn.execute(
+                    text("SELECT word_de, translation_ua FROM words WHERE id = :wid"),
+                    {"wid": word_id},
+                )
+            ).one()
+            assert preserved_after_down.word_de == "die Nutzung"
+            assert preserved_after_down.translation_ua == "використання"
+
+        # 4. Re-upgrade to head and verify `alembic check` passes cleanly
+        reup_head = alembic_runner(test_database_url, "upgrade", "head")
+        assert reup_head.returncode == 0, (
+            f"STDERR:\n{reup_head.stderr}\nSTDOUT:\n{reup_head.stdout}"
+        )
+
+        tables_reup, indexes_reup = await _fetch_public_tables_and_indexes(test_database_url)
+        assert "llm_usage_log" in tables_reup
+        assert "ix_llm_usage_log_user_id_created_at_desc" in indexes_reup
+        assert "ix_llm_usage_log_call_type_created_at_desc" in indexes_reup
+
+        check_res = alembic_runner(test_database_url, "check")
+        assert check_res.returncode == 0, (
+            f"STDERR:\n{check_res.stderr}\nSTDOUT:\n{check_res.stdout}"
+        )
+    finally:
+        alembic_runner(test_database_url, "upgrade", "head")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM llm_usage_log WHERE user_id = :uid"),
+                {"uid": migration_user_id},
+            )
+            await conn.execute(
+                text("DELETE FROM users WHERE telegram_id = :uid"),
+                {"uid": migration_user_id},
             )
         await engine.dispose()
